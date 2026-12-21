@@ -30,14 +30,27 @@ mkdir -p "$PAYLOAD/config/containers/systemd" \
          "$PAYLOAD/config/systemd/user" \
          "$PAYLOAD/bin"
 
-# 1. Logical Postgres dump (gzipped)
+# 1. Ensure content-addressed OCI archive exists in R2 BEFORE creating/uploading data bundle
+IMAGE_SHA256="$(sha256sum "$OCI_DIR/$OCI_REL" | awk '{print $1}')"
+IMAGE_KEY="images/demo-rails-${IMAGE_SHA256}.oci.tar.age"
+if [ -n "$(rclone --config "$RCLONE_CONF" lsf "backups:${BACKUP_BUCKET}/${IMAGE_KEY}" 2>/dev/null || true)" ]; then
+  echo "Image already present in R2, skipping upload: ${IMAGE_KEY}"
+else
+  IMAGE_ARCHIVE="$STAGE/demo-rails-${IMAGE_SHA256}.oci.tar.age"
+  age -R "$PUBKEY" "$OCI_DIR/$OCI_REL" > "$IMAGE_ARCHIVE"
+  rclone --config "$RCLONE_CONF" copyto "$IMAGE_ARCHIVE" \
+    "backups:${BACKUP_BUCKET}/${IMAGE_KEY}"
+  echo "Image uploaded: backups/${BACKUP_BUCKET}/${IMAGE_KEY} ($(du -h "$IMAGE_ARCHIVE" | cut -f1))"
+fi
+
+# 2. Logical Postgres dump (gzipped)
 podman exec postgres pg_dump -U app -d app_production \
   | gzip -c > "$PAYLOAD/db.sql.gz"
 
-# 2. Active Storage named volume archive
-podman volume export storage -o "$PAYLOAD/storage.tar"
+# 3. Active Storage named volume archive (gzipped)
+podman volume export storage | gzip -c > "$PAYLOAD/storage.tar.gz"
 
-# 3. Runtime Quadlets, stack configs/secrets, backup script & timer
+# 4. Runtime Quadlets, stack configs/secrets, backup script & timer
 cp "$QUADLET_DIR"/*.{network,volume,container} "$PAYLOAD/config/containers/systemd/"
 cp "$STACK_CFG"/{Caddyfile,postgres.env,rails.env,backup.pub,backup.env,rclone.conf} \
    "$PAYLOAD/config/stack/"
@@ -46,22 +59,20 @@ if [ -f "$USER_SYSTEMD_DIR/stack-backup.service" ]; then
   cp "$USER_SYSTEMD_DIR"/stack-backup.{service,timer} "$PAYLOAD/config/systemd/user/"
 fi
 
-# 4. Minimal manifest + checksums
+# 5. Minimal manifest + checksums (pinning decoupled OCI archive)
 {
   echo "timestamp=${STAMP}"
   echo "hostname=$(hostname)"
   echo "podman=$(podman --version)"
-  (cd "$PAYLOAD" && sha256sum db.sql.gz storage.tar)
-  (cd "$OCI_DIR" && sha256sum "$OCI_REL")
+  echo "image_key=${IMAGE_KEY}"
+  echo "image_sha256=${IMAGE_SHA256}"
+  (cd "$PAYLOAD" && sha256sum db.sql.gz storage.tar.gz)
 } > "$PAYLOAD/manifest.txt"
 
-# 5. Bundle payload + OCI archive and encrypt with age public key(s)
-tar -cf - \
-  -C "$PAYLOAD" . \
-  -C "$OCI_DIR" "$OCI_REL" \
-  | age -R "$PUBKEY" > "$ARCHIVE"
+# 6. Bundle payload (without OCI archive) and encrypt with age public key(s)
+tar -cf - -C "$PAYLOAD" . | age -R "$PUBKEY" > "$ARCHIVE"
 
-# 6. Upload to immutable bucket under unique timestamped key
+# 7. Upload to immutable bucket under unique timestamped key
 rclone --config "$RCLONE_CONF" copyto "$ARCHIVE" \
   "backups:${BACKUP_BUCKET}/backups/stack-${STAMP}.tar.age"
 
