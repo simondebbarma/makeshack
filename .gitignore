@@ -24,7 +24,6 @@ examples/rails-demo/tmp/*
 examples/rails-demo/storage/*
 !examples/rails-demo/storage/.keep
 examples/rails-demo/db/*.sqlite3*
-examples/rails-demo/db/schema.rb
 
 # OS / editor noise
 .DS_Store
