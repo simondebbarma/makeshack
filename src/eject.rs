@@ -107,4 +107,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn apply_then_eject_roundtrips_generalized_and_static_site() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cases = [
+            (
+                "generalized",
+                "tests/fixtures/generalized/makeshack.toml",
+                "tests/fixtures/generalized",
+                7usize,
+                "db.env",
+            ),
+            (
+                "static-site",
+                "tests/fixtures/static_site/makeshack.toml",
+                "tests/fixtures/static_site",
+                4usize,
+                "site.env",
+            ),
+        ];
+
+        for (label, config_rel, fixture_rel, expected_count, env_name) in cases {
+            let tmp = temp_dir(label);
+            let systemd_dir = tmp.join("systemd");
+            let stack_dir = tmp.join("stack");
+            fs::create_dir_all(&stack_dir).unwrap();
+
+            let env_file = stack_dir.join(env_name);
+            fs::write(&env_file, "SECRET_TOKEN=keepme\n").unwrap();
+
+            run_apply(
+                &root.join(config_rel),
+                &systemd_dir,
+                &stack_dir,
+                false,
+                false,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("apply failed for {label}: {e}"));
+
+            let count = run_eject(&systemd_dir, &stack_dir, false)
+                .unwrap_or_else(|e| panic!("eject failed for {label}: {e}"));
+            assert_eq!(count, expected_count, "unexpected eject count for {label}");
+
+            assert_eq!(
+                fs::read_to_string(&env_file).unwrap(),
+                "SECRET_TOKEN=keepme\n",
+                "{env_name} must remain untouched for {label}"
+            );
+
+            let caddy = fs::read_to_string(stack_dir.join("Caddyfile")).unwrap();
+            assert!(!caddy.starts_with(MANAGED_HEADER));
+            let expected_caddy =
+                fs::read_to_string(root.join(fixture_rel).join("stack/Caddyfile")).unwrap();
+            assert_eq!(caddy, expected_caddy, "Caddyfile mismatch for {label}");
+
+            let count2 = run_eject(&systemd_dir, &stack_dir, false).unwrap();
+            assert_eq!(count2, 0, "second eject should be a no-op for {label}");
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
 }
