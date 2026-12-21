@@ -34,3 +34,6 @@ Thumbs.db
 # Added by cargo
 
 /target
+
+# Agentic files
+AGENTS.md

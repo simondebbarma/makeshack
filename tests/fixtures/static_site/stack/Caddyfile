@@ -1,0 +1,10 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+localhost:8443 {
+	tls internal
+	root * /srv/static
+	file_server
+}
