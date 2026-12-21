@@ -155,10 +155,116 @@ fn cmd_check() -> ExitCode {
         }
     }
 
+    // 7. Backup readiness probes (OK / WARN only, never FAIL)
+    let home = env::var("HOME").unwrap_or_default();
+    let stack_dir = PathBuf::from(&home).join(".config/stack");
+    for line in check_backup_files(&stack_dir) {
+        println!("{line}");
+    }
+
+    let enabled_out = Command::new("systemctl")
+        .args(["--user", "is-enabled", "stack-backup.timer"])
+        .output();
+    let active_out = Command::new("systemctl")
+        .args(["--user", "is-active", "stack-backup.timer"])
+        .output();
+    let enabled_str = enabled_out
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let active_str = active_out
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    println!(
+        "{}",
+        format_backup_timer_status(enabled_str.as_deref(), active_str.as_deref())
+    );
+
     if failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn check_backup_files(stack_dir: &std::path::Path) -> Vec<String> {
+    ["backup.pub", "rclone.conf", "backup.env"]
+        .into_iter()
+        .map(|name| {
+            let path = stack_dir.join(name);
+            if path.is_file() {
+                format!("OK   {name}: present ({})", path.display())
+            } else {
+                format!("WARN {name}: missing ({})", path.display())
+            }
+        })
+        .collect()
+}
+
+fn format_backup_timer_status(enabled: Option<&str>, active: Option<&str>) -> String {
+    let e = enabled.unwrap_or("unknown");
+    let a = active.unwrap_or("unknown");
+    if e == "enabled" && a == "active" {
+        "OK   stack-backup.timer: enabled and active".to_string()
+    } else {
+        format!(
+            "WARN stack-backup.timer: enabled={e} active={a} (enable with: systemctl --user enable --now stack-backup.timer)"
+        )
+    }
+}
+
+fn is_unit_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not found") || lower.contains("does not exist")
+}
+
+fn format_backup_failure(stderr: &str) -> String {
+    let hint = "run: journalctl --user -u stack-backup.service -n 50 --no-pager";
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        format!("stack-backup.service failed ({hint})")
+    } else {
+        format!("{trimmed}\n{hint}")
+    }
+}
+
+fn cmd_backup() -> ExitCode {
+    let home = env::var("HOME").unwrap_or_default();
+    let fallback_script = PathBuf::from(&home).join(".local/bin/stack-backup.sh");
+
+    match Command::new("systemctl")
+        .args(["--user", "start", "stack-backup.service"])
+        .output()
+    {
+        Ok(out) if out.status.success() => ExitCode::SUCCESS,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if is_unit_not_found(&stderr) && fallback_script.is_file() {
+                match Command::new(&fallback_script).status() {
+                    Ok(status) if status.success() => ExitCode::SUCCESS,
+                    Ok(status) => {
+                        eprintln!(
+                            "error: {} exited with status {}",
+                            fallback_script.display(),
+                            status.code().unwrap_or(1)
+                        );
+                        ExitCode::from(1)
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to run {}: {e}", fallback_script.display());
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                eprintln!("{}", format_backup_failure(&stderr));
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            eprintln!("error: failed to run systemctl: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -411,9 +517,10 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("backup") => cmd_backup(),
         _ => {
             eprintln!(
-                "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]>"
+                "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]|backup>"
             );
             ExitCode::from(2)
         }
@@ -507,5 +614,61 @@ mod tests {
     fn parses_podman_semver() {
         assert_eq!(parse_semver("podman version 5.4.2"), Some((5, 4, 2)));
         assert_eq!(parse_semver("podman version 5.8.1-dev"), Some((5, 8, 1)));
+    }
+
+    #[test]
+    fn checks_backup_readiness_files_ok_and_warn() {
+        let dir = env::temp_dir().join(format!("makeshack-backup-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let missing = check_backup_files(&dir);
+        assert_eq!(missing.len(), 3);
+        for line in &missing {
+            assert!(line.starts_with("WARN "), "expected WARN, got: {line}");
+        }
+
+        fs::write(dir.join("backup.pub"), "age1test\n").expect("write backup.pub");
+        fs::write(dir.join("rclone.conf"), "[backups]\n").expect("write rclone.conf");
+        let mixed = check_backup_files(&dir);
+        assert!(mixed[0].starts_with("OK   backup.pub: present"));
+        assert!(mixed[1].starts_with("OK   rclone.conf: present"));
+        assert!(mixed[2].starts_with("WARN backup.env: missing"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_backup_timer_status_ok_and_warn() {
+        let ok = format_backup_timer_status(Some("enabled"), Some("active"));
+        assert_eq!(ok, "OK   stack-backup.timer: enabled and active");
+
+        let disabled = format_backup_timer_status(Some("disabled"), Some("inactive"));
+        assert!(disabled.starts_with("WARN stack-backup.timer:"));
+        assert!(disabled.contains("enabled=disabled"));
+        assert!(disabled.contains("active=inactive"));
+
+        let unknown = format_backup_timer_status(None, None);
+        assert!(unknown.starts_with("WARN stack-backup.timer:"));
+        assert!(unknown.contains("enabled=unknown"));
+        assert!(unknown.contains("active=unknown"));
+    }
+
+    #[test]
+    fn detects_missing_unit_and_formats_backup_failure() {
+        assert!(is_unit_not_found(
+            "Failed to start stack-backup.service: Unit stack-backup.service not found."
+        ));
+        assert!(is_unit_not_found("Unit stack-backup.service does not exist."));
+        assert!(!is_unit_not_found(
+            "Job for stack-backup.service failed because the control process exited with error code."
+        ));
+
+        let msg = format_backup_failure("Job failed");
+        assert!(msg.contains("Job failed"));
+        assert!(msg.contains("journalctl --user -u stack-backup.service -n 50 --no-pager"));
+
+        let empty_msg = format_backup_failure("   ");
+        assert!(empty_msg.contains("journalctl --user -u stack-backup.service -n 50 --no-pager"));
     }
 }
