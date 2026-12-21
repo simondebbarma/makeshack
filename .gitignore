@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Secrets, keys, archives & local runtime configs
+*.env
+*.key
+*.age
+*.tar
+*.tgz
+*.oci.tar
+rclone.conf
+backup.env
+recovery.key
+master.key
+credentials.yml.enc
+
+# Rails demo runtime & dependency clutter
+examples/rails-demo/vendor/
+examples/rails-demo/log/*
+!examples/rails-demo/log/.keep
+examples/rails-demo/tmp/*
+!examples/rails-demo/tmp/.keep
+examples/rails-demo/storage/*
+!examples/rails-demo/storage/.keep
+examples/rails-demo/db/*.sqlite3*
+examples/rails-demo/db/schema.rb
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~

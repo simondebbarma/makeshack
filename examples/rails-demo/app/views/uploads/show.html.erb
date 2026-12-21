@@ -1,0 +1,5 @@
+<h1><%= @upload.title %></h1>
+<% if @upload.file.attached? %>
+  <p>File: <%= link_to @upload.file.filename, rails_blob_path(@upload.file, disposition: "attachment") %></p>
+<% end %>
+<p><%= link_to "All uploads", uploads_path %></p>

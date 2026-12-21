@@ -1,0 +1,7 @@
+<h1>Uploads</h1>
+<p><%= link_to "New upload", new_upload_path %></p>
+<ul>
+  <% @uploads.each do |upload| %>
+    <li><%= link_to upload.title, upload %></li>
+  <% end %>
+</ul>

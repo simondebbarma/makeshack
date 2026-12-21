@@ -1,0 +1,21 @@
+[Unit]
+Description=Makeshack Demo Rails App
+After=postgres.service
+Requires=postgres.service
+
+[Container]
+Image=localhost/demo-rails:local
+ContainerName=rails
+Network=makeshack.network
+Volume=storage.volume:/rails/storage
+Environment=RAILS_ENV=production
+Environment=HTTP_PORT=8080
+Environment=RAILS_LOG_TO_STDOUT=true
+EnvironmentFile=%h/.config/stack/rails.env
+
+[Service]
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

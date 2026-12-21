@@ -1,0 +1,1081 @@
+[
+     {
+          "Id": "6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973",
+          "Created": "2026-12-21T10:02:17.124558463Z",
+          "Path": "docker-entrypoint.sh",
+          "Args": [
+               "postgres"
+          ],
+          "State": {
+               "OciVersion": "1.2.1",
+               "Status": "running",
+               "Running": true,
+               "Paused": false,
+               "Restarting": false,
+               "OOMKilled": false,
+               "Dead": false,
+               "Pid": 10419,
+               "ConmonPid": 10417,
+               "ExitCode": 0,
+               "Error": "",
+               "StartedAt": "2026-12-21T10:02:17.495399317Z",
+               "FinishedAt": "0001-01-01T00:00:00Z",
+               "Health": {
+                    "Status": "healthy",
+                    "FailingStreak": 0,
+                    "Log": [
+                         {
+                              "Start": "2026-12-21T10:15:43.048733198Z",
+                              "End": "2026-12-21T10:15:43.109112926Z",
+                              "ExitCode": 0,
+                              "Output": "/run/postgresql:5432 - accepting connections\n"
+                         },
+                         {
+                              "Start": "2026-12-21T10:15:54.055791866Z",
+                              "End": "2026-12-21T10:15:54.121155725Z",
+                              "ExitCode": 0,
+                              "Output": "/run/postgresql:5432 - accepting connections\n"
+                         },
+                         {
+                              "Start": "2026-12-21T10:16:05.058293786Z",
+                              "End": "2026-12-21T10:16:05.104675111Z",
+                              "ExitCode": 0,
+                              "Output": "/run/postgresql:5432 - accepting connections\n"
+                         },
+                         {
+                              "Start": "2026-12-21T10:16:16.066249157Z",
+                              "End": "2026-12-21T10:16:16.12514397Z",
+                              "ExitCode": 0,
+                              "Output": "/run/postgresql:5432 - accepting connections\n"
+                         },
+                         {
+                              "Start": "2026-12-21T10:16:27.048459198Z",
+                              "End": "2026-12-21T10:16:27.105253246Z",
+                              "ExitCode": 0,
+                              "Output": "/run/postgresql:5432 - accepting connections\n"
+                         }
+                    ]
+               },
+               "CgroupPath": "/user.slice/user-1000.slice/user@1000.service/app.slice/postgres.service/libpod-payload-6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973",
+               "CheckpointedAt": "0001-01-01T00:00:00Z",
+               "RestoredAt": "0001-01-01T00:00:00Z"
+          },
+          "Image": "14ade0acda6af2a51c3d6710bc2b8a16f12e58eb147907ec754ae7c332cb8178",
+          "ImageDigest": "sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
+          "ImageName": "docker.io/library/postgres:17-alpine",
+          "Rootfs": "",
+          "Pod": "",
+          "ResolvConfPath": "/run/user/1000/containers/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/resolv.conf",
+          "HostnamePath": "/run/user/1000/containers/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/hostname",
+          "HostsPath": "/run/user/1000/containers/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/hosts",
+          "StaticDir": "/home/makeshack/.local/share/containers/storage/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata",
+          "OCIConfigPath": "/home/makeshack/.local/share/containers/storage/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/config.json",
+          "OCIRuntime": "crun",
+          "ConmonPidFile": "/run/user/1000/containers/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/conmon.pid",
+          "PidFile": "/run/user/1000/containers/overlay-containers/6c06441a23c985b2b42d8b09fa6581ea7a04c72bcb5dfab020ce2d1fa9d65973/userdata/pidfile",
+          "Name": "postgres",
+          "RestartCount": 0,
+          "Driver": "overlay",
+          "MountLabel": "",
+          "ProcessLabel": "",
+          "AppArmorProfile": "",
+          "EffectiveCaps": [
+               "CAP_CHOWN",
+               "CAP_DAC_OVERRIDE",
+               "CAP_FOWNER",
+               "CAP_FSETID",
+               "CAP_KILL",
+               "CAP_NET_BIND_SERVICE",
+               "CAP_SETFCAP",
+               "CAP_SETGID",
+               "CAP_SETPCAP",
+               "CAP_SETUID",
+               "CAP_SYS_CHROOT"
+          ],
+          "BoundingCaps": [
+               "CAP_CHOWN",
+               "CAP_DAC_OVERRIDE",
+               "CAP_FOWNER",
+               "CAP_FSETID",
+               "CAP_KILL",
+               "CAP_NET_BIND_SERVICE",
+               "CAP_SETFCAP",
+               "CAP_SETGID",
+               "CAP_SETPCAP",
+               "CAP_SETUID",
+               "CAP_SYS_CHROOT"
+          ],
+          "ExecIDs": [],
+          "GraphDriver": {
+               "Name": "overlay",
+               "Data": {
+                    "LowerDir": "/home/makeshack/.local/share/containers/storage/overlay/b98b08d6ed36a7433e93f97760c9539c9b59f0d0cc4380630a3670c2faeea5de/diff:/home/makeshack/.local/share/containers/storage/overlay/ea698790528411a375a676c03fbb93993e1aeb26e2c49de676e9cee33b4b190c/diff:/home/makeshack/.local/share/containers/storage/overlay/8bf60dbefceaa451a76cc156ef639c2baa16b2375be6dba5167f4848f494121b/diff:/home/makeshack/.local/share/containers/storage/overlay/b31cf15847a31151ed7673a77f9d788ddbae2e3d7760ef985373bd38b350bb3c/diff:/home/makeshack/.local/share/containers/storage/overlay/2286e41122a8a728e439c11aabb0e26aa5e01d232cf95387f7c2b796458cac0c/diff:/home/makeshack/.local/share/containers/storage/overlay/b3918da5bb448cd86e1f85130250fc14e4a01b0d446580e5cd4ec2f401ebf3c7/diff:/home/makeshack/.local/share/containers/storage/overlay/ec1df39cffaa6cdd12941460c2f871f811d25613c938697f7e9259b602faf70c/diff:/home/makeshack/.local/share/containers/storage/overlay/391d41fb381d1000a02c1012bf200a965cf8694ea6bbff28f37748d98d7f006e/diff:/home/makeshack/.local/share/containers/storage/overlay/192ef72f2d77ba1ab2ecf129e48326122398b53a3b67f8b5301e97c807a02eb3/diff",
+                    "MergedDir": "/home/makeshack/.local/share/containers/storage/overlay/88fee557adaed6b2e5903b61f393e05d111acaada1355fa3489f0c7686277344/merged",
+                    "UpperDir": "/home/makeshack/.local/share/containers/storage/overlay/88fee557adaed6b2e5903b61f393e05d111acaada1355fa3489f0c7686277344/diff",
+                    "WorkDir": "/home/makeshack/.local/share/containers/storage/overlay/88fee557adaed6b2e5903b61f393e05d111acaada1355fa3489f0c7686277344/work"
+               }
+          },
+          "Mounts": [
+               {
+                    "Type": "volume",
+                    "Name": "pgdata",
+                    "Source": "/home/makeshack/.local/share/containers/storage/volumes/pgdata/_data",
+                    "Destination": "/var/lib/postgresql/data",
+                    "Driver": "local",
+                    "Mode": "",
+                    "Options": [
+                         "nosuid",
+                         "nodev",
+                         "rbind"
+                    ],
+                    "RW": true,
+                    "Propagation": "rprivate"
+               }
+          ],
+          "Dependencies": [],
+          "NetworkSettings": {
+               "EndpointID": "",
+               "Gateway": "",
+               "IPAddress": "",
+               "IPPrefixLen": 0,
+               "IPv6Gateway": "",
+               "GlobalIPv6Address": "",
+               "GlobalIPv6PrefixLen": 0,
+               "MacAddress": "",
+               "Bridge": "",
+               "SandboxID": "",
+               "HairpinMode": false,
+               "LinkLocalIPv6Address": "",
+               "LinkLocalIPv6PrefixLen": 0,
+               "Ports": {
+                    "5432/tcp": null
+               },
+               "SandboxKey": "/run/user/1000/netns/netns-d948cdf7-ad70-d60a-da93-b2435cec2d0c",
+               "Networks": {
+                    "makeshack": {
+                         "EndpointID": "",
+                         "Gateway": "10.89.0.1",
+                         "IPAddress": "10.89.0.2",
+                         "IPPrefixLen": 24,
+                         "IPv6Gateway": "",
+                         "GlobalIPv6Address": "",
+                         "GlobalIPv6PrefixLen": 0,
+                         "MacAddress": "ee:71:e3:d1:1c:46",
+                         "NetworkID": "930f85135ae2d29338a225616821d3e8b4d807726f47fa29369b9a6f54e77521",
+                         "DriverOpts": null,
+                         "IPAMConfig": null,
+                         "Links": null,
+                         "Aliases": [
+                              "6c06441a23c9"
+                         ]
+                    }
+               }
+          },
+          "Namespace": "",
+          "IsInfra": false,
+          "IsService": false,
+          "KubeExitCodePropagation": "invalid",
+          "lockNumber": 3,
+          "Config": {
+               "Hostname": "6c06441a23c9",
+               "Domainname": "",
+               "User": "",
+               "AttachStdin": false,
+               "AttachStdout": false,
+               "AttachStderr": false,
+               "Tty": false,
+               "OpenStdin": false,
+               "StdinOnce": false,
+               "Env": [
+                    "PG_SHA256=9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55",
+                    "GOSU_VERSION=1.20",
+                    "PG_MAJOR=17",
+                    "POSTGRES_DB=app_production",
+                    "POSTGRES_USER=app",
+                    "container=podman",
+                    "DOCKER_PG_LLVM_DEPS=llvm22-dev \t\tclang22",
+                    "PGDATA=/var/lib/postgresql/data",
+                    "LANG=en_US.utf8",
+                    "PG_VERSION=17.12",
+                    "POSTGRES_PASSWORD=REDACTED",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "HOME=/root",
+                    "HOSTNAME=6c06441a23c9"
+               ],
+               "Cmd": [
+                    "postgres"
+               ],
+               "Image": "docker.io/library/postgres:17-alpine",
+               "Volumes": null,
+               "WorkingDir": "/",
+               "Entrypoint": [
+                    "docker-entrypoint.sh"
+               ],
+               "OnBuild": null,
+               "Labels": {
+                    "PODMAN_SYSTEMD_UNIT": "postgres.service"
+               },
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "2",
+                    "org.systemd.property.KillSignal": "2",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "StopSignal": "SIGINT",
+               "Healthcheck": {
+                    "Test": [
+                         "CMD-SHELL",
+                         "pg_isready -U app -d app_production"
+                    ],
+                    "StartPeriod": 15000000000,
+                    "Interval": 10000000000,
+                    "Timeout": 30000000000,
+                    "Retries": 5
+               },
+               "HealthcheckOnFailureAction": "none",
+               "HealthLogDestination": "local",
+               "HealthcheckMaxLogCount": 5,
+               "HealthcheckMaxLogSize": 500,
+               "CreateCommand": [
+                    "/usr/bin/podman",
+                    "run",
+                    "--name",
+                    "postgres",
+                    "--replace",
+                    "--rm",
+                    "--cgroups=split",
+                    "--network",
+                    "makeshack",
+                    "--sdnotify=conmon",
+                    "-d",
+                    "-v",
+                    "pgdata:/var/lib/postgresql/data",
+                    "--env",
+                    "POSTGRES_DB=app_production",
+                    "--env",
+                    "POSTGRES_USER=app",
+                    "--env-file",
+                    "/home/makeshack/.config/stack/postgres.env",
+                    "--health-cmd",
+                    "pg_isready -U app -d app_production",
+                    "--health-interval",
+                    "10s",
+                    "--health-retries",
+                    "5",
+                    "--health-start-period",
+                    "15s",
+                    "docker.io/library/postgres:17-alpine"
+               ],
+               "Umask": "0022",
+               "Timeout": 0,
+               "StopTimeout": 10,
+               "Passwd": true,
+               "sdNotifyMode": "conmon",
+               "sdNotifySocket": "/run/user/1000/systemd/notify",
+               "ExposedPorts": {
+                    "5432/tcp": {}
+               }
+          },
+          "HostConfig": {
+               "Binds": [
+                    "pgdata:/var/lib/postgresql/data:rprivate,nosuid,nodev,rbind"
+               ],
+               "CgroupManager": "systemd",
+               "CgroupMode": "private",
+               "ContainerIDFile": "",
+               "LogConfig": {
+                    "Type": "journald",
+                    "Config": null,
+                    "Path": "",
+                    "Tag": "",
+                    "Size": "-1B"
+               },
+               "NetworkMode": "bridge",
+               "PortBindings": {},
+               "RestartPolicy": {
+                    "Name": "no",
+                    "MaximumRetryCount": 0
+               },
+               "AutoRemove": true,
+               "AutoRemoveImage": false,
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "2",
+                    "org.systemd.property.KillSignal": "2",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "VolumeDriver": "",
+               "VolumesFrom": null,
+               "CapAdd": [],
+               "CapDrop": [],
+               "Dns": [],
+               "DnsOptions": [],
+               "DnsSearch": [],
+               "ExtraHosts": [],
+               "HostsFile": "",
+               "GroupAdd": [],
+               "IpcMode": "shareable",
+               "Cgroup": "",
+               "Cgroups": "default",
+               "Links": null,
+               "OomScoreAdj": 0,
+               "PidMode": "private",
+               "Privileged": false,
+               "PublishAllPorts": false,
+               "ReadonlyRootfs": false,
+               "SecurityOpt": [],
+               "Tmpfs": {},
+               "UTSMode": "private",
+               "UsernsMode": "",
+               "ShmSize": 65536000,
+               "Runtime": "oci",
+               "ConsoleSize": [
+                    0,
+                    0
+               ],
+               "Isolation": "",
+               "CpuShares": 0,
+               "Memory": 0,
+               "NanoCpus": 0,
+               "CgroupParent": "",
+               "BlkioWeight": 0,
+               "BlkioWeightDevice": null,
+               "BlkioDeviceReadBps": null,
+               "BlkioDeviceWriteBps": null,
+               "BlkioDeviceReadIOps": null,
+               "BlkioDeviceWriteIOps": null,
+               "CpuPeriod": 0,
+               "CpuQuota": 0,
+               "CpuRealtimePeriod": 0,
+               "CpuRealtimeRuntime": 0,
+               "CpusetCpus": "",
+               "CpusetMems": "",
+               "Devices": [],
+               "DiskQuota": 0,
+               "KernelMemory": 0,
+               "MemoryReservation": 0,
+               "MemorySwap": 0,
+               "MemorySwappiness": 0,
+               "OomKillDisable": false,
+               "PidsLimit": 2048,
+               "Ulimits": [
+                    {
+                         "Name": "RLIMIT_NOFILE",
+                         "Soft": 1048576,
+                         "Hard": 1048576
+                    },
+                    {
+                         "Name": "RLIMIT_NPROC",
+                         "Soft": 63789,
+                         "Hard": 63789
+                    }
+               ],
+               "CpuCount": 0,
+               "CpuPercent": 0,
+               "IOMaximumIOps": 0,
+               "IOMaximumBandwidth": 0,
+               "CgroupConf": null
+          },
+          "UseImageHosts": false,
+          "UseImageHostname": false
+     },
+     {
+          "Id": "741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc",
+          "Created": "2026-12-21T10:11:14.815217218Z",
+          "Path": "/rails/bin/docker-entrypoint",
+          "Args": [
+               "./bin/thrust",
+               "./bin/rails",
+               "server"
+          ],
+          "State": {
+               "OciVersion": "1.2.1",
+               "Status": "running",
+               "Running": true,
+               "Paused": false,
+               "Restarting": false,
+               "OOMKilled": false,
+               "Dead": false,
+               "Pid": 14689,
+               "ConmonPid": 14687,
+               "ExitCode": 0,
+               "Error": "",
+               "StartedAt": "2026-12-21T10:11:14.910198647Z",
+               "FinishedAt": "0001-01-01T00:00:00Z",
+               "CgroupPath": "/user.slice/user-1000.slice/user@1000.service/app.slice/rails.service/libpod-payload-741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc",
+               "CheckpointedAt": "0001-01-01T00:00:00Z",
+               "RestoredAt": "0001-01-01T00:00:00Z"
+          },
+          "Image": "4d5494d58a3e67800a0266112c5d927e082e9f4d612e605891752ab0bd8f6da1",
+          "ImageDigest": "sha256:55b24b61cf10ebde4c025fce51759a6f5a965c85abce1629f3ee34f7c5425a23",
+          "ImageName": "localhost/demo-rails:local",
+          "Rootfs": "",
+          "Pod": "",
+          "ResolvConfPath": "/run/user/1000/containers/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/resolv.conf",
+          "HostnamePath": "/run/user/1000/containers/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/hostname",
+          "HostsPath": "/run/user/1000/containers/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/hosts",
+          "StaticDir": "/home/makeshack/.local/share/containers/storage/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata",
+          "OCIConfigPath": "/home/makeshack/.local/share/containers/storage/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/config.json",
+          "OCIRuntime": "crun",
+          "ConmonPidFile": "/run/user/1000/containers/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/conmon.pid",
+          "PidFile": "/run/user/1000/containers/overlay-containers/741cf5ad281f1618a3486ed6eb2db9a7b5266d694e70d5f6e6501455b48bf5dc/userdata/pidfile",
+          "Name": "rails",
+          "RestartCount": 0,
+          "Driver": "overlay",
+          "MountLabel": "",
+          "ProcessLabel": "",
+          "AppArmorProfile": "",
+          "EffectiveCaps": null,
+          "BoundingCaps": [
+               "CAP_CHOWN",
+               "CAP_DAC_OVERRIDE",
+               "CAP_FOWNER",
+               "CAP_FSETID",
+               "CAP_KILL",
+               "CAP_NET_BIND_SERVICE",
+               "CAP_SETFCAP",
+               "CAP_SETGID",
+               "CAP_SETPCAP",
+               "CAP_SETUID",
+               "CAP_SYS_CHROOT"
+          ],
+          "ExecIDs": [],
+          "GraphDriver": {
+               "Name": "overlay",
+               "Data": {
+                    "LowerDir": "/home/makeshack/.local/share/containers/storage/overlay/f5709ddf58edb2f95fb20fa269a1b1fffbfa00211f7b94d21ae2f04777da1dd4/diff:/home/makeshack/.local/share/containers/storage/overlay/000ae946bf1adb0848400e4daf6ca81db483c1f3fc10891e800088471e271b2e/diff:/home/makeshack/.local/share/containers/storage/overlay/078607fe1f43cef099574c9da037cbff57f3a7de8e7d107060d21274b1fea9d8/diff:/home/makeshack/.local/share/containers/storage/overlay/6dfe1a2491c4663dc07fa08d9d26f381261c83f68cec5911998ee1dab1eef7d1/diff:/home/makeshack/.local/share/containers/storage/overlay/926ccfcd6c5deb74d006e760eba6e5037d017cd32a86500838486daefe5cd125/diff:/home/makeshack/.local/share/containers/storage/overlay/435952fb435ee7a904bf388003263071b7bca5c06c1a20d042a08e04232317d4/diff:/home/makeshack/.local/share/containers/storage/overlay/fe91c767c1d3f81d30d7c92755e9d5f3640f9f5a25921c97ad5d5d03db11ab58/diff:/home/makeshack/.local/share/containers/storage/overlay/bfb784827a0b68c65624bd02233378a64ad5931963364b7ec39e4488a26c6622/diff:/home/makeshack/.local/share/containers/storage/overlay/5b11032656790007429937b1b817bd11c005fbae30d9dc7733e7fadbe47c8f92/diff",
+                    "MergedDir": "/home/makeshack/.local/share/containers/storage/overlay/1b2f3d71fa5ea46cf1ff982fb539c264b9361be418fe356879798d8d8e7ec0ab/merged",
+                    "UpperDir": "/home/makeshack/.local/share/containers/storage/overlay/1b2f3d71fa5ea46cf1ff982fb539c264b9361be418fe356879798d8d8e7ec0ab/diff",
+                    "WorkDir": "/home/makeshack/.local/share/containers/storage/overlay/1b2f3d71fa5ea46cf1ff982fb539c264b9361be418fe356879798d8d8e7ec0ab/work"
+               }
+          },
+          "Mounts": [
+               {
+                    "Type": "volume",
+                    "Name": "storage",
+                    "Source": "/home/makeshack/.local/share/containers/storage/volumes/storage/_data",
+                    "Destination": "/rails/storage",
+                    "Driver": "local",
+                    "Mode": "",
+                    "Options": [
+                         "nosuid",
+                         "nodev",
+                         "rbind"
+                    ],
+                    "RW": true,
+                    "Propagation": "rprivate"
+               }
+          ],
+          "Dependencies": [],
+          "NetworkSettings": {
+               "EndpointID": "",
+               "Gateway": "",
+               "IPAddress": "",
+               "IPPrefixLen": 0,
+               "IPv6Gateway": "",
+               "GlobalIPv6Address": "",
+               "GlobalIPv6PrefixLen": 0,
+               "MacAddress": "",
+               "Bridge": "",
+               "SandboxID": "",
+               "HairpinMode": false,
+               "LinkLocalIPv6Address": "",
+               "LinkLocalIPv6PrefixLen": 0,
+               "Ports": {
+                    "80/tcp": null
+               },
+               "SandboxKey": "/run/user/1000/netns/netns-21819146-e9b0-d891-9ae3-3b81a35f0cfc",
+               "Networks": {
+                    "makeshack": {
+                         "EndpointID": "",
+                         "Gateway": "10.89.0.1",
+                         "IPAddress": "10.89.0.9",
+                         "IPPrefixLen": 24,
+                         "IPv6Gateway": "",
+                         "GlobalIPv6Address": "",
+                         "GlobalIPv6PrefixLen": 0,
+                         "MacAddress": "fa:32:a6:18:24:26",
+                         "NetworkID": "930f85135ae2d29338a225616821d3e8b4d807726f47fa29369b9a6f54e77521",
+                         "DriverOpts": null,
+                         "IPAMConfig": null,
+                         "Links": null,
+                         "Aliases": [
+                              "741cf5ad281f"
+                         ]
+                    }
+               }
+          },
+          "Namespace": "",
+          "IsInfra": false,
+          "IsService": false,
+          "KubeExitCodePropagation": "invalid",
+          "lockNumber": 4,
+          "Config": {
+               "Hostname": "741cf5ad281f",
+               "Domainname": "",
+               "User": "1000:1000",
+               "AttachStdin": false,
+               "AttachStdout": false,
+               "AttachStderr": false,
+               "Tty": false,
+               "OpenStdin": false,
+               "StdinOnce": false,
+               "Env": [
+                    "BUNDLE_PATH=/usr/local/bundle",
+                    "RAILS_LOG_TO_STDOUT=true",
+                    "GEM_HOME=/usr/local/bundle",
+                    "BUNDLE_WITHOUT=development",
+                    "RAILS_ENV=production",
+                    "RUBY_DOWNLOAD_SHA256=6474dff9c02ea685fc44877a4807a27366bf109b176dad182108bb8c96d09589",
+                    "DATABASE_URL=postgres://app:REDACTED@postgres:5432/app_production",
+                    "PATH=/usr/local/bundle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "RUBY_VERSION=3.4.13",
+                    "BUNDLE_SILENCE_ROOT_WARNING=1",
+                    "RUBY_DOWNLOAD_URL=https://cache.ruby-lang.org/pub/ruby/3.4/ruby-3.4.13.tar.xz",
+                    "RAILS_MASTER_KEY=REDACTED",
+                    "HTTP_PORT=8080",
+                    "container=podman",
+                    "BUNDLE_DEPLOYMENT=1",
+                    "LANG=C.UTF-8",
+                    "LD_PRELOAD=/usr/local/lib/libjemalloc.so",
+                    "BUNDLE_APP_CONFIG=/usr/local/bundle",
+                    "RAILS_ASSUME_SSL=false",
+                    "HOME=/home/rails",
+                    "HOSTNAME=741cf5ad281f"
+               ],
+               "Cmd": [
+                    "./bin/thrust",
+                    "./bin/rails",
+                    "server"
+               ],
+               "Image": "localhost/demo-rails:local",
+               "Volumes": null,
+               "WorkingDir": "/rails",
+               "Entrypoint": [
+                    "/rails/bin/docker-entrypoint"
+               ],
+               "OnBuild": null,
+               "Labels": {
+                    "PODMAN_SYSTEMD_UNIT": "rails.service",
+                    "io.buildah.version": "1.42.1"
+               },
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "15",
+                    "org.systemd.property.KillSignal": "15",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "StopSignal": "SIGTERM",
+               "HealthcheckOnFailureAction": "none",
+               "HealthLogDestination": "local",
+               "HealthcheckMaxLogCount": 5,
+               "HealthcheckMaxLogSize": 500,
+               "CreateCommand": [
+                    "/usr/bin/podman",
+                    "run",
+                    "--name",
+                    "rails",
+                    "--replace",
+                    "--rm",
+                    "--cgroups=split",
+                    "--network",
+                    "makeshack",
+                    "--sdnotify=conmon",
+                    "-d",
+                    "-v",
+                    "storage:/rails/storage",
+                    "--env",
+                    "HTTP_PORT=8080",
+                    "--env",
+                    "RAILS_ENV=production",
+                    "--env",
+                    "RAILS_LOG_TO_STDOUT=true",
+                    "--env-file",
+                    "/home/makeshack/.config/stack/rails.env",
+                    "localhost/demo-rails:local"
+               ],
+               "Umask": "0022",
+               "Timeout": 0,
+               "StopTimeout": 10,
+               "Passwd": true,
+               "sdNotifyMode": "conmon",
+               "sdNotifySocket": "/run/user/1000/systemd/notify",
+               "ExposedPorts": {
+                    "80/tcp": {}
+               }
+          },
+          "HostConfig": {
+               "Binds": [
+                    "storage:/rails/storage:rprivate,nosuid,nodev,rbind"
+               ],
+               "CgroupManager": "systemd",
+               "CgroupMode": "private",
+               "ContainerIDFile": "",
+               "LogConfig": {
+                    "Type": "journald",
+                    "Config": null,
+                    "Path": "",
+                    "Tag": "",
+                    "Size": "-1B"
+               },
+               "NetworkMode": "bridge",
+               "PortBindings": {},
+               "RestartPolicy": {
+                    "Name": "no",
+                    "MaximumRetryCount": 0
+               },
+               "AutoRemove": true,
+               "AutoRemoveImage": false,
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "15",
+                    "org.systemd.property.KillSignal": "15",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "VolumeDriver": "",
+               "VolumesFrom": null,
+               "CapAdd": [],
+               "CapDrop": [],
+               "Dns": [],
+               "DnsOptions": [],
+               "DnsSearch": [],
+               "ExtraHosts": [],
+               "HostsFile": "",
+               "GroupAdd": [],
+               "IpcMode": "shareable",
+               "Cgroup": "",
+               "Cgroups": "default",
+               "Links": null,
+               "OomScoreAdj": 0,
+               "PidMode": "private",
+               "Privileged": false,
+               "PublishAllPorts": false,
+               "ReadonlyRootfs": false,
+               "SecurityOpt": [],
+               "Tmpfs": {},
+               "UTSMode": "private",
+               "UsernsMode": "",
+               "ShmSize": 65536000,
+               "Runtime": "oci",
+               "ConsoleSize": [
+                    0,
+                    0
+               ],
+               "Isolation": "",
+               "CpuShares": 0,
+               "Memory": 0,
+               "NanoCpus": 0,
+               "CgroupParent": "",
+               "BlkioWeight": 0,
+               "BlkioWeightDevice": null,
+               "BlkioDeviceReadBps": null,
+               "BlkioDeviceWriteBps": null,
+               "BlkioDeviceReadIOps": null,
+               "BlkioDeviceWriteIOps": null,
+               "CpuPeriod": 0,
+               "CpuQuota": 0,
+               "CpuRealtimePeriod": 0,
+               "CpuRealtimeRuntime": 0,
+               "CpusetCpus": "",
+               "CpusetMems": "",
+               "Devices": [],
+               "DiskQuota": 0,
+               "KernelMemory": 0,
+               "MemoryReservation": 0,
+               "MemorySwap": 0,
+               "MemorySwappiness": 0,
+               "OomKillDisable": false,
+               "PidsLimit": 2048,
+               "Ulimits": [
+                    {
+                         "Name": "RLIMIT_NOFILE",
+                         "Soft": 1048576,
+                         "Hard": 1048576
+                    },
+                    {
+                         "Name": "RLIMIT_NPROC",
+                         "Soft": 63789,
+                         "Hard": 63789
+                    }
+               ],
+               "CpuCount": 0,
+               "CpuPercent": 0,
+               "IOMaximumIOps": 0,
+               "IOMaximumBandwidth": 0,
+               "CgroupConf": null
+          },
+          "UseImageHosts": false,
+          "UseImageHostname": false
+     },
+     {
+          "Id": "58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451",
+          "Created": "2026-12-21T10:07:04.532277368Z",
+          "Path": "caddy",
+          "Args": [
+               "run",
+               "--config",
+               "/etc/caddy/Caddyfile",
+               "--adapter",
+               "caddyfile"
+          ],
+          "State": {
+               "OciVersion": "1.2.1",
+               "Status": "running",
+               "Running": true,
+               "Paused": false,
+               "Restarting": false,
+               "OOMKilled": false,
+               "Dead": false,
+               "Pid": 13184,
+               "ConmonPid": 13182,
+               "ExitCode": 0,
+               "Error": "",
+               "StartedAt": "2026-12-21T10:07:04.696362822Z",
+               "FinishedAt": "0001-01-01T00:00:00Z",
+               "CgroupPath": "/user.slice/user-1000.slice/user@1000.service/app.slice/caddy.service/libpod-payload-58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451",
+               "CheckpointedAt": "0001-01-01T00:00:00Z",
+               "RestoredAt": "0001-01-01T00:00:00Z"
+          },
+          "Image": "5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c",
+          "ImageDigest": "sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+          "ImageName": "docker.io/library/caddy:2-alpine",
+          "Rootfs": "",
+          "Pod": "",
+          "ResolvConfPath": "/run/user/1000/containers/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/resolv.conf",
+          "HostnamePath": "/run/user/1000/containers/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/hostname",
+          "HostsPath": "/run/user/1000/containers/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/hosts",
+          "StaticDir": "/home/makeshack/.local/share/containers/storage/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata",
+          "OCIConfigPath": "/home/makeshack/.local/share/containers/storage/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/config.json",
+          "OCIRuntime": "crun",
+          "ConmonPidFile": "/run/user/1000/containers/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/conmon.pid",
+          "PidFile": "/run/user/1000/containers/overlay-containers/58cd4dfbf7a9b3a1812f21f2836e3e3fdcfc10e737333e39ddc29eb226b0e451/userdata/pidfile",
+          "Name": "caddy",
+          "RestartCount": 0,
+          "Driver": "overlay",
+          "MountLabel": "",
+          "ProcessLabel": "",
+          "AppArmorProfile": "",
+          "EffectiveCaps": [
+               "CAP_CHOWN",
+               "CAP_DAC_OVERRIDE",
+               "CAP_FOWNER",
+               "CAP_FSETID",
+               "CAP_KILL",
+               "CAP_NET_BIND_SERVICE",
+               "CAP_SETFCAP",
+               "CAP_SETGID",
+               "CAP_SETPCAP",
+               "CAP_SETUID",
+               "CAP_SYS_CHROOT"
+          ],
+          "BoundingCaps": [
+               "CAP_CHOWN",
+               "CAP_DAC_OVERRIDE",
+               "CAP_FOWNER",
+               "CAP_FSETID",
+               "CAP_KILL",
+               "CAP_NET_BIND_SERVICE",
+               "CAP_SETFCAP",
+               "CAP_SETGID",
+               "CAP_SETPCAP",
+               "CAP_SETUID",
+               "CAP_SYS_CHROOT"
+          ],
+          "ExecIDs": [],
+          "GraphDriver": {
+               "Name": "overlay",
+               "Data": {
+                    "LowerDir": "/home/makeshack/.local/share/containers/storage/overlay/410af014507eec579e224e50f8509cc380afd644e5c104909d22e4f1898bc4c9/diff:/home/makeshack/.local/share/containers/storage/overlay/eebad7e91417b1db7995f57631d3a518c3b9c909864f32cbb52e0f02cdbd5236/diff:/home/makeshack/.local/share/containers/storage/overlay/ff0e25befaf5eb878f7f1c258ce40459c67d13e487137fd237e608bfe27129b2/diff:/home/makeshack/.local/share/containers/storage/overlay/1c48115c06bd083c0c25045e19d968e120df0525edbf8173db34211da2aaf14e/diff:/home/makeshack/.local/share/containers/storage/overlay/75f1d9657d880da5f75298e8f40e9928bb6e260c50d26f97af196845307e3064/diff",
+                    "MergedDir": "/home/makeshack/.local/share/containers/storage/overlay/12f91c6bcc7080100d9de4f8aa283b9bf60d501528563ba2a2cfe448f41bd79d/merged",
+                    "UpperDir": "/home/makeshack/.local/share/containers/storage/overlay/12f91c6bcc7080100d9de4f8aa283b9bf60d501528563ba2a2cfe448f41bd79d/diff",
+                    "WorkDir": "/home/makeshack/.local/share/containers/storage/overlay/12f91c6bcc7080100d9de4f8aa283b9bf60d501528563ba2a2cfe448f41bd79d/work"
+               }
+          },
+          "Mounts": [
+               {
+                    "Type": "volume",
+                    "Name": "caddydata",
+                    "Source": "/home/makeshack/.local/share/containers/storage/volumes/caddydata/_data",
+                    "Destination": "/data",
+                    "Driver": "local",
+                    "Mode": "",
+                    "Options": [
+                         "nosuid",
+                         "nodev",
+                         "rbind"
+                    ],
+                    "RW": true,
+                    "Propagation": "rprivate"
+               },
+               {
+                    "Type": "bind",
+                    "Source": "/home/makeshack/.config/stack/Caddyfile",
+                    "Destination": "/etc/caddy/Caddyfile",
+                    "Driver": "",
+                    "Mode": "",
+                    "Options": [
+                         "rbind"
+                    ],
+                    "RW": false,
+                    "Propagation": "rprivate"
+               }
+          ],
+          "Dependencies": [],
+          "NetworkSettings": {
+               "EndpointID": "",
+               "Gateway": "",
+               "IPAddress": "",
+               "IPPrefixLen": 0,
+               "IPv6Gateway": "",
+               "GlobalIPv6Address": "",
+               "GlobalIPv6PrefixLen": 0,
+               "MacAddress": "",
+               "Bridge": "",
+               "SandboxID": "",
+               "HairpinMode": false,
+               "LinkLocalIPv6Address": "",
+               "LinkLocalIPv6PrefixLen": 0,
+               "Ports": {
+                    "2019/tcp": null,
+                    "443/tcp": null,
+                    "443/udp": null,
+                    "80/tcp": null,
+                    "8443/tcp": [
+                         {
+                              "HostIp": "0.0.0.0",
+                              "HostPort": "8443"
+                         }
+                    ]
+               },
+               "SandboxKey": "/run/user/1000/netns/netns-9f8989d9-753b-4a21-af75-0baef7fa215d",
+               "Networks": {
+                    "makeshack": {
+                         "EndpointID": "",
+                         "Gateway": "10.89.0.1",
+                         "IPAddress": "10.89.0.8",
+                         "IPPrefixLen": 24,
+                         "IPv6Gateway": "",
+                         "GlobalIPv6Address": "",
+                         "GlobalIPv6PrefixLen": 0,
+                         "MacAddress": "86:c6:e0:84:16:b6",
+                         "NetworkID": "930f85135ae2d29338a225616821d3e8b4d807726f47fa29369b9a6f54e77521",
+                         "DriverOpts": null,
+                         "IPAMConfig": null,
+                         "Links": null,
+                         "Aliases": [
+                              "58cd4dfbf7a9"
+                         ]
+                    }
+               }
+          },
+          "Namespace": "",
+          "IsInfra": false,
+          "IsService": false,
+          "KubeExitCodePropagation": "invalid",
+          "lockNumber": 5,
+          "Config": {
+               "Hostname": "58cd4dfbf7a9",
+               "Domainname": "",
+               "User": "",
+               "AttachStdin": false,
+               "AttachStdout": false,
+               "AttachStderr": false,
+               "Tty": false,
+               "OpenStdin": false,
+               "StdinOnce": false,
+               "Env": [
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "container=podman",
+                    "CADDY_VERSION=v2.11.9",
+                    "XDG_CONFIG_HOME=/config",
+                    "XDG_DATA_HOME=/data",
+                    "HOME=/root",
+                    "HOSTNAME=58cd4dfbf7a9"
+               ],
+               "Cmd": [
+                    "caddy",
+                    "run",
+                    "--config",
+                    "/etc/caddy/Caddyfile",
+                    "--adapter",
+                    "caddyfile"
+               ],
+               "Image": "docker.io/library/caddy:2-alpine",
+               "Volumes": null,
+               "WorkingDir": "/srv",
+               "Entrypoint": null,
+               "OnBuild": null,
+               "Labels": {
+                    "PODMAN_SYSTEMD_UNIT": "caddy.service",
+                    "org.opencontainers.image.description": "a powerful, enterprise-ready, open source web server with automatic HTTPS written in Go",
+                    "org.opencontainers.image.documentation": "https://caddyserver.com/docs",
+                    "org.opencontainers.image.licenses": "Apache-2.0",
+                    "org.opencontainers.image.source": "https://github.com/caddyserver/caddy-docker",
+                    "org.opencontainers.image.title": "Caddy",
+                    "org.opencontainers.image.url": "https://caddyserver.com",
+                    "org.opencontainers.image.vendor": "Light Code Labs",
+                    "org.opencontainers.image.version": "v2.11.9"
+               },
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "15",
+                    "org.systemd.property.KillSignal": "15",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "StopSignal": "SIGTERM",
+               "HealthcheckOnFailureAction": "none",
+               "HealthLogDestination": "local",
+               "HealthcheckMaxLogCount": 5,
+               "HealthcheckMaxLogSize": 500,
+               "CreateCommand": [
+                    "/usr/bin/podman",
+                    "run",
+                    "--name",
+                    "caddy",
+                    "--replace",
+                    "--rm",
+                    "--cgroups=split",
+                    "--network",
+                    "makeshack",
+                    "--sdnotify=conmon",
+                    "-d",
+                    "-v",
+                    "/home/makeshack/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro",
+                    "-v",
+                    "caddydata:/data",
+                    "--publish",
+                    "8443:8443",
+                    "docker.io/library/caddy:2-alpine"
+               ],
+               "Umask": "0022",
+               "Timeout": 0,
+               "StopTimeout": 10,
+               "Passwd": true,
+               "sdNotifyMode": "conmon",
+               "sdNotifySocket": "/run/user/1000/systemd/notify",
+               "ExposedPorts": {
+                    "2019/tcp": {},
+                    "443/tcp": {},
+                    "443/udp": {},
+                    "80/tcp": {},
+                    "8443/tcp": {}
+               }
+          },
+          "HostConfig": {
+               "Binds": [
+                    "caddydata:/data:rprivate,nosuid,nodev,rbind",
+                    "/home/makeshack/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro,rprivate,rbind"
+               ],
+               "CgroupManager": "systemd",
+               "CgroupMode": "private",
+               "ContainerIDFile": "",
+               "LogConfig": {
+                    "Type": "journald",
+                    "Config": null,
+                    "Path": "",
+                    "Tag": "",
+                    "Size": "-1B"
+               },
+               "NetworkMode": "bridge",
+               "PortBindings": {
+                    "8443/tcp": [
+                         {
+                              "HostIp": "0.0.0.0",
+                              "HostPort": "8443"
+                         }
+                    ]
+               },
+               "RestartPolicy": {
+                    "Name": "no",
+                    "MaximumRetryCount": 0
+               },
+               "AutoRemove": true,
+               "AutoRemoveImage": false,
+               "Annotations": {
+                    "io.container.manager": "libpod",
+                    "io.podman.annotations.autoremove": "TRUE",
+                    "org.opencontainers.image.stopSignal": "15",
+                    "org.systemd.property.KillSignal": "15",
+                    "org.systemd.property.TimeoutStopUSec": "uint64 10000000"
+               },
+               "VolumeDriver": "",
+               "VolumesFrom": null,
+               "CapAdd": [],
+               "CapDrop": [],
+               "Dns": [],
+               "DnsOptions": [],
+               "DnsSearch": [],
+               "ExtraHosts": [],
+               "HostsFile": "",
+               "GroupAdd": [],
+               "IpcMode": "shareable",
+               "Cgroup": "",
+               "Cgroups": "default",
+               "Links": null,
+               "OomScoreAdj": 0,
+               "PidMode": "private",
+               "Privileged": false,
+               "PublishAllPorts": false,
+               "ReadonlyRootfs": false,
+               "SecurityOpt": [],
+               "Tmpfs": {},
+               "UTSMode": "private",
+               "UsernsMode": "",
+               "ShmSize": 65536000,
+               "Runtime": "oci",
+               "ConsoleSize": [
+                    0,
+                    0
+               ],
+               "Isolation": "",
+               "CpuShares": 0,
+               "Memory": 0,
+               "NanoCpus": 0,
+               "CgroupParent": "",
+               "BlkioWeight": 0,
+               "BlkioWeightDevice": null,
+               "BlkioDeviceReadBps": null,
+               "BlkioDeviceWriteBps": null,
+               "BlkioDeviceReadIOps": null,
+               "BlkioDeviceWriteIOps": null,
+               "CpuPeriod": 0,
+               "CpuQuota": 0,
+               "CpuRealtimePeriod": 0,
+               "CpuRealtimeRuntime": 0,
+               "CpusetCpus": "",
+               "CpusetMems": "",
+               "Devices": [],
+               "DiskQuota": 0,
+               "KernelMemory": 0,
+               "MemoryReservation": 0,
+               "MemorySwap": 0,
+               "MemorySwappiness": 0,
+               "OomKillDisable": false,
+               "PidsLimit": 2048,
+               "Ulimits": [
+                    {
+                         "Name": "RLIMIT_NOFILE",
+                         "Soft": 1048576,
+                         "Hard": 1048576
+                    },
+                    {
+                         "Name": "RLIMIT_NPROC",
+                         "Soft": 63789,
+                         "Hard": 63789
+                    }
+               ],
+               "CpuCount": 0,
+               "CpuPercent": 0,
+               "IOMaximumIOps": 0,
+               "IOMaximumBandwidth": 0,
+               "CgroupConf": null
+          },
+          "UseImageHosts": false,
+          "UseImageHostname": false
+     }
+]
