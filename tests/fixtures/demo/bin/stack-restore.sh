@@ -2,13 +2,14 @@
 set -euo pipefail
 umask 077
 
-if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 <backup.tar.age> <age-private-key-file>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "Usage: $0 <backup.tar.age> <age-private-key-file> [rclone-conf]" >&2
   exit 1
 fi
 
 ARCHIVE="$1"
 KEY_FILE="$2"
+RCLONE_CONF_ARG="${3:-}"
 
 test -f "$ARCHIVE" || { echo "Missing archive: $ARCHIVE" >&2; exit 1; }
 test -f "$KEY_FILE" || { echo "Missing key file: $KEY_FILE" >&2; exit 1; }
@@ -39,15 +40,39 @@ if [ -d "$WORK/config/systemd/user" ] && [ -n "$(ls -A "$WORK/config/systemd/use
   cp "$WORK/config/systemd/user/"* "$HOME/.config/systemd/user/"
 fi
 
-echo "[4/6] Loading app OCI image and pulling base images..."
-cp "$WORK/images/demo-rails.oci.tar" "$HOME/.local/share/stack/images/"
-podman load -i "$HOME/.local/share/stack/images/demo-rails.oci.tar"
+echo "[4/6] Fetching, verifying, and loading pinned app OCI image..."
+IMAGE_KEY="$(grep '^image_key=' "$WORK/manifest.txt" | cut -d= -f2-)"
+IMAGE_SHA256="$(grep '^image_sha256=' "$WORK/manifest.txt" | cut -d= -f2-)"
+test -n "$IMAGE_KEY" || { echo "Missing image_key in manifest.txt" >&2; exit 1; }
+test -n "$IMAGE_SHA256" || { echo "Missing image_sha256 in manifest.txt" >&2; exit 1; }
+
+if [ -n "$RCLONE_CONF_ARG" ]; then
+  RCLONE_CONF="$RCLONE_CONF_ARG"
+elif [ -f /tmp/rclone.conf ]; then
+  RCLONE_CONF="/tmp/rclone.conf"
+else
+  RCLONE_CONF="$HOME/.config/stack/rclone.conf"
+fi
+test -f "$RCLONE_CONF" || { echo "Missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+
+# shellcheck source=/dev/null
+source "$HOME/.config/stack/backup.env"
+: "${BACKUP_BUCKET:?BACKUP_BUCKET is not set in $HOME/.config/stack/backup.env}"
+
+IMAGE_ARCHIVE="$WORK/image.oci.tar.age"
+IMAGE_TAR="$HOME/.local/share/stack/images/demo-rails.oci.tar"
+rclone --config "$RCLONE_CONF" copyto \
+  "backups:${BACKUP_BUCKET}/${IMAGE_KEY}" \
+  "$IMAGE_ARCHIVE"
+age -d -i "$KEY_FILE" "$IMAGE_ARCHIVE" > "$IMAGE_TAR"
+echo "${IMAGE_SHA256}  ${IMAGE_TAR}" | sha256sum -c -
+podman load -i "$IMAGE_TAR"
 podman pull docker.io/library/postgres:17-alpine docker.io/library/caddy:2-alpine
 
 echo "[5/6] Restoring PostgreSQL database and Active Storage volume..."
 systemctl --user daemon-reload
 systemctl --user start storage-volume.service
-podman volume import storage "$WORK/storage.tar"
+gzip -dc "$WORK/storage.tar.gz" | podman volume import storage -
 
 systemctl --user start postgres.service
 for _ in $(seq 1 30); do

@@ -17,10 +17,13 @@ rclone --config /tmp/rclone.conf copyto \
 ~~~
 
 ## 2. Decrypt and restore
+`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` via `/tmp/rclone.conf` (or an optional 3rd `[rclone-conf]` argument), and verifies its SHA-256 checksum before calling `podman load`.
 ~~~bash
 chmod 600 /tmp/recovery.key
-./stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key
+./stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key /tmp/rclone.conf
 ~~~
+
+> **Retention note:** Keep the R2 **Default Multipart Abort Rule** enabled, and scope any age-based expiry rule (e.g., 30–90 days) strictly to the `backups/` prefix so content-addressed archives under `images/` never expire out from under older backups.
 
 ## 3. Clean up temporary recovery material
 ~~~bash
