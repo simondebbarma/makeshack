@@ -1,0 +1,110 @@
+use crate::apply::MANAGED_HEADER;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
+        .filter_map(|res| res.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let header = MANAGED_HEADER.as_bytes();
+    let mut ejected = 0;
+
+    for path in entries {
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if let Some(stripped) = bytes.strip_prefix(header) {
+            if dry_run {
+                println!("WOULD EJECT {}", path.display());
+            } else {
+                fs::write(&path, stripped)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                println!("EJECTED {}", path.display());
+            }
+            ejected += 1;
+        }
+    }
+
+    Ok(ejected)
+}
+
+pub fn run_eject(systemd_dir: &Path, stack_dir: &Path, dry_run: bool) -> Result<usize, String> {
+    let mut total = 0;
+    total += eject_dir(systemd_dir, dry_run)?;
+    total += eject_dir(stack_dir, dry_run)?;
+    if total == 0 {
+        println!("NOTHING TO EJECT (no managed files found)");
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apply::{run_apply, MANAGED_HEADER};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("makeshack-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn apply_then_eject_roundtrips_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = temp_dir("eject-test");
+        let systemd_dir = tmp.join("systemd");
+        let stack_dir = tmp.join("stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+
+        // Plant an unmanaged file that eject must not touch
+        let secret_file = stack_dir.join("postgres.env");
+        fs::write(&secret_file, "POSTGRES_PASSWORD=keepme\n").unwrap();
+
+        // Apply to temp dirs (reload=false)
+        run_apply(
+            &root.join("makeshack.toml"),
+            &systemd_dir,
+            &stack_dir,
+            false,
+            false,
+            false,
+        )
+        .expect("apply should succeed");
+
+        // Eject should strip headers from all 8 managed files
+        let count = run_eject(&systemd_dir, &stack_dir, false).expect("eject should succeed");
+        assert_eq!(count, 8);
+
+        // Unmanaged file is untouched
+        assert_eq!(
+            fs::read_to_string(&secret_file).unwrap(),
+            "POSTGRES_PASSWORD=keepme\n"
+        );
+
+        // Ejected Caddyfile matches demo fixture verbatim with no managed header
+        let caddy = fs::read_to_string(stack_dir.join("Caddyfile")).unwrap();
+        assert!(!caddy.starts_with(MANAGED_HEADER));
+        let fixture = fs::read_to_string(root.join("tests/fixtures/demo/stack/Caddyfile")).unwrap();
+        assert_eq!(caddy, fixture);
+
+        // Second eject is a clean no-op
+        let count2 = run_eject(&systemd_dir, &stack_dir, false).expect("second eject should succeed");
+        assert_eq!(count2, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

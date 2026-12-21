@@ -1,4 +1,5 @@
 mod apply;
+mod eject;
 
 use serde::Deserialize;
 use std::env;
@@ -274,9 +275,43 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("eject") => {
+            let home = env::var("HOME").unwrap_or_default();
+            let mut systemd_dir = PathBuf::from(&home).join(".config/containers/systemd");
+            let mut stack_dir = PathBuf::from(&home).join(".config/stack");
+            let mut dry_run = false;
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--systemd-dir" => {
+                        if let Some(v) = args.next() {
+                            systemd_dir = PathBuf::from(v);
+                        }
+                    }
+                    "--stack-dir" => {
+                        if let Some(v) = args.next() {
+                            stack_dir = PathBuf::from(v);
+                        }
+                    }
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        eprintln!("unknown eject flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            match eject::run_eject(&systemd_dir, &stack_dir, dry_run) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
             eprintln!(
-                "usage: makeshack <check|status [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]>"
+                "usage: makeshack <check|status [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]>"
             );
             ExitCode::from(2)
         }
