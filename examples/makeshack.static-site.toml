@@ -1,0 +1,18 @@
+schema_version = "0.1.1"
+
+[networks.web]
+
+[volumes.caddydata]
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["web"]
+ports = ["8443:8443"]
+volume = "caddydata"
+volumes = ["%h/.config/stack/site:/srv/static:ro,Z"]
+disable_redirects = true
+
+[[caddy.routes]]
+host = "localhost:8443"
+tls = "internal"
+root = "/srv/static"
