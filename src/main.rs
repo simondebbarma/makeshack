@@ -1,3 +1,5 @@
+mod apply;
+
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -227,8 +229,55 @@ fn main() -> ExitCode {
             }
             cmd_status(fixture)
         }
+        Some("apply") => {
+            let home = env::var("HOME").unwrap_or_default();
+            let mut config = PathBuf::from("makeshack.toml");
+            let mut systemd_dir = PathBuf::from(&home).join(".config/containers/systemd");
+            let mut stack_dir = PathBuf::from(&home).join(".config/stack");
+            let mut dry_run = false;
+            let mut force = false;
+            let mut reload = true;
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--config" => {
+                        if let Some(v) = args.next() {
+                            config = PathBuf::from(v);
+                        }
+                    }
+                    "--systemd-dir" => {
+                        if let Some(v) = args.next() {
+                            systemd_dir = PathBuf::from(v);
+                            reload = false;
+                        }
+                    }
+                    "--stack-dir" => {
+                        if let Some(v) = args.next() {
+                            stack_dir = PathBuf::from(v);
+                        }
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--force" => force = true,
+                    "--no-reload" => reload = false,
+                    other => {
+                        eprintln!("unknown apply flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            match apply::run_apply(&config, &systemd_dir, &stack_dir, dry_run, force, reload) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: makeshack <check|status [--fixture <path>]>");
+            eprintln!(
+                "usage: makeshack <check|status [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]>"
+            );
             ExitCode::from(2)
         }
     }

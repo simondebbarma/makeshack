@@ -24,12 +24,19 @@ One-way dependencies by design: **if Makeshack disappears tomorrow, your node ke
   * `makeshack apply` — emit Quadlets and config with `# managed-by: makeshack` headers
   * `makeshack eject` — strip management headers cleanly with zero container restarts
 
+## Prerequisites & Testing Today
+
+- **Host:** Linux with systemd user services and lingering enabled (tested on Ubuntu 26.04 WSL2; target hosts include Ubuntu 26.04 VPS and Raspberry Pi 4).
+- **Container runtime:** Podman 5.x (rootless Quadlets, `pasta`/rootless networking).
+- **Backup/restore tools (optional):** `age` (public key on node, private key offline) and `rclone` configured for an Object Lock–capable bucket (e.g., Cloudflare R2).
+- **Current flow:** Use [RESTORE.md](RESTORE.md) to validate clean-room recovery, and treat `examples/rails-demo/` plus `tests/fixtures/demo/` as the reference inputs for the upcoming Rust CLI. CLI quickstart docs will land with `v0.1.0`.
+
 ## Repository Layout
 
 * `RESTORE.md` — clean-room disaster-recovery runbook (no Makeshack CLI required).
 * `examples/rails-demo/` — reference Rails + PostgreSQL + Active Storage app used to validate the stack and OCI archive restore flow.
 * `tests/fixtures/` — Quadlet templates, `Caddyfile`, reference backup/restore scripts, and the Podman 5.x inspect fixture (`podman_inspect_5x.json`).
-* `src/` / `Cargo.toml` — single-crate Rust CLI (starting at Step 14).
+* `src/Cargo.toml` — single-crate Rust CLI (starting at Step 14).
 
 ## Current Progress (13 / 19)
 

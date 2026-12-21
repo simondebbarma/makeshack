@@ -30,3 +30,7 @@ examples/rails-demo/db/*.sqlite3*
 Thumbs.db
 *.swp
 *~
+
+# Added by cargo
+
+/target
