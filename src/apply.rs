@@ -256,6 +256,20 @@ pub struct StackIr {
     caddy: Option<CaddyIr>,
 }
 
+impl StackIr {
+    pub fn container_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .services
+            .values()
+            .map(|s| s.container_name.clone())
+            .collect();
+        if self.caddy.is_some() {
+            names.push("caddy".to_string());
+        }
+        names
+    }
+}
+
 fn validate_schema_version(ver: Option<&str>) -> Result<(), String> {
     if let Some(v) = ver {
         if !matches!(v, "0.1" | "0.1.1" | "1") {

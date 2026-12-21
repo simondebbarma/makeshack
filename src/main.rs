@@ -162,7 +162,60 @@ fn cmd_check() -> ExitCode {
     }
 }
 
-fn cmd_status(fixture: Option<PathBuf>) -> ExitCode {
+fn parse_ps_ids(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn load_container_names_from_config(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let ir = apply::parse_stack(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(ir.container_names())
+}
+
+fn filter_containers_by_name(
+    containers: Vec<PodmanContainer>,
+    names: &[String],
+) -> Vec<PodmanContainer> {
+    containers
+        .into_iter()
+        .filter(|c| {
+            let trimmed = c.name.trim_start_matches('/');
+            names.iter().any(|n| n == trimmed)
+        })
+        .collect()
+}
+
+fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
+    let configured_names = match &config {
+        Some(path) => match load_container_names_from_config(path) {
+            Ok(names) => Some(names),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => {
+            let default_cfg = PathBuf::from("makeshack.toml");
+            if fixture.is_none() && default_cfg.exists() {
+                match load_container_names_from_config(&default_cfg) {
+                    Ok(names) => Some(names),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    };
+
     let raw = match fixture {
         Some(path) => match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -171,32 +224,67 @@ fn cmd_status(fixture: Option<PathBuf>) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => match Command::new("podman")
-            .args(["inspect", "postgres", "rails", "caddy"])
-            .output()
-        {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
-            Ok(out) => {
-                eprintln!(
-                    "podman inspect failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                return ExitCode::from(2);
+        None => {
+            let targets = match &configured_names {
+                Some(names) => names.clone(),
+                None => match Command::new("podman").args(["ps", "-aq"]).output() {
+                    Ok(out) if out.status.success() => {
+                        parse_ps_ids(&String::from_utf8_lossy(&out.stdout))
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "podman ps failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("failed to run podman: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+
+            if targets.is_empty() {
+                println!("No containers found");
+                return ExitCode::SUCCESS;
             }
-            Err(e) => {
-                eprintln!("failed to run podman: {e}");
-                return ExitCode::from(2);
+
+            let mut cmd = Command::new("podman");
+            cmd.arg("inspect").args(&targets);
+            match cmd.output() {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+                Ok(out) => {
+                    eprintln!(
+                        "podman inspect failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    return ExitCode::from(2);
+                }
+                Err(e) => {
+                    eprintln!("failed to run podman: {e}");
+                    return ExitCode::from(2);
+                }
             }
-        },
+        }
     };
 
-    let containers = match parse_containers_json(&raw) {
+    let mut containers = match parse_containers_json(&raw) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
+
+    if let Some(names) = &configured_names {
+        containers = filter_containers_by_name(containers, names);
+    }
+
+    if containers.is_empty() {
+        println!("No containers found");
+        return ExitCode::SUCCESS;
+    }
 
     for c in &containers {
         let name = c.name.trim_start_matches('/');
@@ -222,13 +310,27 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some("check") => cmd_check(),
         Some("status") => {
+            let mut config = None;
             let mut fixture = None;
             while let Some(arg) = args.next() {
-                if arg == "--fixture" {
-                    fixture = args.next().map(PathBuf::from);
+                match arg.as_str() {
+                    "--config" => {
+                        if let Some(v) = args.next() {
+                            config = Some(PathBuf::from(v));
+                        }
+                    }
+                    "--fixture" => {
+                        if let Some(v) = args.next() {
+                            fixture = Some(PathBuf::from(v));
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown status flag: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
-            cmd_status(fixture)
+            cmd_status(config, fixture)
         }
         Some("apply") => {
             let home = env::var("HOME").unwrap_or_default();
@@ -311,7 +413,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: makeshack <check|status [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]>"
+                "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]>"
             );
             ExitCode::from(2)
         }
@@ -340,6 +442,65 @@ mod tests {
                 "missing {expected} in fixture; got {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_ps_aq_output_and_handles_empty() {
+        assert_eq!(parse_ps_ids(""), Vec::<String>::new());
+        assert_eq!(parse_ps_ids("  \n\t\n"), Vec::<String>::new());
+        assert_eq!(
+            parse_ps_ids("abc123\ndef456\n"),
+            vec!["abc123".to_string(), "def456".to_string()]
+        );
+    }
+
+    #[test]
+    fn loads_container_names_from_legacy_and_generalized_configs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        let legacy_names = load_container_names_from_config(&root.join("makeshack.toml"))
+            .expect("legacy config should load");
+        assert_eq!(legacy_names, vec!["postgres", "rails", "caddy"]);
+
+        let gen_names = load_container_names_from_config(
+            &root.join("tests/fixtures/generalized/makeshack.toml"),
+        )
+        .expect("generalized config should load");
+        assert_eq!(gen_names, vec!["api", "db", "caddy"]);
+
+        let static_names = load_container_names_from_config(
+            &root.join("tests/fixtures/static_site/makeshack.toml"),
+        )
+        .expect("static site config should load");
+        assert_eq!(static_names, vec!["caddy"]);
+    }
+
+    #[test]
+    fn filters_podman_5x_fixture_by_config_services() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = fs::read_to_string(root.join("tests/fixtures/podman_inspect_5x.json"))
+            .expect("fixture should be readable");
+
+        let static_names = load_container_names_from_config(
+            &root.join("tests/fixtures/static_site/makeshack.toml"),
+        )
+        .expect("static site config should load");
+        let parsed = parse_containers_json(&raw).expect("fixture should parse");
+        let filtered = filter_containers_by_name(parsed, &static_names);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name.trim_start_matches('/'), "caddy");
+
+        let gen_names = load_container_names_from_config(
+            &root.join("tests/fixtures/generalized/makeshack.toml"),
+        )
+        .expect("generalized config should load");
+        let parsed = parse_containers_json(&raw).expect("fixture should parse");
+        let filtered = filter_containers_by_name(parsed, &gen_names);
+        let got: Vec<&str> = filtered
+            .iter()
+            .map(|c| c.name.trim_start_matches('/'))
+            .collect();
+        assert_eq!(got, vec!["caddy"]);
     }
 
     #[test]
