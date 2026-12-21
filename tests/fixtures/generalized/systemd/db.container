@@ -1,0 +1,22 @@
+[Unit]
+Description=App Database
+
+[Container]
+Image=docker.io/library/postgres:17-alpine
+ContainerName=db
+Network=appnet.network
+Volume=dbdata.volume:/var/lib/postgresql/data
+Environment=POSTGRES_DB=api_prod
+Environment=POSTGRES_USER=api
+EnvironmentFile=%h/.config/stack/db.env
+HealthCmd=pg_isready -U api -d api_prod
+HealthInterval=10s
+HealthRetries=5
+HealthStartPeriod=15s
+HealthTimeout=5s
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

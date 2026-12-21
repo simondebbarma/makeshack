@@ -1,0 +1,17 @@
+[Unit]
+Description=Makeshack Caddy
+
+[Container]
+Image=docker.io/library/caddy:2-alpine
+ContainerName=caddy
+Network=web.network
+PublishPort=8443:8443
+Volume=%h/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro
+Volume=caddydata.volume:/data
+Volume=%h/.config/stack/site:/srv/static:ro,Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

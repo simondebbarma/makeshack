@@ -1,0 +1,22 @@
+[Unit]
+Description=API Service
+After=db.service
+Requires=db.service
+
+[Container]
+Image=ghcr.io/example/api:1.0
+ContainerName=api
+Network=appnet.network
+PublishPort=127.0.0.1:3000:3000
+Environment=PORT=3000
+Environment=RUST_LOG=info
+Exec=/app/api --port 3000
+User=1000:1000
+UserNS=keep-id
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
