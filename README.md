@@ -11,7 +11,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 [![Rust: Static musl](https://img.shields.io/badge/Rust-static%20musl%20(~1.3MB)-orange.svg?style=flat-square)](#architecture)
 [![Arch: x86_64 | aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey.svg?style=flat-square)](#verified-environments)
 
-[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
+[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Docs](docs/getting-started.md) · [Backups & Recovery](#backups--clean-room-recovery)
 
 </div>
 
@@ -231,6 +231,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` binary & helper-script release pipeline with `SHA256SUMS.txt` (gated on checks)
+* [`docs/`](docs/) — plain Markdown guides ([getting started](docs/getting-started.md), [schema](docs/schema.md), [backups & restore](docs/backups-and-restore.md), [quirks](docs/quirks.md), [conventions](docs/conventions.md))
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
 * [`tests/fixtures/`](tests/fixtures/) — byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `podman_inspect_5x.json`)
 
