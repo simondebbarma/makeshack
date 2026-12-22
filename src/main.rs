@@ -35,6 +35,121 @@ struct PodmanHealth {
     status: String,
 }
 
+const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup>";
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn resolve_dir(
+    explicit: Option<PathBuf>,
+    home: Option<&str>,
+    suffix: &str,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    let home = home
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "HOME is not set or empty".to_string())?;
+    Ok(PathBuf::from(home).join(suffix))
+}
+
+fn next_flag_value<I>(args: &mut I, flag: &str) -> Result<PathBuf, String>
+where
+    I: Iterator<Item = String>,
+{
+    match args.next() {
+        Some(v) if !v.is_empty() => Ok(PathBuf::from(v)),
+        _ => Err(format!("missing value for {flag}")),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StatusArgs {
+    config: Option<PathBuf>,
+    fixture: Option<PathBuf>,
+}
+
+fn parse_status_args<I>(mut args: I) -> Result<StatusArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = StatusArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => parsed.config = Some(next_flag_value(&mut args, "--config")?),
+            "--fixture" => parsed.fixture = Some(next_flag_value(&mut args, "--fixture")?),
+            other => return Err(format!("unknown status flag: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApplyArgs {
+    config: PathBuf,
+    systemd_dir: Option<PathBuf>,
+    stack_dir: Option<PathBuf>,
+    dry_run: bool,
+    force: bool,
+    reload: bool,
+}
+
+fn parse_apply_args<I>(mut args: I) -> Result<ApplyArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = ApplyArgs {
+        config: PathBuf::from("makeshack.toml"),
+        systemd_dir: None,
+        stack_dir: None,
+        dry_run: false,
+        force: false,
+        reload: true,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => parsed.config = next_flag_value(&mut args, "--config")?,
+            "--systemd-dir" => {
+                parsed.systemd_dir = Some(next_flag_value(&mut args, "--systemd-dir")?);
+                parsed.reload = false;
+            }
+            "--stack-dir" => parsed.stack_dir = Some(next_flag_value(&mut args, "--stack-dir")?),
+            "--dry-run" => parsed.dry_run = true,
+            "--force" => parsed.force = true,
+            "--no-reload" => parsed.reload = false,
+            other => return Err(format!("unknown apply flag: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EjectArgs {
+    systemd_dir: Option<PathBuf>,
+    stack_dir: Option<PathBuf>,
+    dry_run: bool,
+}
+
+fn parse_eject_args<I>(mut args: I) -> Result<EjectArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = EjectArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--systemd-dir" => {
+                parsed.systemd_dir = Some(next_flag_value(&mut args, "--systemd-dir")?);
+            }
+            "--stack-dir" => parsed.stack_dir = Some(next_flag_value(&mut args, "--stack-dir")?),
+            "--dry-run" => parsed.dry_run = true,
+            other => return Err(format!("unknown eject flag: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
 fn parse_containers_json(raw: &str) -> Result<Vec<PodmanContainer>, String> {
     serde_json::from_str::<Vec<PodmanContainer>>(raw)
         .map_err(|e| format!("failed to parse podman inspect JSON: {e}"))
@@ -126,16 +241,23 @@ fn cmd_check() -> ExitCode {
     }
 
     // 5. Systemd user lingering
-    let user = env::var("USER").unwrap_or_default();
-    match Command::new("loginctl")
-        .args(["show-user", &user, "-p", "Linger", "--value"])
-        .output()
-    {
-        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "yes" => {
-            println!("OK   linger: enabled for {user}");
-        }
-        _ => {
-            println!("WARN linger: not enabled (run: sudo loginctl enable-linger {user})");
+    match non_empty_env("USER") {
+        Some(user) => match Command::new("loginctl")
+            .args(["show-user", &user, "-p", "Linger", "--value"])
+            .output()
+        {
+            Ok(out)
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).trim() == "yes" =>
+            {
+                println!("OK   linger: enabled for {user}");
+            }
+            _ => {
+                println!("WARN linger: not enabled (run: sudo loginctl enable-linger {user})");
+            }
+        },
+        None => {
+            println!("WARN linger: could not determine user (USER is not set or empty)");
         }
     }
 
@@ -156,10 +278,16 @@ fn cmd_check() -> ExitCode {
     }
 
     // 7. Backup readiness probes (OK / WARN only, never FAIL)
-    let home = env::var("HOME").unwrap_or_default();
-    let stack_dir = PathBuf::from(&home).join(".config/stack");
-    for line in check_backup_files(&stack_dir) {
-        println!("{line}");
+    match non_empty_env("HOME") {
+        Some(home) => {
+            let stack_dir = PathBuf::from(home).join(".config/stack");
+            for line in check_backup_files(&stack_dir) {
+                println!("{line}");
+            }
+        }
+        None => {
+            println!("WARN backup files: skipped (HOME is not set or empty)");
+        }
     }
 
     let enabled_out = Command::new("systemctl")
@@ -230,9 +358,6 @@ fn format_backup_failure(stderr: &str) -> String {
 }
 
 fn cmd_backup() -> ExitCode {
-    let home = env::var("HOME").unwrap_or_default();
-    let fallback_script = PathBuf::from(&home).join(".local/bin/stack-backup.sh");
-
     match Command::new("systemctl")
         .args(["--user", "start", "stack-backup.service"])
         .output()
@@ -240,21 +365,31 @@ fn cmd_backup() -> ExitCode {
         Ok(out) if out.status.success() => ExitCode::SUCCESS,
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if is_unit_not_found(&stderr) && fallback_script.is_file() {
-                match Command::new(&fallback_script).status() {
-                    Ok(status) if status.success() => ExitCode::SUCCESS,
-                    Ok(status) => {
-                        eprintln!(
-                            "error: {} exited with status {}",
-                            fallback_script.display(),
-                            status.code().unwrap_or(1)
-                        );
-                        ExitCode::from(1)
+            if is_unit_not_found(&stderr) {
+                let Some(home) = non_empty_env("HOME") else {
+                    eprintln!("{}", format_backup_failure(&stderr));
+                    return ExitCode::from(1);
+                };
+                let fallback_script = PathBuf::from(home).join(".local/bin/stack-backup.sh");
+                if fallback_script.is_file() {
+                    match Command::new(&fallback_script).status() {
+                        Ok(status) if status.success() => ExitCode::SUCCESS,
+                        Ok(status) => {
+                            eprintln!(
+                                "error: {} exited with status {}",
+                                fallback_script.display(),
+                                status.code().unwrap_or(1)
+                            );
+                            ExitCode::from(1)
+                        }
+                        Err(e) => {
+                            eprintln!("error: failed to run {}: {e}", fallback_script.display());
+                            ExitCode::from(1)
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("error: failed to run {}: {e}", fallback_script.display());
-                        ExitCode::from(1)
-                    }
+                } else {
+                    eprintln!("{}", format_backup_failure(&stderr));
+                    ExitCode::from(1)
                 }
             } else {
                 eprintln!("{}", format_backup_failure(&stderr));
@@ -274,6 +409,53 @@ fn parse_ps_ids(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+fn parse_ps_names(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn partition_configured_targets(
+    configured: &[String],
+    existing: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for name in configured {
+        if existing.iter().any(|e| e == name) {
+            present.push(name.clone());
+        } else {
+            missing.push(name.clone());
+        }
+    }
+    (present, missing)
+}
+
+fn format_status_lines(containers: &[PodmanContainer], missing: &[String]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(containers.len() + missing.len());
+    for c in containers {
+        let name = c.name.trim_start_matches('/');
+        let health = c
+            .state
+            .health
+            .as_ref()
+            .map(|h| h.status.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let short_id: String = c.id.chars().take(12).collect();
+        lines.push(format!(
+            "{name:<10} status={:<10} running={:<5} health={health:<8} image={} id={short_id}",
+            c.state.status, c.state.running, c.image_name
+        ));
+    }
+    for name in missing {
+        lines.push(format!("{name:<10} status=missing"));
+    }
+    lines
 }
 
 fn load_container_names_from_config(path: &std::path::Path) -> Result<Vec<String>, String> {
@@ -322,6 +504,7 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
         }
     };
 
+    let mut missing_names: Vec<String> = Vec::new();
     let raw = match fixture {
         Some(path) => match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -332,7 +515,34 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
         },
         None => {
             let targets = match &configured_names {
-                Some(names) => names.clone(),
+                Some(names) => {
+                    if names.is_empty() {
+                        println!("No containers found");
+                        return ExitCode::SUCCESS;
+                    }
+                    let existing = match Command::new("podman")
+                        .args(["ps", "-a", "--format", "{{.Names}}"])
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => {
+                            parse_ps_names(&String::from_utf8_lossy(&out.stdout))
+                        }
+                        Ok(out) => {
+                            eprintln!(
+                                "podman ps failed: {}",
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            );
+                            return ExitCode::from(2);
+                        }
+                        Err(e) => {
+                            eprintln!("failed to run podman: {e}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    let (present, missing) = partition_configured_targets(names, &existing);
+                    missing_names = missing;
+                    present
+                }
                 None => match Command::new("podman").args(["ps", "-aq"]).output() {
                     Ok(out) if out.status.success() => {
                         parse_ps_ids(&String::from_utf8_lossy(&out.stdout))
@@ -352,7 +562,13 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
             };
 
             if targets.is_empty() {
-                println!("No containers found");
+                if missing_names.is_empty() {
+                    println!("No containers found");
+                } else {
+                    for line in format_status_lines(&[], &missing_names) {
+                        println!("{line}");
+                    }
+                }
                 return ExitCode::SUCCESS;
             }
 
@@ -384,28 +600,22 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
     };
 
     if let Some(names) = &configured_names {
+        let present_names: Vec<String> = containers
+            .iter()
+            .map(|c| c.name.trim_start_matches('/').to_string())
+            .collect();
+        let (_, missing) = partition_configured_targets(names, &present_names);
+        missing_names = missing;
         containers = filter_containers_by_name(containers, names);
     }
 
-    if containers.is_empty() {
+    if containers.is_empty() && missing_names.is_empty() {
         println!("No containers found");
         return ExitCode::SUCCESS;
     }
 
-    for c in &containers {
-        let name = c.name.trim_start_matches('/');
-        let health = c
-            .state
-            .health
-            .as_ref()
-            .map(|h| h.status.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("none");
-        let short_id: String = c.id.chars().take(12).collect();
-        println!(
-            "{name:<10} status={:<10} running={:<5} health={health:<8} image={} id={short_id}",
-            c.state.status, c.state.running, c.image_name
-        );
+    for line in format_status_lines(&containers, &missing_names) {
+        println!("{line}");
     }
 
     ExitCode::SUCCESS
@@ -415,67 +625,49 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("check") => cmd_check(),
-        Some("status") => {
-            let mut config = None;
-            let mut fixture = None;
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--config" => {
-                        if let Some(v) = args.next() {
-                            config = Some(PathBuf::from(v));
-                        }
-                    }
-                    "--fixture" => {
-                        if let Some(v) = args.next() {
-                            fixture = Some(PathBuf::from(v));
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown status flag: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
+        Some("status") => match parse_status_args(args) {
+            Ok(parsed) => cmd_status(parsed.config, parsed.fixture),
+            Err(e) => {
+                eprintln!("error: {e}\n{USAGE}");
+                ExitCode::from(2)
             }
-            cmd_status(config, fixture)
-        }
+        },
         Some("apply") => {
-            let home = env::var("HOME").unwrap_or_default();
-            let mut config = PathBuf::from("makeshack.toml");
-            let mut systemd_dir = PathBuf::from(&home).join(".config/containers/systemd");
-            let mut stack_dir = PathBuf::from(&home).join(".config/stack");
-            let mut dry_run = false;
-            let mut force = false;
-            let mut reload = true;
-
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--config" => {
-                        if let Some(v) = args.next() {
-                            config = PathBuf::from(v);
-                        }
-                    }
-                    "--systemd-dir" => {
-                        if let Some(v) = args.next() {
-                            systemd_dir = PathBuf::from(v);
-                            reload = false;
-                        }
-                    }
-                    "--stack-dir" => {
-                        if let Some(v) = args.next() {
-                            stack_dir = PathBuf::from(v);
-                        }
-                    }
-                    "--dry-run" => dry_run = true,
-                    "--force" => force = true,
-                    "--no-reload" => reload = false,
-                    other => {
-                        eprintln!("unknown apply flag: {other}");
-                        return ExitCode::from(2);
-                    }
+            let parsed = match parse_apply_args(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}\n{USAGE}");
+                    return ExitCode::from(2);
                 }
-            }
+            };
+            let home = non_empty_env("HOME");
+            let systemd_dir = match resolve_dir(
+                parsed.systemd_dir,
+                home.as_deref(),
+                ".config/containers/systemd",
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let stack_dir = match resolve_dir(parsed.stack_dir, home.as_deref(), ".config/stack") {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
 
-            match apply::run_apply(&config, &systemd_dir, &stack_dir, dry_run, force, reload) {
+            match apply::run_apply(
+                &parsed.config,
+                &systemd_dir,
+                &stack_dir,
+                parsed.dry_run,
+                parsed.force,
+                parsed.reload,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -484,32 +676,34 @@ fn main() -> ExitCode {
             }
         }
         Some("eject") => {
-            let home = env::var("HOME").unwrap_or_default();
-            let mut systemd_dir = PathBuf::from(&home).join(".config/containers/systemd");
-            let mut stack_dir = PathBuf::from(&home).join(".config/stack");
-            let mut dry_run = false;
-
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--systemd-dir" => {
-                        if let Some(v) = args.next() {
-                            systemd_dir = PathBuf::from(v);
-                        }
-                    }
-                    "--stack-dir" => {
-                        if let Some(v) = args.next() {
-                            stack_dir = PathBuf::from(v);
-                        }
-                    }
-                    "--dry-run" => dry_run = true,
-                    other => {
-                        eprintln!("unknown eject flag: {other}");
-                        return ExitCode::from(2);
-                    }
+            let parsed = match parse_eject_args(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}\n{USAGE}");
+                    return ExitCode::from(2);
                 }
-            }
+            };
+            let home = non_empty_env("HOME");
+            let systemd_dir = match resolve_dir(
+                parsed.systemd_dir,
+                home.as_deref(),
+                ".config/containers/systemd",
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let stack_dir = match resolve_dir(parsed.stack_dir, home.as_deref(), ".config/stack") {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
 
-            match eject::run_eject(&systemd_dir, &stack_dir, dry_run) {
+            match eject::run_eject(&systemd_dir, &stack_dir, parsed.dry_run) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -519,9 +713,7 @@ fn main() -> ExitCode {
         }
         Some("backup") => cmd_backup(),
         _ => {
-            eprintln!(
-                "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--dry-run] [--force] [--no-reload]|eject [--dry-run]|backup>"
-            );
+            eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
@@ -670,5 +862,82 @@ mod tests {
 
         let empty_msg = format_backup_failure("   ");
         assert!(empty_msg.contains("journalctl --user -u stack-backup.service -n 50 --no-pager"));
+    }
+
+    #[test]
+    fn rejects_missing_flag_values_across_subcommands() {
+        let to_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        for flag in ["--config", "--fixture"] {
+            let err = parse_status_args(to_args(&[flag]).into_iter()).unwrap_err();
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+        for flag in ["--config", "--systemd-dir", "--stack-dir"] {
+            let err = parse_apply_args(to_args(&[flag]).into_iter()).unwrap_err();
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+        for flag in ["--systemd-dir", "--stack-dir"] {
+            let err = parse_eject_args(to_args(&[flag]).into_iter()).unwrap_err();
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+
+        let err_empty = parse_apply_args(to_args(&["--systemd-dir", ""]).into_iter()).unwrap_err();
+        assert!(err_empty.contains("--systemd-dir"));
+
+        let parsed = parse_apply_args(
+            to_args(&["--systemd-dir", "/tmp/units", "--stack-dir", "/tmp/stack"]).into_iter(),
+        )
+        .expect("explicit dirs should parse");
+        assert_eq!(parsed.systemd_dir, Some(PathBuf::from("/tmp/units")));
+        assert_eq!(parsed.stack_dir, Some(PathBuf::from("/tmp/stack")));
+        assert!(!parsed.reload, "--systemd-dir must disable reload");
+    }
+
+    #[test]
+    fn resolves_default_dirs_lazily_and_rejects_unset_home() {
+        assert_eq!(
+            resolve_dir(Some(PathBuf::from("/custom")), None, ".config/stack").unwrap(),
+            PathBuf::from("/custom")
+        );
+        assert_eq!(
+            resolve_dir(None, Some("/home/alice"), ".config/stack").unwrap(),
+            PathBuf::from("/home/alice/.config/stack")
+        );
+        assert!(resolve_dir(None, None, ".config/stack").is_err());
+        assert!(resolve_dir(None, Some(""), ".config/stack").is_err());
+    }
+
+    #[test]
+    fn partitions_and_formats_partial_status() {
+        let existing = parse_ps_names("/postgres\ncaddy\n\n");
+        assert_eq!(existing, vec!["postgres", "caddy"]);
+
+        let configured = vec![
+            "postgres".to_string(),
+            "rails".to_string(),
+            "caddy".to_string(),
+        ];
+        let (present, missing) = partition_configured_targets(&configured, &existing);
+        assert_eq!(present, vec!["postgres", "caddy"]);
+        assert_eq!(missing, vec!["rails"]);
+
+        let containers = vec![PodmanContainer {
+            id: "6c06441a23c985b2".to_string(),
+            name: "/postgres".to_string(),
+            image_name: "docker.io/library/postgres:17-alpine".to_string(),
+            state: PodmanState {
+                status: "running".to_string(),
+                running: true,
+                health: Some(PodmanHealth {
+                    status: "healthy".to_string(),
+                }),
+            },
+        }];
+        let lines = format_status_lines(&containers, &missing);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("postgres"));
+        assert!(lines[0].contains("status=running"));
+        assert!(lines[0].contains("health=healthy"));
+        assert_eq!(lines[1], "rails      status=missing");
     }
 }
