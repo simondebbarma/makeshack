@@ -215,7 +215,9 @@ fn cmd_check() -> ExitCode {
         .args(["unshare", "--rootless-netns", "true"])
         .output()
     {
-        Ok(out) if out.status.success() => println!("OK   netns: podman unshare --rootless-netns passed"),
+        Ok(out) if out.status.success() => {
+            println!("OK   netns: podman unshare --rootless-netns passed")
+        }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             println!("FAIL netns: {err} (check AppArmor userns profile or kernel support)");
@@ -247,8 +249,7 @@ fn cmd_check() -> ExitCode {
             .output()
         {
             Ok(out)
-                if out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).trim() == "yes" =>
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "yes" =>
             {
                 println!("OK   linger: enabled for {user}");
             }
@@ -459,10 +460,10 @@ fn format_status_lines(containers: &[PodmanContainer], missing: &[String]) -> Ve
 }
 
 fn load_container_names_from_config(path: &std::path::Path) -> Result<Vec<String>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let ir = apply::parse_stack(&raw)
-        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let ir =
+        apply::parse_stack(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     Ok(ir.container_names())
 }
 
@@ -851,7 +852,9 @@ mod tests {
         assert!(is_unit_not_found(
             "Failed to start stack-backup.service: Unit stack-backup.service not found."
         ));
-        assert!(is_unit_not_found("Unit stack-backup.service does not exist."));
+        assert!(is_unit_not_found(
+            "Unit stack-backup.service does not exist."
+        ));
         assert!(!is_unit_not_found(
             "Job for stack-backup.service failed because the control process exited with error code."
         ));

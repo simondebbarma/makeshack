@@ -8,8 +8,14 @@ Restores PostgreSQL, Active Storage uploads, Rails OCI image, Quadlets, Caddyfil
 - Offline `age` private key (`/tmp/recovery.key`)
 - Bucket name and R2/B2 read credentials (`/tmp/rclone.conf`)
 
-## 1. Download the latest encrypted backup
+## 1. Fetch `stack-restore.sh` and download the latest encrypted backup
+> **Template note:** [`scripts/stack-restore.sh`](scripts/stack-restore.sh) (along with [`scripts/stack-backup.sh`](scripts/stack-backup.sh), [`scripts/stack-backup.service`](scripts/stack-backup.service), and [`scripts/stack-backup.timer`](scripts/stack-backup.timer)) is a **demo/reference template** hardcoded to the default demo stack (`postgres`, `app_production`, `storage`, `rails`, `caddy`, `demo-rails`). Adjust those names if restoring a customized stack.
+
 ~~~bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/stack-restore.sh \
+  -o /tmp/stack-restore.sh
+chmod 700 /tmp/stack-restore.sh
+
 rclone --config /tmp/rclone.conf ls "backups:<BUCKET>/backups/"
 rclone --config /tmp/rclone.conf copyto \
   "backups:<BUCKET>/backups/<BACKUP_FILE>.tar.age" \
@@ -17,15 +23,15 @@ rclone --config /tmp/rclone.conf copyto \
 ~~~
 
 ## 2. Decrypt and restore
-`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` via `/tmp/rclone.conf` (or an optional 3rd `[rclone-conf]` argument), and verifies its SHA-256 checksum before calling `podman load`.
+`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` via `/tmp/rclone.conf` (or an optional 3rd `[rclone-conf]` argument), decrypts and verifies its SHA-256 checksum in a temporary directory, moves it into `~/.local/share/stack/images/`, and calls `podman load`.
 ~~~bash
 chmod 600 /tmp/recovery.key
-./stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key /tmp/rclone.conf
+/tmp/stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key /tmp/rclone.conf
 ~~~
 
 > **Retention note:** Keep the R2 **Default Multipart Abort Rule** enabled, and scope any age-based expiry rule (e.g., 30–90 days) strictly to the `backups/` prefix so content-addressed archives under `images/` never expire out from under older backups.
 
 ## 3. Clean up temporary recovery material
 ~~~bash
-rm -rf /tmp/recovery.key /tmp/rclone.conf /tmp/*.tar.age
+rm -rf /tmp/recovery.key /tmp/rclone.conf /tmp/stack-restore.sh /tmp/*.tar.age
 ~~~

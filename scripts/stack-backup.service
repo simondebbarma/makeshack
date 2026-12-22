@@ -1,0 +1,9 @@
+# Demo/reference template — copy to ~/.config/systemd/user/stack-backup.service
+[Unit]
+Description=Encrypted offsite backup (Makeshack demo stack)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/stack-backup.sh

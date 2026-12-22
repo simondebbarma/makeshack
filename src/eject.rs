@@ -19,8 +19,8 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
     let mut ejected = 0;
 
     for path in entries {
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let bytes =
+            fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if let Some(stripped) = bytes.strip_prefix(header) {
             if dry_run {
                 println!("WOULD EJECT {}", path.display());
@@ -102,7 +102,8 @@ mod tests {
         assert_eq!(caddy, fixture);
 
         // Second eject is a clean no-op
-        let count2 = run_eject(&systemd_dir, &stack_dir, false).expect("second eject should succeed");
+        let count2 =
+            run_eject(&systemd_dir, &stack_dir, false).expect("second eject should succeed");
         assert_eq!(count2, 0);
 
         let _ = fs::remove_dir_all(&tmp);

@@ -295,12 +295,12 @@ fn validate_volume_spec(
         .next()
         .ok_or_else(|| format!("{owner}: invalid empty volume spec"))?;
     if src.is_empty() || !spec.contains(':') {
-        return Err(format!("{owner}: volume spec '{spec}' must be '<source>:<dest>[:opts]'"));
+        return Err(format!(
+            "{owner}: volume spec '{spec}' must be '<source>:<dest>[:opts]'"
+        ));
     }
     if !is_path_mount(src) && !volumes.contains_key(src) {
-        return Err(format!(
-            "{owner}: references undeclared volume '{src}'"
-        ));
+        return Err(format!("{owner}: references undeclared volume '{src}'"));
     }
     Ok(())
 }
@@ -615,15 +615,16 @@ fn lower_generalized(cfg: &GeneralizedStackConfig) -> Result<StackIr, String> {
                     .clone()
                     .unwrap_or_else(|| format!("Makeshack {key}")),
                 image: svc.image.clone(),
-                container_name: svc
-                    .container_name
-                    .clone()
-                    .unwrap_or_else(|| key.clone()),
+                container_name: svc.container_name.clone().unwrap_or_else(|| key.clone()),
                 network_mode: svc.network.clone(),
                 networks: svc.networks.clone(),
                 ports: svc.ports.clone(),
                 volumes: svc.volumes.clone(),
-                env: svc.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                env: svc
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
                 env_files: svc.env_files.clone(),
                 depends_on: deps,
                 healthcheck: svc.healthcheck.as_ref().map(|h| HealthcheckIr {
@@ -633,10 +634,7 @@ fn lower_generalized(cfg: &GeneralizedStackConfig) -> Result<StackIr, String> {
                     start_period: h.start_period.clone(),
                     timeout: h.timeout.clone(),
                 }),
-                restart: svc
-                    .restart
-                    .clone()
-                    .unwrap_or_else(|| "always".to_string()),
+                restart: svc.restart.clone().unwrap_or_else(|| "always".to_string()),
                 restart_sec: svc.restart_sec,
                 exec: svc.exec.clone(),
                 user: svc.user.clone(),
@@ -995,8 +993,8 @@ pub fn find_stale_managed_units(
     let entries = fs::read_dir(systemd_dir)
         .map_err(|e| format!("failed to read {}: {e}", systemd_dir.display()))?;
     for entry in entries {
-        let entry = entry
-            .map_err(|e| format!("failed to read entry in {}: {e}", systemd_dir.display()))?;
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in {}: {e}", systemd_dir.display()))?;
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1028,8 +1026,8 @@ pub fn run_apply(
 ) -> Result<(), String> {
     let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
-    let ir = parse_stack(&raw)
-        .map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?;
+    let ir =
+        parse_stack(&raw).map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?;
 
     let files = render_all(&ir);
 
@@ -1054,10 +1052,7 @@ pub fn run_apply(
 
     // Warn (never auto-delete) on stale managed units in systemd_dir.
     for stale in find_stale_managed_units(systemd_dir, &files)? {
-        println!(
-            "WARN stale managed unit (not deleted): {}",
-            stale.display()
-        );
+        println!("WARN stale managed unit (not deleted): {}", stale.display());
     }
 
     if !dry_run {
@@ -1139,7 +1134,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("missing fixture {}: {e}", fixture_path.display()));
 
             assert_eq!(
-                body, expected,
+                body,
+                expected,
                 "mismatch for {} against {}",
                 file.filename,
                 fixture_path.display()
@@ -1207,7 +1203,10 @@ ports = ["8443:8443"]
 image = 123
 "#;
         let err = parse_stack(raw).unwrap_err();
-        assert!(err.contains("line 3"), "expected line number in error: {err}");
+        assert!(
+            err.contains("line 3"),
+            "expected line number in error: {err}"
+        );
         assert!(err.contains("image"), "expected field name in error: {err}");
     }
 
@@ -1273,10 +1272,8 @@ volumes = ["missing:/data"]
 
     #[test]
     fn detects_stale_managed_units_without_deleting() {
-        let base = std::env::temp_dir().join(format!(
-            "makeshack-stale-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("makeshack-stale-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let systemd_dir = base.join("systemd");
         let stack_dir = base.join("stack");
@@ -1284,7 +1281,11 @@ volumes = ["missing:/data"]
 
         let stale_managed = systemd_dir.join("old-worker.container");
         let unmanaged = systemd_dir.join("custom.container");
-        fs::write(&stale_managed, format!("{MANAGED_HEADER}[Container]\nImage=alpine\n")).unwrap();
+        fs::write(
+            &stale_managed,
+            format!("{MANAGED_HEADER}[Container]\nImage=alpine\n"),
+        )
+        .unwrap();
         fs::write(&unmanaged, "[Container]\nImage=alpine\n").unwrap();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1297,7 +1298,10 @@ volumes = ["missing:/data"]
         let stale = find_stale_managed_units(&systemd_dir, &rendered).unwrap();
 
         assert_eq!(stale, vec![stale_managed.clone()]);
-        assert!(stale_managed.exists(), "stale unit must never be auto-deleted");
+        assert!(
+            stale_managed.exists(),
+            "stale unit must never be auto-deleted"
+        );
         assert!(unmanaged.exists(), "unmanaged unit must be untouched");
 
         let _ = fs::remove_dir_all(&base);
