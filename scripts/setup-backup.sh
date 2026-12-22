@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# =============================================================================
+# setup-backup.sh — Makeshack Guided Offsite Backup Setup
+#
+# Interactively configures:
+#   - ~/.config/stack/backup.pub   (age public key ONLY; private key stays offline)
+#   - ~/.config/stack/rclone.conf  (0600, S3-compatible [backups] remote)
+#   - ~/.config/stack/backup.env   (0600, BACKUP_BUCKET)
+#
+# Optionally (explicit opt-in, default NO) installs the demo/reference
+# stack-backup.{sh,service,timer} templates and enables the user timer.
+#
+# Usage:
+#   ./scripts/setup-backup.sh [--version <tag>]
+#   MAKESHACK_VERSION=v0.1.3 ./scripts/setup-backup.sh
+# =============================================================================
+
+set -Eeuo pipefail
+umask 077
+
+REPO="${MAKESHACK_REPO:-simondebbarma/makeshack}"
+VERSION="${MAKESHACK_VERSION:-v0.1.3}"
+
+STACK_CFG="${HOME}/.config/stack"
+BIN_DIR="${HOME}/.local/bin"
+USER_SYSTEMD_DIR="${HOME}/.config/systemd/user"
+PUBKEY_FILE="${STACK_CFG}/backup.pub"
+RCLONE_CONF="${STACK_CFG}/rclone.conf"
+BACKUP_ENV="${STACK_CFG}/backup.env"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: setup-backup.sh [options]
+
+Options:
+  --version <tag>    Release tag for fetching demo templates if not run from a local clone
+                     (default: v0.1.3)
+  -h, --help         Show this help
+
+Environment variables:
+  MAKESHACK_VERSION  Same as --version (overridden by --version flag)
+  MAKESHACK_REPO     GitHub repo owner/name (default: simondebbarma/makeshack)
+EOF
+}
+
+log()  { printf '==> %s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      [[ $# -ge 2 ]] || die "--version requires a value"
+      VERSION="$2"
+      shift 2
+      ;;
+    --version=*)
+      VERSION="${1#*=}"
+      [[ -n "$VERSION" ]] || die "--version requires a non-empty value"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+prompt_yes_no() {
+  local prompt="$1"
+  local default="${2:-n}"
+  local reply=""
+  read -r -p "$prompt" reply || die "input aborted"
+  reply="${reply:-$default}"
+  case "$reply" in
+    [Yy]|[Yy][Ee][Ss]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+prompt_non_empty() {
+  local var_name="$1"
+  local prompt="$2"
+  local secret="${3:-false}"
+  local value=""
+
+  while true; do
+    if [[ "$secret" == "true" ]]; then
+      read -r -s -p "$prompt" value || die "input aborted"
+      printf '\n'
+    else
+      read -r -p "$prompt" value || die "input aborted"
+    fi
+    # Trim leading/trailing whitespace on non-secret values
+    if [[ "$secret" != "true" ]]; then
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+    fi
+    if [[ -n "$value" ]]; then
+      printf -v "$var_name" '%s' "$value"
+      return 0
+    fi
+    warn "value cannot be empty"
+  done
+}
+
+write_atomic() {
+  local dest="$1"
+  local mode="$2"
+  local content="$3"
+  local dir tmp
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "${dir}/.setup-backup.XXXXXX")"
+  chmod "$mode" "$tmp"
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f "$tmp"
+    die "failed to write ${dest}"
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+download() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    die "neither curl nor wget is installed"
+  fi
+}
+
+validate_age_pubkey() {
+  local key="$1"
+  [[ "$key" == age1* ]] || return 1
+  printf '' | age -r "$key" >/dev/null 2>&1
+}
+
+# Pre-flight tool checks
+for bin in age rclone; do
+  command -v "$bin" >/dev/null 2>&1 \
+    || die "${bin} not found (run scripts/setup-host.sh first)"
+done
+
+mkdir -p "$STACK_CFG"
+
+# -----------------------------------------------------------------------------
+# 1. age public key setup (private key NEVER written to disk)
+# -----------------------------------------------------------------------------
+setup_age_key() {
+  if [[ -f "$PUBKEY_FILE" ]]; then
+    if ! prompt_yes_no "Existing ${PUBKEY_FILE} found. Overwrite it? [y/N]: " "n"; then
+      log "Keeping existing ${PUBKEY_FILE}."
+      return 0
+    fi
+  fi
+
+  printf '\n'
+  log "Step 1/3: age encryption public key"
+  cat <<'EOF'
+  Backups are encrypted client-side with age. Only the PUBLIC key (age1...)
+  belongs on this server; keep the PRIVATE key offline.
+
+  Choose an option:
+    1) Paste an existing age1... public key (Recommended)
+       Generate offline on your own machine: age-keygen -o makeshack-backup.key
+    2) Generate a new keypair on this host
+       (private key is held in memory, printed once, and never written to disk)
+EOF
+
+  local mode=""
+  read -r -p "Select [1/2] (default: 1): " mode || die "input aborted"
+  mode="${mode:-1}"
+
+  local pubkey=""
+  case "$mode" in
+    1)
+      while true; do
+        read -r -p "Paste age1... public key: " pubkey || die "input aborted"
+        pubkey="${pubkey#"${pubkey%%[![:space:]]*}"}"
+        pubkey="${pubkey%"${pubkey##*[![:space:]]}"}"
+        if validate_age_pubkey "$pubkey"; then
+          break
+        fi
+        warn "invalid age public key (expected a valid age1... recipient accepted by 'age -r')"
+      done
+      ;;
+    2)
+      command -v age-keygen >/dev/null 2>&1 \
+        || die "age-keygen not found (run scripts/setup-host.sh first)"
+
+      local keygen_out="" privkey=""
+      keygen_out="$(age-keygen 2>/dev/null)" || die "age-keygen failed"
+      pubkey="$(printf '%s\n' "$keygen_out" | awk '/^# public key: /{print $4; exit}')"
+      privkey="$(printf '%s\n' "$keygen_out" | awk '/^AGE-SECRET-KEY-/{print; exit}')"
+
+      if [[ -z "$pubkey" || -z "$privkey" ]] || ! validate_age_pubkey "$pubkey"; then
+        unset keygen_out privkey
+        die "failed to generate or validate age keypair"
+      fi
+
+      printf '\n'
+      printf '==================== OFFLINE BACKUP KEY (SAVE NOW) ====================\n'
+      printf 'Public key:  %s\n' "$pubkey"
+      printf 'Private key: %s\n' "$privkey"
+      printf '=======================================================================\n'
+      warn "Save the private key offline now (password manager, paper, or encrypted USB)."
+      warn "Without it, your backups cannot be decrypted."
+      warn "Clearing the terminal does NOT reliably erase scrollback, SSH, or tmux logs."
+
+      if ! prompt_yes_no "Have you saved the private key offline? [y/N]: " "n"; then
+        unset keygen_out privkey
+        die "aborted without writing ${PUBKEY_FILE}"
+      fi
+
+      unset keygen_out privkey
+      if [[ -t 1 ]]; then
+        printf '\033[3J\033[2J\033[H' || true
+      fi
+      ;;
+    *)
+      die "invalid selection: ${mode} (expected 1 or 2)"
+      ;;
+  esac
+
+  write_atomic "$PUBKEY_FILE" 0600 "${pubkey}"$'\n'
+  log "Wrote ${PUBKEY_FILE} (public key only)."
+}
+
+# -----------------------------------------------------------------------------
+# 2. S3-compatible [backups] remote (R2 / B2 / generic S3)
+# -----------------------------------------------------------------------------
+setup_s3_remote() {
+  if [[ -f "$RCLONE_CONF" || -f "$BACKUP_ENV" ]]; then
+    if ! prompt_yes_no "Existing rclone.conf / backup.env found in ${STACK_CFG}. Overwrite them? [y/N]: " "n"; then
+      log "Keeping existing ${RCLONE_CONF} and ${BACKUP_ENV}."
+      return 0
+    fi
+  fi
+
+  printf '\n'
+  log "Step 2/3: S3-compatible offsite backup bucket"
+  cat <<'EOF'
+  Choose your storage provider:
+    1) Cloudflare R2 (default)
+    2) Backblaze B2 (S3-compatible API)
+    3) Other S3-compatible (MinIO, Wasabi, Hetzner Object Storage, etc.)
+EOF
+
+  local choice=""
+  read -r -p "Select [1/2/3] (default: 1): " choice || die "input aborted"
+  choice="${choice:-1}"
+
+  local provider="Other"
+  local region=""
+  local acl=""
+  local endpoint_hint=""
+
+  case "$choice" in
+    1)
+      provider="Cloudflare"
+      region="auto"
+      acl="private"
+      endpoint_hint="https://<account-id>.r2.cloudflarestorage.com"
+      cat <<'EOF'
+
+  Cloudflare R2 — grab these 4 values from your R2 dashboard:
+    1. Bucket name
+    2. S3 API endpoint (e.g. https://<account-id>.r2.cloudflarestorage.com)
+    3. Access Key ID (from an R2 API token scoped to this bucket)
+    4. Secret Access Key
+
+  Bucket safety reminders:
+    - Enable Object Lock / bucket lock rules for ransomware resistance if available.
+    - Keep the Default Multipart Abort Rule enabled.
+    - Scope any lifecycle expiry rule (e.g. 30-90 days) strictly to the `backups/`
+      prefix so content-addressed archives under `images/` never expire out from
+      under older backups.
+EOF
+      ;;
+    2)
+      provider="Other"
+      endpoint_hint="https://s3.<region>.backblazeb2.com"
+      cat <<'EOF'
+
+  Backblaze B2 — grab these 4 values from your B2 dashboard:
+    1. Bucket name
+    2. S3 Endpoint (e.g. https://s3.us-west-004.backblazeb2.com)
+    3. Application Key ID (keyID, scoped to this bucket)
+    4. Application Key (applicationKey)
+
+  Bucket safety reminders:
+    - Enable Object Lock on the bucket at creation time for immutable backups.
+    - Keep lifecycle rules scoped strictly to the `backups/` prefix so
+      content-addressed archives under `images/` never expire out from under
+      older backups.
+EOF
+      ;;
+    3)
+      provider="Other"
+      endpoint_hint="https://s3.example.com"
+      cat <<'EOF'
+
+  Generic S3-compatible — grab these values from your provider:
+    1. Bucket name
+    2. S3 endpoint URL (include https:// or http://)
+    3. Region (optional; leave blank if unused)
+    4. Access Key ID
+    5. Secret Access Key
+
+  Bucket safety reminders:
+    - Enable Object Lock / immutability if your provider supports it.
+    - Scope any lifecycle expiry strictly to `backups/`, not `images/`.
+EOF
+      ;;
+    *)
+      die "invalid provider selection: ${choice} (expected 1, 2, or 3)"
+      ;;
+  esac
+
+  printf '\n'
+  local bucket="" endpoint="" access_key="" secret_key="" no_check_bucket="true"
+
+  while true; do
+    prompt_non_empty bucket "Bucket name: "
+    if [[ "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      break
+    fi
+    warn "bucket name may only contain letters, digits, dots, underscores, and hyphens"
+  done
+
+  prompt_non_empty endpoint "S3 endpoint (${endpoint_hint}): "
+  if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
+    endpoint="https://${endpoint}"
+  fi
+
+  if [[ "$choice" == "3" ]]; then
+    read -r -p "Region (optional, press Enter to skip): " region || die "input aborted"
+    region="${region#"${region%%[![:space:]]*}"}"
+    region="${region%"${region##*[![:space:]]}"}"
+  fi
+
+  prompt_non_empty access_key "Access Key ID: "
+  prompt_non_empty secret_key "Secret Access Key (input hidden): " "true"
+
+  if prompt_yes_no "Is this a bucket-scoped token? Sets no_check_bucket = true [Y/n]: " "y"; then
+    no_check_bucket="true"
+  else
+    no_check_bucket="false"
+  fi
+
+  local rclone_content
+  rclone_content="[backups]
+type = s3
+provider = ${provider}
+env_auth = false
+"
+  if [[ -n "$region" ]]; then
+    rclone_content+="region = ${region}"$'\n'
+  fi
+  if [[ -n "$acl" ]]; then
+    rclone_content+="acl = ${acl}"$'\n'
+  fi
+  rclone_content+="endpoint = ${endpoint}
+access_key_id = ${access_key}
+secret_access_key = ${secret_key}
+"
+  if [[ "$no_check_bucket" == "true" ]]; then
+    rclone_content+="no_check_bucket = true"$'\n'
+  fi
+
+  write_atomic "$RCLONE_CONF" 0600 "$rclone_content"
+  write_atomic "$BACKUP_ENV" 0600 "BACKUP_BUCKET=${bucket}"$'\n'
+  unset secret_key rclone_content
+
+  log "Wrote ${RCLONE_CONF} (0600) and ${BACKUP_ENV} (0600)."
+
+  if prompt_yes_no "Run connectivity smoke test (rclone lsf --max-depth 1 backups:${bucket})? [Y/n]: " "y"; then
+    log "Running rclone smoke test..."
+    if rclone --config "$RCLONE_CONF" lsf --max-depth 1 "backups:${bucket}"; then
+      log "Smoke test succeeded."
+    else
+      warn "rclone smoke test failed. Config files were kept; double-check endpoint, bucket, and token permissions."
+      warn "(Note: strictly write-only tokens may fail listing while uploads still succeed.)"
+    fi
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# 3. Optional demo/reference stack-backup.{sh,service,timer} install
+# -----------------------------------------------------------------------------
+fetch_template() {
+  local name="$1"
+  local dest="$2"
+  local mode="$3"
+  local local_src="${SCRIPT_DIR}/${name}"
+  local dir tmp
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "${dir}/.setup-backup.XXXXXX")"
+
+  if [[ -f "$local_src" ]]; then
+    cp "$local_src" "$tmp"
+  else
+    local url="https://raw.githubusercontent.com/${REPO}/${VERSION}/scripts/${name}"
+    log "Fetching ${name} from ${VERSION}..."
+    if ! download "$url" "$tmp"; then
+      rm -f "$tmp"
+      die "failed to download ${url}"
+    fi
+  fi
+
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+setup_demo_templates() {
+  printf '\n'
+  log "Step 3/3: Optional demo backup script & systemd timer"
+  cat <<'EOF'
+  WARNING — DEMO-ONLY TEMPLATES:
+    scripts/stack-backup.{sh,service,timer} are hardcoded to the demo stack:
+      - container: postgres (user: app, db: app_production)
+      - volume:    storage
+      - env files: postgres.env, rails.env
+      - OCI tar:   ~/.local/share/stack/images/demo-rails.oci.tar
+
+    They will FAIL on a non-demo stack unless you customize ~/.local/bin/stack-backup.sh.
+EOF
+
+  if ! prompt_yes_no "Install and enable the DEMO stack-backup script & daily timer? [y/N]: " "n"; then
+    log "Skipped demo backup script and timer."
+    printf '  Note: `makeshack check` will report WARN on stack-backup.timer until you install a backup unit.\n'
+    return 0
+  fi
+
+  fetch_template "stack-backup.sh" "${BIN_DIR}/stack-backup.sh" 0700
+  fetch_template "stack-backup.service" "${USER_SYSTEMD_DIR}/stack-backup.service" 0644
+  fetch_template "stack-backup.timer" "${USER_SYSTEMD_DIR}/stack-backup.timer" 0644
+  log "Installed demo templates into ${BIN_DIR} and ${USER_SYSTEMD_DIR}."
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
+      log "Enabled and started stack-backup.timer."
+    else
+      warn "could not enable stack-backup.timer automatically (is systemd user session running?)"
+      printf '  Run manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+    fi
+  else
+    warn "systemctl not found; enable stack-backup.timer manually on a systemd host."
+  fi
+}
+
+setup_age_key
+setup_s3_remote
+setup_demo_templates
+
+printf '\n'
+if command -v makeshack >/dev/null 2>&1; then
+  log "Running makeshack check..."
+  makeshack check || true
+elif [[ -x "${BIN_DIR}/makeshack" ]]; then
+  log "Running ${BIN_DIR}/makeshack check..."
+  "${BIN_DIR}/makeshack" check || true
+else
+  log "Backup setup complete. Run \`makeshack check\` after installing makeshack to verify readiness."
+fi
