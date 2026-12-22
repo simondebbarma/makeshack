@@ -1,4 +1,4 @@
-use crate::apply::MANAGED_HEADER;
+use crate::apply::{write_atomic, MANAGED_HEADER};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +25,7 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
             if dry_run {
                 println!("WOULD EJECT {}", path.display());
             } else {
-                fs::write(&path, stripped)
-                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                write_atomic(&path, stripped)?;
                 println!("EJECTED {}", path.display());
             }
             ejected += 1;
@@ -169,5 +168,53 @@ mod tests {
 
             let _ = fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[test]
+    fn dry_run_eject_leaves_managed_headers_intact() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = temp_dir("eject-dry-run");
+        let systemd_dir = tmp.join("systemd");
+        let stack_dir = tmp.join("stack");
+
+        run_apply(
+            &root.join("makeshack.toml"),
+            &systemd_dir,
+            &stack_dir,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let count = run_eject(&systemd_dir, &stack_dir, true).unwrap();
+        assert_eq!(count, 8);
+        let caddy = fs::read_to_string(stack_dir.join("Caddyfile")).unwrap();
+        assert!(caddy.starts_with(MANAGED_HEADER));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eject_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = temp_dir("eject-symlink");
+        let systemd_dir = tmp.join("systemd");
+        let stack_dir = tmp.join("stack");
+        fs::create_dir_all(&systemd_dir).unwrap();
+        fs::create_dir_all(&stack_dir).unwrap();
+
+        let external = tmp.join("external.container");
+        let original = format!("{MANAGED_HEADER}[Container]\nImage=alpine\n");
+        fs::write(&external, &original).unwrap();
+        symlink(&external, systemd_dir.join("linked.container")).unwrap();
+
+        let count = run_eject(&systemd_dir, &stack_dir, false).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(fs::read_to_string(&external).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
