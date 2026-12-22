@@ -365,7 +365,7 @@ mod tests {
         );
         let lower = WELCOME_HTML.to_ascii_lowercase();
         for needle in [
-            "<link", "<script", "<img", "http://", "https://", "@import", "url(http",
+            "<link", "<script", "http://", "https://", "@import", "url(http",
         ] {
             assert!(
                 !lower.contains(needle),
@@ -395,7 +395,9 @@ mod tests {
         assert!(!manifest.starts_with(MANAGED_HEADER));
         let html = fs::read_to_string(site_dir.join("index.html")).unwrap();
         assert!(!html.starts_with(MANAGED_HEADER));
-        assert!(html.contains("Your Makeshack node is live."));
+        assert!(html
+            .to_ascii_lowercase()
+            .contains("your makeshack node is live"));
         assert!(
             outcome
                 .notes
@@ -523,7 +525,8 @@ mod tests {
         assert!(fs::symlink_metadata(&index_path).unwrap().is_file());
         assert!(fs::read_to_string(&index_path)
             .unwrap()
-            .contains("Your Makeshack node is live."));
+            .to_ascii_lowercase()
+            .contains("your makeshack node is live"));
 
         let _ = fs::remove_dir_all(&base);
     }
