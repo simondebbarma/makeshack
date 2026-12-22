@@ -8,7 +8,7 @@
 #
 # Usage:
 #   ./scripts/install.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.6 ./scripts/install.sh
+#   MAKESHACK_VERSION=v0.1.7 ./scripts/install.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -22,7 +22,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>    Release tag to install (e.g. v0.1.6; default: latest)
+  --version <tag>    Release tag to install (e.g. v0.1.7; default: latest)
   -h, --help         Show this help
 
 Environment variables:
