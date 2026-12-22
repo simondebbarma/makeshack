@@ -51,7 +51,7 @@ Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enabl
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.1 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.2 bash
 ```
 
 <details>
@@ -82,9 +82,9 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 | Command | Description | Key Flags |
 | :--- | :--- | :--- |
 | `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
-| `makeshack status` | Inspects containers defined in `--config` / `./makeshack.toml`, or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
-| `makeshack apply` | Renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` (disables reload), `--stack-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
-| `makeshack eject` | Strips `# managed-by: makeshack` headers from managed files without touching `.env` secrets or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
+| `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
+| `makeshack apply` | Atomically renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files or symlinks without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` (disables reload), `--stack-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
+| `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
 | `makeshack backup` | Triggers `systemctl --user start stack-backup.service` (falls back to `~/.local/bin/stack-backup.sh`). | — |
 
 <details>
@@ -149,7 +149,7 @@ upstream = "api:3000"
 * **`[networks.<name>]`** — generates `<name>.network`.
 * **`[volumes.<name>]`** — generates `<name>.volume`.
 * **`[services.<name>]`** — generates `<name>.container`:
-  * `description`, `image`, `networks`, `volumes`, `ports`
+  * `container_name` (must be unique and not `"caddy"` when `[caddy]` is present), `description`, `image`, `networks`, `volumes`, `ports`
   * `env` (sorted deterministically), `env_files`, `depends_on`
   * `user`, `user_ns` (e.g. `"keep-id"`), `exec`, `restart`, `restart_sec`
   * `[services.<name>.healthcheck]` — `cmd`, `interval`, `retries`, `start_period`, `timeout`
@@ -202,7 +202,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
 * [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
-* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / `stack-backup.{service,timer}` — demo/reference backup & clean-room restore templates
+* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline (gated on checks)
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
