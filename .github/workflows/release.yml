@@ -11,33 +11,7 @@ permissions:
 jobs:
   check:
     name: Format, Clippy, Test & ShellCheck
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --locked
-
-      - name: Check shell scripts
-        run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q shellcheck
-          fi
-          shellcheck scripts/*.sh
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Build & Publish Static Binaries
@@ -84,13 +58,13 @@ jobs:
       - name: Stage helper scripts
         run: |
           set -Eeuo pipefail
-          cp scripts/setup-host.sh scripts/setup-backup.sh scripts/stack-restore.sh dist/
+          cp scripts/setup-host.sh scripts/setup-backup.sh scripts/stack-backup.sh scripts/stack-backup.service scripts/stack-backup.timer scripts/stack-restore.sh dist/
 
       - name: Generate SHA256SUMS.txt
         run: |
           set -Eeuo pipefail
           cd dist
-          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 setup-host.sh setup-backup.sh stack-restore.sh > SHA256SUMS.txt
+          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 setup-host.sh setup-backup.sh stack-backup.sh stack-backup.service stack-backup.timer stack-restore.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Determine release metadata and notes
@@ -102,11 +76,10 @@ jobs:
           set -Eeuo pipefail
           if [[ "$TAG" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | MAKESHACK_VERSION=${TAG} bash"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | bash"
           fi
+          INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | MAKESHACK_VERSION=${TAG} bash"
 
           cat > dist/release-notes.md <<EOF
           ## Makeshack \`${TAG}\`
@@ -118,6 +91,9 @@ jobs:
           - \`makeshack-linux-aarch64\` — static \`aarch64-unknown-linux-musl\` binary
           - \`setup-host.sh\` — pre-CLI host setup (packages, linger, optional low-port sysctl)
           - \`setup-backup.sh\` — guided \`age\` public-key and S3-compatible backup setup
+          - \`stack-backup.sh\` — encrypted backup script (demo/reference template)
+          - \`stack-backup.service\` — systemd user oneshot unit (demo/reference template)
+          - \`stack-backup.timer\` — daily systemd user timer (demo/reference template)
           - \`stack-restore.sh\` — clean-room restore script (demo/reference template)
           - \`SHA256SUMS.txt\` — SHA-256 checksums for all release assets
 
@@ -151,5 +127,8 @@ jobs:
             dist/makeshack-linux-aarch64
             dist/setup-host.sh
             dist/setup-backup.sh
+            dist/stack-backup.sh
+            dist/stack-backup.service
+            dist/stack-backup.timer
             dist/stack-restore.sh
             dist/SHA256SUMS.txt

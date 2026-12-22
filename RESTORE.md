@@ -12,8 +12,12 @@ Restores PostgreSQL, Active Storage uploads, Rails OCI image, Quadlets, Caddyfil
 > **Template note:** [`scripts/stack-restore.sh`](scripts/stack-restore.sh) (along with [`scripts/stack-backup.sh`](scripts/stack-backup.sh), [`scripts/stack-backup.service`](scripts/stack-backup.service), and [`scripts/stack-backup.timer`](scripts/stack-backup.timer)) is a **demo/reference template** hardcoded to the default demo stack (`postgres`, `app_production`, `storage`, `rails`, `caddy`, `demo-rails`). Adjust those names if restoring a customized stack.
 
 ~~~bash
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/stack-restore.sh \
+curl -fsSL https://github.com/simondebbarma/makeshack/releases/latest/download/stack-restore.sh \
   -o /tmp/stack-restore.sh
+curl -fsSL https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt \
+  -o /tmp/SHA256SUMS.txt
+(cd /tmp && sha256sum --ignore-missing -c SHA256SUMS.txt)
+less /tmp/stack-restore.sh
 chmod 700 /tmp/stack-restore.sh
 
 rclone --config /tmp/rclone.conf ls "backups:<BUCKET>/backups/"
@@ -33,5 +37,5 @@ chmod 600 /tmp/recovery.key
 
 ## 3. Clean up temporary recovery material
 ~~~bash
-rm -rf /tmp/recovery.key /tmp/rclone.conf /tmp/stack-restore.sh /tmp/*.tar.age
+rm -rf /tmp/recovery.key /tmp/rclone.conf /tmp/stack-restore.sh /tmp/SHA256SUMS.txt /tmp/*.tar.age
 ~~~
