@@ -81,11 +81,16 @@ jobs:
             ls -lh "$BIN"
           done
 
+      - name: Stage helper scripts
+        run: |
+          set -Eeuo pipefail
+          cp scripts/setup-host.sh scripts/setup-backup.sh scripts/stack-restore.sh dist/
+
       - name: Generate SHA256SUMS.txt
         run: |
           set -Eeuo pipefail
           cd dist
-          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 > SHA256SUMS.txt
+          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 setup-host.sh setup-backup.sh stack-restore.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Determine release metadata and notes
@@ -111,7 +116,19 @@ jobs:
           ### Assets
           - \`makeshack-linux-x86_64\` — static \`x86_64-unknown-linux-musl\` binary
           - \`makeshack-linux-aarch64\` — static \`aarch64-unknown-linux-musl\` binary
-          - \`SHA256SUMS.txt\` — SHA-256 checksums for both binaries
+          - \`setup-host.sh\` — pre-CLI host setup (packages, linger, optional low-port sysctl)
+          - \`setup-backup.sh\` — guided \`age\` public-key and S3-compatible backup setup
+          - \`stack-restore.sh\` — clean-room restore script (demo/reference template)
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release assets
+
+          ### Prepare host (download, verify, inspect, run)
+          \`\`\`bash
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/setup-host.sh
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          less setup-host.sh
+          bash setup-host.sh                    # Add --set-low-ports for rootless :80/:443
+          \`\`\`
 
           ### Install
           \`\`\`bash
@@ -120,7 +137,7 @@ jobs:
 
           ### Verify checksums manually
           \`\`\`bash
-          sha256sum -c SHA256SUMS.txt
+          sha256sum --ignore-missing -c SHA256SUMS.txt
           \`\`\`
           EOF
 
@@ -132,4 +149,7 @@ jobs:
           files: |
             dist/makeshack-linux-x86_64
             dist/makeshack-linux-aarch64
+            dist/setup-host.sh
+            dist/setup-backup.sh
+            dist/stack-restore.sh
             dist/SHA256SUMS.txt

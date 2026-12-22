@@ -1,0 +1,72 @@
+# Quirks and Sharp Edges
+
+Known platform, runtime, and tooling behaviors to expect when running Makeshack.
+
+## Host & Podman
+
+### Podman `>= 5.4.0` required
+Makeshack checks `podman --version` in both `setup-host.sh` and `makeshack check`. Older distro packages (such as Ubuntu 24.04's Podman 4.x) are too old for the Quadlet features Makeshack relies on; use Ubuntu 26.04+ or Debian 13+ (Trixie).
+
+### AppArmor & rootless user namespaces
+On newer Ubuntu hosts, AppArmor restrictions on unprivileged user namespaces can break `pasta` networking. `makeshack check` runs a canary check:
+
+```bash
+podman unshare --rootless-netns true
+```
+
+If that fails, adjust or install the AppArmor userns profile for your host before expecting containers to start.
+
+### Rootless low ports (`:80` / `:443`)
+By default, Linux restricts unprivileged users from binding ports below `1024` (`net.ipv4.ip_unprivileged_port_start=1024`).
+- `makeshack check` emits `WARN ports` (never `FAIL`) if the value is `> 80`.
+- Pass `--set-low-ports` to `setup-host.sh` to write `/etc/sysctl.d/99-makeshack-ports.conf` (`net.ipv4.ip_unprivileged_port_start=80`).
+- Local/dev stacks like `makeshack.toml` bind `8443:8443` so low ports aren't required.
+
+### WSL2 notes
+- Ensure systemd is enabled in `/etc/wsl.conf` (`[boot]\nsystemd=true`), because Quadlets require systemd user units.
+- Be careful with shared Windows mounts (`/mnt/c/...`) for database volumes or secrets—file permissions (`0600`) and ownership behave differently than native Linux ext4 filesystems. Keep `~/.config/stack/` and Podman volumes inside the WSL2 Linux filesystem.
+- `loginctl enable-linger` behavior can vary across WSL2 restarts compared to a bare-metal host or VPS.
+
+## CLI behavior (`apply`, `eject`, `status`)
+
+### Static `Caddyfile` enforces `admin off`
+Makeshack never enables Caddy's runtime admin API. Reloading Caddy config happens through standard unit restarts/reloads, keeping runtime state strictly equal to the file on disk.
+
+### Stale managed units are warned, never auto-deleted
+If you rename or remove a network, volume, or service in `makeshack.toml` and re-run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` for files starting with `# managed-by: makeshack` that are no longer in your manifest and prints:
+
+```text
+WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/old-worker.container
+```
+
+It never deletes them automatically so running workloads and data stay safe. Disable, remove, and run `systemctl --user daemon-reload` yourself once verified.
+
+### `--systemd-dir` and `--stack-dir` must be paired on `apply`
+`makeshack apply` refuses a partial override (passing only `--systemd-dir` or only `--stack-dir`) so a test or staging run cannot accidentally write half its output into live defaults under `$HOME`. Passing `--systemd-dir` also disables automatic `systemctl --user daemon-reload`.
+
+### Unmanaged files and symlinks
+- `makeshack apply` refuses to overwrite existing files without `# managed-by: makeshack`—and refuses symlinks (including dangling ones)—unless `--force` is passed.
+- `makeshack eject` only strips the header from regular managed files. It skips symlinks, temp files, and unmanaged files (such as `.env` secrets), and never restarts containers.
+
+### `makeshack check` warns on backups, never fails
+Missing `backup.pub`, `rclone.conf`, `backup.env`, or an inactive `stack-backup.timer` emit `WARN` rather than `FAIL`, so fresh hosts without backups configured still pass core runtime checks.
+
+### `makeshack apply` ignores `services.caddy` with top-level `[caddy]`
+Both target `caddy.container`, so defining `[services.caddy]` (or `container_name = "caddy"`) alongside top-level `[caddy]` is rejected as an error.
+
+## Backups & object storage
+
+### Terminal scrollback on in-host `age-keygen`
+If you choose mode 2 in `setup-backup.sh` (generate keypair on host), clearing the screen with escape codes does **not** reliably erase terminal scrollback, SSH session logs, or `tmux` buffers. Prefer mode 1: generate the keypair offline on your laptop and paste only the `age1...` public key.
+
+### Bucket-scoped tokens & `no_check_bucket = true`
+Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack account-level bucket check/create permissions. Setting `no_check_bucket = true` in `[backups]` (enabled by default in `setup-backup.sh` for scoped tokens) prevents spurious `rclone` failures.
+
+### Write-only tokens vs smoke test
+`setup-backup.sh`'s optional smoke test runs `rclone lsf --max-depth 1`. A strictly write-only token may fail `lsf` even though backups upload fine; `setup-backup.sh` keeps your config files and notes this clearly.
+
+### Lifecycle expiry on `backups/` vs `images/`
+Content-addressed OCI archives live under `images/` and are referenced by SHA-256 from `manifest.txt` inside `backups/stack-*.tar.age`. Expiring `images/` breaks restores of older backups.
+
+### Demo templates are hardcoded
+`scripts/stack-backup.{sh,service,timer}` and `scripts/stack-restore.sh` target the demo Rails stack (`postgres`, `app`, `app_production`, `storage`, `postgres.env`, `rails.env`, `demo-rails.oci.tar`). Customize them before deploying or restoring a custom stack.

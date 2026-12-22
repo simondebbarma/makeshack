@@ -154,3 +154,4 @@ case ":${PATH}:" in
     printf '  Then run:    makeshack check\n'
     ;;
 esac
+printf '  Optional: configure offsite backups with scripts/setup-backup.sh (see GitHub Releases).\n'

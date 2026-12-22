@@ -11,7 +11,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 [![Rust: Static musl](https://img.shields.io/badge/Rust-static%20musl%20(~1.3MB)-orange.svg?style=flat-square)](#architecture)
 [![Arch: x86_64 | aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey.svg?style=flat-square)](#verified-environments)
 
-[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
+[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Docs](docs/getting-started.md) · [Backups & Recovery](#backups--clean-room-recovery)
 
 </div>
 
@@ -38,11 +38,18 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 
 ### 1. Prepare the host (one-time)
 
-Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering:
+Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it before running:
 
 ```bash
-./scripts/prep-node.sh                # Add --set-low-ports to allow rootless :80/:443
+# Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+less setup-host.sh
+bash setup-host.sh                    # Add --set-low-ports to allow rootless :80/:443
 ```
+
+Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` reports readiness without making changes).
 
 ### 2. Install `makeshack`
 
@@ -61,10 +68,26 @@ curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/script
 * Downloads `makeshack-linux-<arch>` and `SHA256SUMS.txt` from GitHub Releases
 * Verifies the SHA-256 checksum before installing to `~/.local/bin/makeshack` (`0755`)
 * Prints `PATH` instructions if `~/.local/bin` isn't on your `PATH`
+* Stays strictly non-interactive and prints a one-line hint pointing to `scripts/setup-backup.sh`
 
 </details>
 
-### 3. Verify, apply, and inspect
+### 3. Configure offsite backups (optional)
+
+`setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
+
+```bash
+# Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+less setup-backup.sh
+bash setup-backup.sh
+```
+
+Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>` pins remote demo templates if not run from a clone).
+
+### 4. Verify, apply, and inspect
 
 ```bash
 makeshack check                   # Verify Podman, pasta, netns, linger, ports & backup readiness
@@ -179,7 +202,9 @@ upstream = "api:3000"
 
 ## ❤️‍🩹 Backups & Clean-Room Recovery
 
-Backups are handled by standalone demo/reference templates [`scripts/stack-backup.sh`](scripts/stack-backup.sh) + [`scripts/stack-backup.service`](scripts/stack-backup.service) / [`scripts/stack-backup.timer`](scripts/stack-backup.timer) (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), encrypted with your `age` public key and uploaded via `rclone` to an Object Lock-capable bucket (Cloudflare R2 / Backblaze B2).
+Use [`scripts/setup-backup.sh`](scripts/setup-backup.sh) to configure an `age` **public key** (`age1...`, pasted from an offline keygen by default or generated in memory without writing the private key to disk) and an S3-compatible `[backups]` remote (Cloudflare R2, Backblaze B2, or generic S3) with an optional `rclone lsf --max-depth 1` smoke test. Keep Object Lock / immutability enabled and scope any lifecycle expiry strictly to `backups/` so content-addressed archives under `images/` never expire out from under older backups.
+
+The backup job itself is provided as standalone demo/reference templates [`scripts/stack-backup.sh`](scripts/stack-backup.sh) + [`scripts/stack-backup.service`](scripts/stack-backup.service) / [`scripts/stack-backup.timer`](scripts/stack-backup.timer) (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), hardcoded to the demo stack and **opt-in** during `setup-backup.sh`.
 
 If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTORE.md**](RESTORE.md) on any blank Ubuntu 26.04+ or Debian 13+ host with your offline `age` private key.
 
@@ -200,11 +225,13 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
 * [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
-* [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
-* [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
+* [`scripts/setup-host.sh`](scripts/setup-host.sh) — optional pre-CLI host setup (checks `podman >= 5.4.0`, packages, linger, optional low-port sysctl)
+* [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified non-interactive binary installer
+* [`scripts/setup-backup.sh`](scripts/setup-backup.sh) — guided `age` public-key and S3-compatible `[backups]` setup (demo script/timer opt-in)
 * [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
-* [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline (gated on checks)
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` binary & helper-script release pipeline with `SHA256SUMS.txt` (gated on checks)
+* [`docs/`](docs/) — plain Markdown guides ([getting started](docs/getting-started.md), [schema](docs/schema.md), [backups & restore](docs/backups-and-restore.md), [quirks](docs/quirks.md), [conventions](docs/conventions.md))
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
 * [`tests/fixtures/`](tests/fixtures/) — byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `podman_inspect_5x.json`)
 
