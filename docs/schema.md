@@ -105,6 +105,9 @@ Every route must specify **either** `upstream` or `root`—never both, never nei
 
 ## Example manifests
 
-- [`makeshack.toml`](../makeshack.toml) — Rails + PostgreSQL + Caddy demo stack
-- [`examples/makeshack.generalized.toml`](../examples/makeshack.generalized.toml) — PostgreSQL + API + Caddy reverse proxy
+Multiple apps and static sites live in a single `makeshack.toml` per node, with per-app `[networks.<name>]` entries bridged only by `[caddy]`.
+
 - [`examples/makeshack.static-site.toml`](../examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
+- [`examples/makeshack.generalized.toml`](../examples/makeshack.generalized.toml) — PostgreSQL + API + Caddy reverse proxy
+- [`examples/makeshack.multi-app.toml`](../examples/makeshack.multi-app.toml) — single Caddy bridging isolated `blog` and `api` networks plus static site
+- [`makeshack.toml`](../makeshack.toml) — legacy `v0.1.0` Rails + PostgreSQL + Caddy demo reference

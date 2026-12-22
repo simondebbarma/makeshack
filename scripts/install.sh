@@ -150,12 +150,12 @@ log "Installed ${INSTALL_PATH} (0755)."
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*)
-    log "Ready! Run: makeshack check"
+    log "Ready! Run: makeshack check && makeshack init"
     ;;
   *)
     warn "${INSTALL_DIR} is not on your PATH."
     printf '  Add it with: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
-    printf '  Then run:    makeshack check\n'
+    printf '  Then run:    makeshack check && makeshack init\n'
     ;;
 esac
 printf '  Optional: configure offsite backups with scripts/setup-backup.sh (see GitHub Releases).\n'
