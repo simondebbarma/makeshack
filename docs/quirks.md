@@ -26,8 +26,14 @@ By default, Linux restricts unprivileged users from binding ports below `1024` (
 - Ensure systemd is enabled in `/etc/wsl.conf` (`[boot]\nsystemd=true`), because Quadlets require systemd user units.
 - Be careful with shared Windows mounts (`/mnt/c/...`) for database volumes or secrets—file permissions (`0600`) and ownership behave differently than native Linux ext4 filesystems. Keep `~/.config/stack/` and Podman volumes inside the WSL2 Linux filesystem.
 - `loginctl enable-linger` behavior can vary across WSL2 restarts compared to a bare-metal host or VPS.
+- `systemctl --user start caddy.service` can pause for up to 90s while Podman's `podman-user-wait-network-online.service` waits on system-level `network-online.target`, which WSL2 does not always activate. Confirm with `systemctl --user list-jobs`. On a dev WSL2 host you can skip the wait with `systemctl --user mask podman-user-wait-network-online.service` (undo with `unmask`); leave it untouched on production VPS/Pi hosts.
 
-## CLI behavior (`apply`, `eject`, `status`)
+## CLI behavior (`init`, `apply`, `eject`, `status`)
+
+### `makeshack init` creates user-owned files and fails closed
+- `makeshack init` never prepends `# managed-by: makeshack` to `makeshack.toml` or `index.html`.
+- It checks only the exact target paths (not directory emptiness) via `fs::symlink_metadata`, catching regular files, directories, and symlinks including dangling ones. It pre-flights all targets before creating directories or writing any file, lists conflicts to stderr with a `--force` hint, and **always** refuses directories even with `--force`.
+- For `static-site`, passing `--dir <path>` without `--site-dir` leaves `$HOME` untouched, writes only `<path>/makeshack.toml`, and prints a note explaining how to scaffold `index.html` with `--site-dir`. Passing a custom `--site-dir` prints a reminder to update `volumes = ["%h/.config/stack/site:/srv/static:ro,Z"]` in `makeshack.toml` if it differs from `~/.config/stack/site`.
 
 ### Static `Caddyfile` enforces `admin off`
 Makeshack never enables Caddy's runtime admin API. Reloading Caddy config happens through standard unit restarts/reloads, keeping runtime state strictly equal to the file on disk.

@@ -33,7 +33,7 @@ Scripts that touch `sudo`, secrets, or systemd units (`setup-host.sh`, `setup-ba
 
 ## Safety and file ownership
 
-- **Managed header:** `makeshack apply` prefixes generated units and `Caddyfile` with `# managed-by: makeshack` and refuses to overwrite unmanaged files or symlinks without `--force`.
+- **Managed header:** `makeshack apply` prefixes generated units and `Caddyfile` with `# managed-by: makeshack` and refuses to overwrite unmanaged files or symlinks without `--force`. By contrast, `makeshack init` creates **user-owned** files (`makeshack.toml`, `index.html`) without `# managed-by: makeshack`.
 - **Atomic writes:** generated files (and `eject` updates) write to a sibling temp file and rename into place.
 - **No auto-deletion:** stale managed units emit warnings instead of being deleted.
 - **No secrets in git or logs:** never commit real keys, `.env` files, or unredacted `podman inspect` output. Interactive secret prompts use `read -r -s` and `umask 077` (`0600` files).

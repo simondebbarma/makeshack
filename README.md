@@ -41,7 +41,7 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it before running:
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.6 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -58,7 +58,7 @@ Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` rep
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.3 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.6 bash
 ```
 
 <details>
@@ -68,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/script
 * Downloads `makeshack-linux-<arch>` and `SHA256SUMS.txt` from GitHub Releases
 * Verifies the SHA-256 checksum before installing to `~/.local/bin/makeshack` (`0755`)
 * Prints `PATH` instructions if `~/.local/bin` isn't on your `PATH`
-* Stays strictly non-interactive and prints a one-line hint pointing to `scripts/setup-backup.sh`
+* Stays strictly non-interactive and prints next-step hints (`makeshack check && makeshack init` and optional `scripts/setup-backup.sh`)
 
 </details>
 
@@ -95,7 +95,7 @@ Open `https://localhost:8443` (or check with `curl -kfsS https://localhost:8443`
 * **Offsite backups:** `setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.6 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
