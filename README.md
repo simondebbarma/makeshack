@@ -11,7 +11,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 [![Rust: Static musl](https://img.shields.io/badge/Rust-static%20musl%20(~1.3MB)-orange.svg?style=flat-square)](#architecture)
 [![Arch: x86_64 | aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey.svg?style=flat-square)](#verified-environments)
 
-[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#generalized-makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
+[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
 
 </div>
 
@@ -102,9 +102,9 @@ Makeshack **never auto-deletes** stale units so running workloads and data stay 
 
 ---
 
-## 📋 Generalized `makeshack.toml` Schema
+## 📋 `makeshack.toml` Schema
 
-`v0.1.1` introduces `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites, while remaining backwards-compatible with the legacy `v0.1` manifest ([`makeshack.toml`](makeshack.toml)).
+Makeshack uses `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites (see [`makeshack.toml`](makeshack.toml)).
 
 ```toml
 schema_version = "0.1.1"
@@ -158,7 +158,7 @@ upstream = "api:3000"
 **Examples:**
 * [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
 * [`examples/makeshack.static-site.toml`](examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
-* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` Rails + Postgres + Caddy demo stack
+* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo stack
 
 </details>
 
@@ -198,7 +198,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 * [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) — single-crate pure-Rust CLI manifest (`MPL-2.0`)
 * [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
-* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` demo manifest
+* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
 * [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
@@ -216,6 +216,6 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 [**MPL-2.0**](LICENSE)
 
-> Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code—just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
+> Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code — just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
 
 <img src="https://media3.giphy.com/media/v1.Y2lkPTc5MGI3NjExanNvaXNyZW9lNG05NWwyYWVheHNwbHY3Mmx6bXBiOGNleTU3Z2cxdSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/137EaR4vAOCn1S/giphy.gif" alt="Makeshack Banner" width="100%" />

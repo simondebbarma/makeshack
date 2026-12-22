@@ -8,8 +8,8 @@ Image=localhost/demo-rails:local
 ContainerName=rails
 Network=makeshack.network
 Volume=storage.volume:/rails/storage
-Environment=RAILS_ENV=production
 Environment=HTTP_PORT=8080
+Environment=RAILS_ENV=production
 Environment=RAILS_LOG_TO_STDOUT=true
 EnvironmentFile=%h/.config/stack/rails.env
 

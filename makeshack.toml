@@ -1,23 +1,45 @@
-network = "makeshack"
+schema_version = "0.1.1"
 
-[postgres]
+[networks.makeshack]
+
+[volumes.pgdata]
+[volumes.storage]
+[volumes.caddydata]
+
+[services.postgres]
+description = "Makeshack PostgreSQL"
 image = "docker.io/library/postgres:17-alpine"
-user = "app"
-database = "app_production"
-volume = "pgdata"
+networks = ["makeshack"]
+volumes = ["pgdata:/var/lib/postgresql/data"]
+env = { POSTGRES_DB = "app_production", POSTGRES_USER = "app" }
+env_files = ["%h/.config/stack/postgres.env"]
+restart = "always"
 
-[app]
-name = "rails"
+[services.postgres.healthcheck]
+cmd = "pg_isready -U app -d app_production"
+interval = "10s"
+retries = 5
+start_period = "15s"
+
+[services.rails]
 description = "Makeshack Demo Rails App"
 image = "localhost/demo-rails:local"
-port = 8080
-volume = "storage"
-mount_path = "/rails/storage"
+networks = ["makeshack"]
+volumes = ["storage:/rails/storage"]
+env = { HTTP_PORT = "8080", RAILS_ENV = "production", RAILS_LOG_TO_STDOUT = "true" }
+env_files = ["%h/.config/stack/rails.env"]
+depends_on = ["postgres"]
+restart = "always"
+restart_sec = 3
 
 [caddy]
 image = "docker.io/library/caddy:2-alpine"
-host = "localhost:8443"
-publish_port = "8443:8443"
-tls = "internal"
-disable_redirects = true
+networks = ["makeshack"]
+ports = ["8443:8443"]
 volume = "caddydata"
+disable_redirects = true
+
+[[caddy.routes]]
+host = "localhost:8443"
+tls = "internal"
+upstream = "rails:8080"

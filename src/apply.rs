@@ -8,30 +8,7 @@ pub const MANAGED_HEADER: &str = "# managed-by: makeshack\n";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LegacyStackConfig {
-    #[serde(default)]
-    pub schema_version: Option<String>,
-    pub network: String,
-    pub postgres: PostgresConfig,
-    pub app: AppConfig,
-    pub caddy: LegacyCaddyConfig,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyCaddyConfig {
-    pub image: String,
-    pub host: String,
-    pub publish_port: String,
-    pub tls: Option<String>,
-    #[serde(default)]
-    pub disable_redirects: bool,
-    pub volume: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeneralizedStackConfig {
+pub struct StackConfig {
     #[serde(default)]
     pub schema_version: Option<String>,
     #[serde(default)]
@@ -41,26 +18,6 @@ pub struct GeneralizedStackConfig {
     #[serde(default)]
     pub services: BTreeMap<String, ServiceConfig>,
     pub caddy: Option<CaddyConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PostgresConfig {
-    pub image: String,
-    pub user: String,
-    pub database: String,
-    pub volume: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AppConfig {
-    pub name: String,
-    pub description: String,
-    pub image: String,
-    pub port: u16,
-    pub volume: String,
-    pub mount_path: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -402,9 +359,9 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
 
 fn validate_schema_version(ver: Option<&str>) -> Result<(), String> {
     if let Some(v) = ver {
-        if !matches!(v, "0.1" | "0.1.1" | "1") {
+        if !matches!(v, "0.1.1" | "1") {
             return Err(format!(
-                "unsupported schema_version '{v}' (expected '0.1', '0.1.1', or '1')"
+                "unsupported schema_version '{v}' (expected '0.1.1' or '1')"
             ));
         }
     }
@@ -475,197 +432,14 @@ fn check_dependency_cycles(services: &BTreeMap<String, ServiceIr>) -> Result<(),
     Ok(())
 }
 
-fn detect_schema_keys(table: &toml::Table) -> (Vec<&'static str>, Vec<&'static str>) {
-    let mut legacy_keys = Vec::new();
-    if table.contains_key("network") {
-        legacy_keys.push("network");
-    }
-    if table.contains_key("postgres") {
-        legacy_keys.push("[postgres]");
-    }
-    if table.contains_key("app") {
-        legacy_keys.push("[app]");
-    }
-
-    let mut generalized_keys = Vec::new();
-    if table.contains_key("networks") {
-        generalized_keys.push("[networks]");
-    }
-    if table.contains_key("volumes") {
-        generalized_keys.push("[volumes]");
-    }
-    if table.contains_key("services") {
-        generalized_keys.push("[services]");
-    }
-
-    if let Some(toml::Value::Table(caddy)) = table.get("caddy") {
-        if caddy.contains_key("host") {
-            legacy_keys.push("[caddy].host");
-        }
-        if caddy.contains_key("publish_port") {
-            legacy_keys.push("[caddy].publish_port");
-        }
-        if caddy.contains_key("tls") {
-            legacy_keys.push("[caddy].tls");
-        }
-        if caddy.contains_key("networks") {
-            generalized_keys.push("[caddy].networks");
-        }
-        if caddy.contains_key("ports") {
-            generalized_keys.push("[caddy].ports");
-        }
-        if caddy.contains_key("volumes") {
-            generalized_keys.push("[caddy].volumes");
-        }
-        if caddy.contains_key("after") {
-            generalized_keys.push("[caddy].after");
-        }
-        if caddy.contains_key("routes") {
-            generalized_keys.push("[caddy].routes");
-        }
-    }
-
-    (legacy_keys, generalized_keys)
-}
-
 pub fn parse_stack(raw: &str) -> Result<StackIr, String> {
-    let table: toml::Table = toml::from_str(raw).map_err(|e| format!("{e}"))?;
-    let (legacy_keys, generalized_keys) = detect_schema_keys(&table);
-
-    if !legacy_keys.is_empty() && !generalized_keys.is_empty() {
-        return Err(format!(
-            "cannot mix legacy schema keys ({}) with generalized schema keys ({})",
-            legacy_keys.join(", "),
-            generalized_keys.join(", ")
-        ));
-    }
-
-    let ir = if !legacy_keys.is_empty() {
-        // Re-parse original source so toml preserves exact line/column/field errors.
-        let cfg: LegacyStackConfig = toml::from_str(raw).map_err(|e| format!("{e}"))?;
-        lower_legacy(&cfg)?
-    } else {
-        let cfg: GeneralizedStackConfig = toml::from_str(raw).map_err(|e| format!("{e}"))?;
-        lower_generalized(&cfg)?
-    };
+    let cfg: StackConfig = toml::from_str(raw).map_err(|e| format!("{e}"))?;
+    let ir = lower_stack(&cfg)?;
     validate_ir(&ir)?;
     Ok(ir)
 }
 
-fn lower_legacy(cfg: &LegacyStackConfig) -> Result<StackIr, String> {
-    validate_schema_version(cfg.schema_version.as_deref())?;
-
-    let net = &cfg.network;
-    let pg = &cfg.postgres;
-    let app = &cfg.app;
-    let caddy = &cfg.caddy;
-
-    let mut networks = BTreeMap::new();
-    networks.insert(
-        net.clone(),
-        NetworkIr {
-            name: net.clone(),
-            driver: None,
-            internal: false,
-        },
-    );
-
-    let mut volumes = BTreeMap::new();
-    for vol in [&pg.volume, &app.volume, &caddy.volume] {
-        volumes.insert(vol.clone(), VolumeIr { name: vol.clone() });
-    }
-
-    let mut services = BTreeMap::new();
-    services.insert(
-        "postgres".to_string(),
-        ServiceIr {
-            description: "Makeshack PostgreSQL".to_string(),
-            image: pg.image.clone(),
-            container_name: "postgres".to_string(),
-            network_mode: None,
-            networks: vec![net.clone()],
-            ports: vec![],
-            volumes: vec![format!("{}:/var/lib/postgresql/data", pg.volume)],
-            env: vec![
-                ("POSTGRES_USER".to_string(), pg.user.clone()),
-                ("POSTGRES_DB".to_string(), pg.database.clone()),
-            ],
-            env_files: vec!["%h/.config/stack/postgres.env".to_string()],
-            depends_on: vec![],
-            healthcheck: Some(HealthcheckIr {
-                cmd: format!("pg_isready -U {} -d {}", pg.user, pg.database),
-                interval: Some("10s".to_string()),
-                retries: Some(5),
-                start_period: Some("15s".to_string()),
-                timeout: None,
-            }),
-            restart: "always".to_string(),
-            restart_sec: None,
-            exec: None,
-            user: None,
-            user_ns: None,
-            devices: vec![],
-            podman_args: None,
-        },
-    );
-
-    services.insert(
-        app.name.clone(),
-        ServiceIr {
-            description: app.description.clone(),
-            image: app.image.clone(),
-            container_name: app.name.clone(),
-            network_mode: None,
-            networks: vec![net.clone()],
-            ports: vec![],
-            volumes: vec![format!("{}:{}", app.volume, app.mount_path)],
-            env: vec![
-                ("RAILS_ENV".to_string(), "production".to_string()),
-                ("HTTP_PORT".to_string(), app.port.to_string()),
-                ("RAILS_LOG_TO_STDOUT".to_string(), "true".to_string()),
-            ],
-            env_files: vec![format!("%h/.config/stack/{}.env", app.name)],
-            depends_on: vec![DependencyIr {
-                service: "postgres".to_string(),
-                required: true,
-            }],
-            healthcheck: None,
-            restart: "always".to_string(),
-            restart_sec: Some(3),
-            exec: None,
-            user: None,
-            user_ns: None,
-            devices: vec![],
-            podman_args: None,
-        },
-    );
-
-    let caddy_ir = CaddyIr {
-        image: caddy.image.clone(),
-        networks: vec![net.clone()],
-        ports: vec![caddy.publish_port.clone()],
-        volume: Some(caddy.volume.clone()),
-        volumes: vec![],
-        after: vec![app.name.clone()],
-        disable_redirects: caddy.disable_redirects,
-        routes: vec![CaddyRouteIr {
-            host: caddy.host.clone(),
-            tls: caddy.tls.clone(),
-            path: None,
-            upstream: Some(format!("{}:{}", app.name, app.port)),
-            root: None,
-        }],
-    };
-
-    Ok(StackIr {
-        networks,
-        volumes,
-        services,
-        caddy: Some(caddy_ir),
-    })
-}
-
-fn lower_generalized(cfg: &GeneralizedStackConfig) -> Result<StackIr, String> {
+fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
     validate_schema_version(cfg.schema_version.as_deref())?;
 
     if cfg.caddy.is_some() && cfg.services.contains_key("caddy") {
@@ -1349,32 +1123,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_legacy_and_generalized_keys() {
-        let raw = r#"
+    fn rejects_legacy_v01_keys_and_schema_version() {
+        let legacy_raw = r#"
 network = "makeshack"
-
-[networks.appnet]
 "#;
-        let err = parse_stack(raw).unwrap_err();
+        let err = parse_stack(legacy_raw).unwrap_err();
         assert!(err.contains("network"), "unexpected error: {err}");
-        assert!(err.contains("[networks]"), "unexpected error: {err}");
 
-        let raw_caddy = r#"
-[networks.appnet]
-
-[caddy]
-image = "docker.io/library/caddy:2-alpine"
-host = "localhost:8443"
-ports = ["8443:8443"]
+        let old_ver = r#"
+schema_version = "0.1"
 "#;
-        let err_caddy = parse_stack(raw_caddy).unwrap_err();
+        let ver_err = parse_stack(old_ver).unwrap_err();
         assert!(
-            err_caddy.contains("[caddy].host"),
-            "unexpected error: {err_caddy}"
-        );
-        assert!(
-            err_caddy.contains("[caddy].ports"),
-            "unexpected error: {err_caddy}"
+            ver_err.contains("unsupported schema_version"),
+            "unexpected error: {ver_err}"
         );
     }
 
