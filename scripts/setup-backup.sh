@@ -438,7 +438,7 @@ EOF
 
   if ! prompt_yes_no "Install and enable the DEMO stack-backup script & daily timer? [y/N]: " "n"; then
     log "Skipped demo backup script and timer."
-    printf '  Note: `makeshack check` will report WARN on stack-backup.timer until you install a backup unit.\n'
+    printf '  Note: makeshack check will report WARN on stack-backup.timer until you install a backup unit.\n'
     return 0
   fi
 
