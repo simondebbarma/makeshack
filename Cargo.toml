@@ -1,6 +1,6 @@
 [package]
 name = "makeshack"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MPL-2.0"
 description = "Stateless pure-Rust CLI for rootless Podman Quadlets, static Caddy, and encrypted offsite backups"
