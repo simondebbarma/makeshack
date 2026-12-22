@@ -52,9 +52,42 @@ Environment variables:
 EOF
 }
 
-log()  { printf '==> %s\n' "$*"; }
-warn() { printf 'WARN: %s\n' "$*" >&2; }
-die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+USE_FANCY=false
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+  USE_FANCY=true
+fi
+
+log() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[32m✓\033[0m %s\n' "$*"
+  else
+    printf '==> %s\n' "$*"
+  fi
+}
+
+warn() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[33m!\033[0m %s\n' "$*" >&2
+  else
+    printf 'WARN: %s\n' "$*" >&2
+  fi
+}
+
+die() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[31m✗\033[0m %s\n' "$*" >&2
+  else
+    printf 'ERROR: %s\n' "$*" >&2
+  fi
+  exit 1
+}
+
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -198,60 +231,73 @@ setup_age_key() {
        (private key is held in memory, printed once, and never written to disk)
 EOF
 
-  local mode=""
-  read -r -p "Select [1/2] (default: 1): " mode || die "input aborted"
-  mode="${mode:-1}"
+  local mode="" pubkey=""
+  while true; do
+    read -r -p "Select [1/2] (default: 1): " mode || die "input aborted"
+    mode="$(trim_ws "$mode")"
+    mode="${mode:-1}"
 
-  local pubkey=""
-  case "$mode" in
-    1)
-      while true; do
-        read -r -p "Paste age1... public key: " pubkey || die "input aborted"
-        pubkey="${pubkey#"${pubkey%%[![:space:]]*}"}"
-        pubkey="${pubkey%"${pubkey##*[![:space:]]}"}"
-        if validate_age_pubkey "$pubkey"; then
-          break
+    if [[ "$mode" == age1* ]]; then
+      if validate_age_pubkey "$mode"; then
+        pubkey="$mode"
+        log "Detected age public key — using option 1."
+        break
+      fi
+      warn "detected an age1... key, but it is not accepted by 'age -r' — please re-paste"
+      mode="1"
+    fi
+
+    case "$mode" in
+      1)
+        while true; do
+          read -r -p "Paste age1... public key: " pubkey || die "input aborted"
+          pubkey="$(trim_ws "$pubkey")"
+          if validate_age_pubkey "$pubkey"; then
+            break
+          fi
+          warn "invalid age public key (expected a valid age1... recipient accepted by 'age -r')"
+        done
+        break
+        ;;
+      2)
+        command -v age-keygen >/dev/null 2>&1 \
+          || die "age-keygen not found (run scripts/setup-host.sh first)"
+
+        local keygen_out="" privkey=""
+        keygen_out="$(age-keygen 2>/dev/null)" || die "age-keygen failed"
+        pubkey="$(printf '%s\n' "$keygen_out" | awk '/^# public key: /{print $4; exit}')"
+        privkey="$(printf '%s\n' "$keygen_out" | awk '/^AGE-SECRET-KEY-/{print; exit}')"
+
+        if [[ -z "$pubkey" || -z "$privkey" ]] || ! validate_age_pubkey "$pubkey"; then
+          unset keygen_out privkey
+          die "failed to generate or validate age keypair"
         fi
-        warn "invalid age public key (expected a valid age1... recipient accepted by 'age -r')"
-      done
-      ;;
-    2)
-      command -v age-keygen >/dev/null 2>&1 \
-        || die "age-keygen not found (run scripts/setup-host.sh first)"
 
-      local keygen_out="" privkey=""
-      keygen_out="$(age-keygen 2>/dev/null)" || die "age-keygen failed"
-      pubkey="$(printf '%s\n' "$keygen_out" | awk '/^# public key: /{print $4; exit}')"
-      privkey="$(printf '%s\n' "$keygen_out" | awk '/^AGE-SECRET-KEY-/{print; exit}')"
+        printf '\n'
+        printf '==================== OFFLINE BACKUP KEY (SAVE NOW) ====================\n'
+        printf 'Public key:  %s\n' "$pubkey"
+        printf 'Private key: %s\n' "$privkey"
+        printf '=======================================================================\n'
+        warn "Save the private key offline now (password manager, paper, or encrypted USB)."
+        warn "Without it, your backups cannot be decrypted."
+        warn "Clearing the terminal does NOT reliably erase scrollback, SSH, or tmux logs."
 
-      if [[ -z "$pubkey" || -z "$privkey" ]] || ! validate_age_pubkey "$pubkey"; then
+        if ! prompt_yes_no "Have you saved the private key offline? [y/N]: " "n"; then
+          unset keygen_out privkey
+          die "aborted without writing ${PUBKEY_FILE}"
+        fi
+
         unset keygen_out privkey
-        die "failed to generate or validate age keypair"
-      fi
-
-      printf '\n'
-      printf '==================== OFFLINE BACKUP KEY (SAVE NOW) ====================\n'
-      printf 'Public key:  %s\n' "$pubkey"
-      printf 'Private key: %s\n' "$privkey"
-      printf '=======================================================================\n'
-      warn "Save the private key offline now (password manager, paper, or encrypted USB)."
-      warn "Without it, your backups cannot be decrypted."
-      warn "Clearing the terminal does NOT reliably erase scrollback, SSH, or tmux logs."
-
-      if ! prompt_yes_no "Have you saved the private key offline? [y/N]: " "n"; then
-        unset keygen_out privkey
-        die "aborted without writing ${PUBKEY_FILE}"
-      fi
-
-      unset keygen_out privkey
-      if [[ -t 1 ]]; then
-        printf '\033[3J\033[2J\033[H' || true
-      fi
-      ;;
-    *)
-      die "invalid selection: ${mode} (expected 1 or 2)"
-      ;;
-  esac
+        if [[ -t 1 ]]; then
+          printf '\033[3J\033[2J\033[H' || true
+        fi
+        break
+        ;;
+      *)
+        warn "invalid selection '${mode}' — please enter 1 or 2"
+        ;;
+    esac
+  done
 
   write_atomic "$PUBKEY_FILE" 0600 "${pubkey}"$'\n'
   log "Wrote ${PUBKEY_FILE} (public key only)."
@@ -277,22 +323,27 @@ setup_s3_remote() {
     3) Other S3-compatible (MinIO, Wasabi, Hetzner Object Storage, etc.)
 EOF
 
-  local choice=""
-  read -r -p "Select [1/2/3] (default: 1): " choice || die "input aborted"
-  choice="${choice:-1}"
+  local choice="" provider="Other" region="" acl="" endpoint_hint=""
+  local bucket="" endpoint="" access_key="" secret_key="" no_check_bucket="true"
 
-  local provider="Other"
-  local region=""
-  local acl=""
-  local endpoint_hint=""
+  while true; do
+    provider="Other"
+    region=""
+    acl=""
+    endpoint_hint=""
 
-  case "$choice" in
-    1)
-      provider="Cloudflare"
-      region="auto"
-      acl="private"
-      endpoint_hint="https://<account-id>.r2.cloudflarestorage.com"
-      cat <<'EOF'
+    while true; do
+      read -r -p "Select [1/2/3] (default: 1): " choice || die "input aborted"
+      choice="$(trim_ws "$choice")"
+      choice="${choice:-1}"
+
+      case "$choice" in
+        1)
+          provider="Cloudflare"
+          region="auto"
+          acl="private"
+          endpoint_hint="https://<account-id>.r2.cloudflarestorage.com"
+          cat <<'EOF'
 
   Cloudflare R2 — grab these 4 values from your R2 dashboard:
     1. Bucket name
@@ -307,11 +358,12 @@ EOF
       prefix so content-addressed archives under `images/` never expire out from
       under older backups.
 EOF
-      ;;
-    2)
-      provider="Other"
-      endpoint_hint="https://s3.<region>.backblazeb2.com"
-      cat <<'EOF'
+          break
+          ;;
+        2)
+          provider="Other"
+          endpoint_hint="https://s3.<region>.backblazeb2.com"
+          cat <<'EOF'
 
   Backblaze B2 — grab these 4 values from your B2 dashboard:
     1. Bucket name
@@ -325,11 +377,12 @@ EOF
       content-addressed archives under `images/` never expire out from under
       older backups.
 EOF
-      ;;
-    3)
-      provider="Other"
-      endpoint_hint="https://s3.example.com"
-      cat <<'EOF'
+          break
+          ;;
+        3)
+          provider="Other"
+          endpoint_hint="https://s3.example.com"
+          cat <<'EOF'
 
   Generic S3-compatible — grab these values from your provider:
     1. Bucket name
@@ -342,49 +395,92 @@ EOF
     - Enable Object Lock / immutability if your provider supports it.
     - Scope any lifecycle expiry strictly to `backups/`, not `images/`.
 EOF
-      ;;
-    *)
-      die "invalid provider selection: ${choice} (expected 1, 2, or 3)"
-      ;;
-  esac
+          break
+          ;;
+        *)
+          warn "invalid provider selection '${choice}' — please enter 1, 2, or 3"
+          ;;
+      esac
+    done
 
-  printf '\n'
-  local bucket="" endpoint="" access_key="" secret_key="" no_check_bucket="true"
-
-  while true; do
-    prompt_non_empty bucket "Bucket name: "
-    if [[ "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
-      break
-    fi
-    warn "bucket name may only contain letters, digits, dots, underscores, and hyphens"
-  done
-
-  prompt_non_empty endpoint "S3 endpoint (${endpoint_hint}): "
-  if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
-    endpoint="https://${endpoint}"
-  fi
-
-  if [[ "$choice" == "3" ]]; then
+    printf '\n'
     while true; do
-      read -r -p "Region (optional, press Enter to skip): " region || die "input aborted"
-      region="${region#"${region%%[![:space:]]*}"}"
-      region="${region%"${region##*[![:space:]]}"}"
-      if has_control_chars "$region"; then
-        warn "region must not contain newlines or control characters"
-        continue
+      prompt_non_empty bucket "Bucket name: "
+      if [[ "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        break
+      fi
+      warn "bucket name may only contain letters, digits, dots, underscores, and hyphens"
+    done
+
+    while true; do
+      prompt_non_empty endpoint "S3 endpoint (${endpoint_hint}): "
+      if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
+        endpoint="https://${endpoint}"
+      fi
+      if [[ "$choice" == "1" ]]; then
+        local scheme="${endpoint%%://*}://"
+        local rest="${endpoint#*://}"
+        local authority="${rest%%/*}"
+        local ep_path=""
+        if [[ "$rest" != "$authority" ]]; then
+          ep_path="/${rest#*/}"
+        fi
+        if [[ -n "$ep_path" && "$ep_path" != "/" ]]; then
+          local clean_endpoint="${scheme}${authority}"
+          warn "R2 expects the host endpoint without the bucket path; using ${clean_endpoint}"
+          if prompt_yes_no "Use ${clean_endpoint}? [Y/n]: " "y"; then
+            endpoint="$clean_endpoint"
+            break
+          fi
+          continue
+        elif [[ "$ep_path" == "/" ]]; then
+          endpoint="${scheme}${authority}"
+        fi
       fi
       break
     done
-  fi
 
-  prompt_non_empty access_key "Access Key ID: "
-  prompt_non_empty secret_key "Secret Access Key (input hidden): " "true"
+    if [[ "$choice" == "3" ]]; then
+      while true; do
+        read -r -p "Region (optional, press Enter to skip): " region || die "input aborted"
+        region="$(trim_ws "$region")"
+        if has_control_chars "$region"; then
+          warn "region must not contain newlines or control characters"
+          continue
+        fi
+        break
+      done
+    fi
 
-  if prompt_yes_no "Is this a bucket-scoped token? Sets no_check_bucket = true [Y/n]: " "y"; then
-    no_check_bucket="true"
-  else
-    no_check_bucket="false"
-  fi
+    prompt_non_empty access_key "Access Key ID: "
+    prompt_non_empty secret_key "Secret Access Key (input hidden): " "true"
+
+    if prompt_yes_no "Is this a bucket-scoped token? Sets no_check_bucket = true [Y/n]: " "y"; then
+      no_check_bucket="true"
+    else
+      no_check_bucket="false"
+    fi
+
+    printf '\n'
+    printf '  Summary:\n'
+    printf '    provider:        %s\n' "$provider"
+    printf '    bucket:          %s\n' "$bucket"
+    printf '    endpoint:        %s\n' "$endpoint"
+    if [[ -n "$region" ]]; then
+      printf '    region:          %s\n' "$region"
+    fi
+    printf '    access_key_id:   %s\n' "$access_key"
+    printf '    secret_key:      (hidden)\n'
+    printf '    no_check_bucket: %s\n' "$no_check_bucket"
+    printf '\n'
+
+    if prompt_yes_no "Write ${RCLONE_CONF} and ${BACKUP_ENV}? [Y/n]: " "y"; then
+      break
+    fi
+    unset secret_key
+    warn "Discarded entries — re-entering Step 2."
+    printf '\n'
+  done
 
   local rclone_content
   rclone_content="[backups]
@@ -517,6 +613,8 @@ fetch_template() {
   mv -f "$tmp" "$dest"
 }
 
+TEMPLATES_INSTALLED=false
+
 setup_demo_templates() {
   printf '\n'
   log "Step 3/3: Optional demo backup script & systemd timer"
@@ -540,6 +638,7 @@ EOF
   fetch_template "stack-backup.sh" "${BIN_DIR}/stack-backup.sh" 0700
   fetch_template "stack-backup.service" "${USER_SYSTEMD_DIR}/stack-backup.service" 0644
   fetch_template "stack-backup.timer" "${USER_SYSTEMD_DIR}/stack-backup.timer" 0644
+  TEMPLATES_INSTALLED=true
   log "Installed demo templates into ${BIN_DIR} and ${USER_SYSTEMD_DIR}."
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -567,4 +666,8 @@ elif [[ -x "${BIN_DIR}/makeshack" ]]; then
   "${BIN_DIR}/makeshack" check || true
 else
   log "Backup setup complete. Run \`makeshack check\` after installing makeshack to verify readiness."
+fi
+
+if [[ "$TEMPLATES_INSTALLED" == true ]]; then
+  printf '\nNext: makeshack backup\n'
 fi
