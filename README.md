@@ -179,7 +179,7 @@ upstream = "api:3000"
 
 ## ❤️‍🩹 Backups & Clean-Room Recovery
 
-Backups are handled by standalone [`stack-backup.sh`](tests/fixtures/demo/bin/stack-backup.sh) + `stack-backup.timer` (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), encrypted with your `age` public key and uploaded via `rclone` to an Object Lock-capable bucket (Cloudflare R2 / Backblaze B2).
+Backups are handled by standalone demo/reference templates [`scripts/stack-backup.sh`](scripts/stack-backup.sh) + [`scripts/stack-backup.service`](scripts/stack-backup.service) / [`scripts/stack-backup.timer`](scripts/stack-backup.timer) (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), encrypted with your `age` public key and uploaded via `rclone` to an Object Lock-capable bucket (Cloudflare R2 / Backblaze B2).
 
 If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTORE.md**](RESTORE.md) on any blank Ubuntu 26.04+ or Debian 13+ host with your offline `age` private key.
 
@@ -202,7 +202,9 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
 * [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
-* [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline
+* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / `stack-backup.{service,timer}` — demo/reference backup & clean-room restore templates
+* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline (gated on checks)
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
 * [`tests/fixtures/`](tests/fixtures/) — byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `podman_inspect_5x.json`)
 

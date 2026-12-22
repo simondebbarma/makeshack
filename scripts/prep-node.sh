@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# prep-node.sh — Makeshack v0.1 Host Preparation (Pre-CLI)
+# prep-node.sh — Makeshack Host Preparation (Pre-CLI)
 #
 # Prepares a Linux user account for rootless Podman Quadlets, static Caddy,
 # age + rclone backups, and the standalone `makeshack` CLI.
@@ -72,29 +72,26 @@ else
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then
+  SUDO=()
+  [[ $EUID -ne 0 ]] && SUDO=(sudo)
+
   if command -v apt-get >/dev/null 2>&1; then
-    SUDO=""
-    [[ $EUID -ne 0 ]] && SUDO="sudo"
     log "Installing stock runtime packages (podman, passt, uidmap, age, rclone)..."
-    $SUDO apt-get update -q
-    $SUDO apt-get install -y -q podman passt uidmap age rclone
+    "${SUDO[@]}" apt-get update -q
+    "${SUDO[@]}" apt-get install -y -q podman passt uidmap age rclone
   else
     warn "apt-get not found; install podman (>=5.4), passt/pasta, uidmap, age, and rclone manually"
   fi
 
   if command -v loginctl >/dev/null 2>&1; then
     log "Enabling systemd lingering for ${TARGET_USER}..."
-    if [[ $EUID -eq 0 ]]; then
-      loginctl enable-linger "$TARGET_USER"
-    else
-      sudo loginctl enable-linger "$TARGET_USER"
-    fi
+    "${SUDO[@]}" loginctl enable-linger "$TARGET_USER"
   fi
 
   if [[ "$SET_LOW_PORTS" == true ]]; then
     log "Setting net.ipv4.ip_unprivileged_port_start=80..."
-    printf 'net.ipv4.ip_unprivileged_port_start=80\n' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf >/dev/null
-    sudo sysctl --system >/dev/null
+    printf 'net.ipv4.ip_unprivileged_port_start=80\n' | "${SUDO[@]}" tee /etc/sysctl.d/99-makeshack-ports.conf >/dev/null
+    "${SUDO[@]}" sysctl --system >/dev/null
   fi
 fi
 

@@ -1,0 +1,11 @@
+# Demo/reference template — copy to ~/.config/systemd/user/stack-backup.timer
+[Unit]
+Description=Daily encrypted offsite backup timer (Makeshack demo stack)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
