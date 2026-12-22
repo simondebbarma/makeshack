@@ -276,8 +276,7 @@ step_restore_db_and_volume() {
   gzip -dc "$WORK/storage.tar.gz" | podman volume import storage - && \
   systemctl --user start postgres.service || return $?
 
-  local i
-  for i in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     if podman exec postgres pg_isready -U app -d app_production >/dev/null 2>&1; then
       break
     fi
