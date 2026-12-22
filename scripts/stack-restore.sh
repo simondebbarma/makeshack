@@ -57,8 +57,8 @@ if [ "${#USER_UNITS[@]}" -gt 0 ]; then
 fi
 
 echo "[4/6] Fetching, verifying, and loading pinned app OCI image..."
-IMAGE_KEY="$(grep '^image_key=' "$WORK/manifest.txt" | head -n1 | cut -d= -f2-)"
-IMAGE_SHA256="$(grep '^image_sha256=' "$WORK/manifest.txt" | head -n1 | cut -d= -f2-)"
+IMAGE_KEY="$({ grep '^image_key=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+IMAGE_SHA256="$({ grep '^image_sha256=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
 POSTGRES_IMAGE_PIN="$({ grep '^postgres_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
 CADDY_IMAGE_PIN="$({ grep '^caddy_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
 
@@ -80,13 +80,36 @@ else
 fi
 test -f "$RCLONE_CONF" || { echo "Missing rclone config: $RCLONE_CONF" >&2; exit 1; }
 
-# shellcheck source=/dev/null
-source "$HOME/.config/stack/backup.env"
-: "${BACKUP_BUCKET:?BACKUP_BUCKET is not set in $HOME/.config/stack/backup.env}"
-if [[ ! "$BACKUP_BUCKET" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Invalid BACKUP_BUCKET in $HOME/.config/stack/backup.env: $BACKUP_BUCKET" >&2
-  exit 1
-fi
+load_backup_bucket() {
+  local env_file="$1"
+  local line count=0 val=""
+
+  test -f "$env_file" || { echo "Missing $env_file" >&2; exit 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^BACKUP_BUCKET=([A-Za-z0-9._-]+)$ ]]; then
+      count=$((count + 1))
+      val="${BASH_REMATCH[1]}"
+    else
+      echo "Invalid line in $env_file: $line" >&2
+      exit 1
+    fi
+  done < "$env_file"
+
+  if (( count == 0 )); then
+    echo "BACKUP_BUCKET is not set in $env_file" >&2
+    exit 1
+  fi
+  if (( count > 1 )); then
+    echo "Multiple BACKUP_BUCKET entries in $env_file" >&2
+    exit 1
+  fi
+  BACKUP_BUCKET="$val"
+}
+
+load_backup_bucket "$HOME/.config/stack/backup.env"
 
 pull_and_tag_image() {
   local label="$1"

@@ -321,7 +321,7 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line(&format!("{prefix}.networks"), net)?;
         }
         for port in &svc.ports {
-            validate_single_line(&format!("{prefix}.ports"), port)?;
+            validate_non_empty(&format!("{prefix}.ports"), port)?;
         }
         for vol in &svc.volumes {
             validate_single_line(&format!("{prefix}.volumes"), vol)?;
@@ -334,9 +334,9 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line(&format!("{prefix}.env.{k}"), v)?;
         }
         for ef in &svc.env_files {
-            validate_single_line(&format!("{prefix}.env_files"), ef)?;
+            validate_non_empty(&format!("{prefix}.env_files"), ef)?;
         }
-        validate_single_line(&format!("{prefix}.restart"), &svc.restart)?;
+        validate_non_empty(&format!("{prefix}.restart"), &svc.restart)?;
         if let Some(exec) = &svc.exec {
             validate_single_line(&format!("{prefix}.exec"), exec)?;
         }
@@ -347,21 +347,21 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line(&format!("{prefix}.user_ns"), user_ns)?;
         }
         for dev in &svc.devices {
-            validate_single_line(&format!("{prefix}.devices"), dev)?;
+            validate_non_empty(&format!("{prefix}.devices"), dev)?;
         }
         if let Some(args) = &svc.podman_args {
             validate_single_line(&format!("{prefix}.podman_args"), args)?;
         }
         if let Some(hc) = &svc.healthcheck {
-            validate_single_line(&format!("{prefix}.healthcheck.cmd"), &hc.cmd)?;
+            validate_non_empty(&format!("{prefix}.healthcheck.cmd"), &hc.cmd)?;
             if let Some(interval) = &hc.interval {
-                validate_single_line(&format!("{prefix}.healthcheck.interval"), interval)?;
+                validate_non_empty(&format!("{prefix}.healthcheck.interval"), interval)?;
             }
             if let Some(start_period) = &hc.start_period {
-                validate_single_line(&format!("{prefix}.healthcheck.start_period"), start_period)?;
+                validate_non_empty(&format!("{prefix}.healthcheck.start_period"), start_period)?;
             }
             if let Some(timeout) = &hc.timeout {
-                validate_single_line(&format!("{prefix}.healthcheck.timeout"), timeout)?;
+                validate_non_empty(&format!("{prefix}.healthcheck.timeout"), timeout)?;
             }
         }
     }
@@ -372,7 +372,7 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line("[caddy].networks", net)?;
         }
         for port in &c.ports {
-            validate_single_line("[caddy].ports", port)?;
+            validate_non_empty("[caddy].ports", port)?;
         }
         if let Some(vol) = &c.volume {
             validate_single_line("[caddy].volume", vol)?;
@@ -423,11 +423,11 @@ fn validate_volume_spec(
     spec: &str,
     volumes: &BTreeMap<String, VolumeIr>,
 ) -> Result<(), String> {
-    let src = spec
-        .split(':')
-        .next()
-        .ok_or_else(|| format!("{owner}: invalid empty volume spec"))?;
-    if src.is_empty() || !spec.contains(':') {
+    let (src, rest) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("{owner}: volume spec '{spec}' must be '<source>:<dest>[:opts]'"))?;
+    let dest = rest.split(':').next().unwrap_or("");
+    if src.is_empty() || dest.is_empty() {
         return Err(format!(
             "{owner}: volume spec '{spec}' must be '<source>:<dest>[:opts]'"
         ));
@@ -1645,6 +1645,62 @@ tls = "/etc/certs/fullchain.pem /etc/certs/privkey.pem"
 upstream = "app:8080"
 "#;
         assert!(parse_stack(custom_tls).is_ok());
+
+        for (label, raw) in [
+            (
+                "empty volume dest",
+                "[volumes.pgdata]\n[services.app]\nimage = \"alpine\"\nvolumes = [\"pgdata:\"]\n",
+            ),
+            (
+                "empty volume dest with opts",
+                "[volumes.pgdata]\n[services.app]\nimage = \"alpine\"\nvolumes = [\"pgdata::ro\"]\n",
+            ),
+            (
+                "empty volume src",
+                "[services.app]\nimage = \"alpine\"\nvolumes = [\":/data\"]\n",
+            ),
+            (
+                "empty service port",
+                "[services.app]\nimage = \"alpine\"\nports = [\"\"]\n",
+            ),
+            (
+                "empty env_file",
+                "[services.app]\nimage = \"alpine\"\nenv_files = [\"\"]\n",
+            ),
+            (
+                "empty device",
+                "[services.app]\nimage = \"alpine\"\ndevices = [\"\"]\n",
+            ),
+            (
+                "empty restart",
+                "[services.app]\nimage = \"alpine\"\nrestart = \"\"\n",
+            ),
+            (
+                "empty healthcheck cmd",
+                "[services.app]\nimage = \"alpine\"\n[services.app.healthcheck]\ncmd = \"\"\n",
+            ),
+            (
+                "empty healthcheck interval",
+                "[services.app]\nimage = \"alpine\"\n[services.app.healthcheck]\ncmd = \"true\"\ninterval = \"\"\n",
+            ),
+            (
+                "empty healthcheck start_period",
+                "[services.app]\nimage = \"alpine\"\n[services.app.healthcheck]\ncmd = \"true\"\nstart_period = \"\"\n",
+            ),
+            (
+                "empty healthcheck timeout",
+                "[services.app]\nimage = \"alpine\"\n[services.app.healthcheck]\ncmd = \"true\"\ntimeout = \"\"\n",
+            ),
+            (
+                "empty caddy port",
+                "[caddy]\nimage = \"caddy:2\"\nports = [\"\"]\n",
+            ),
+        ] {
+            assert!(
+                parse_stack(raw).is_err(),
+                "expected {label} to fail validation"
+            );
+        }
     }
 
     #[test]

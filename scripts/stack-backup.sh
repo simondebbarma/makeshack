@@ -22,13 +22,36 @@ OCI_REL="images/demo-rails.oci.tar"
 PUBKEY="$STACK_CFG/backup.pub"
 RCLONE_CONF="$STACK_CFG/rclone.conf"
 
-# shellcheck source=/dev/null
-source "$STACK_CFG/backup.env"
-: "${BACKUP_BUCKET:?BACKUP_BUCKET is not set in $STACK_CFG/backup.env}"
-if [[ ! "$BACKUP_BUCKET" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Invalid BACKUP_BUCKET in $STACK_CFG/backup.env: $BACKUP_BUCKET" >&2
-  exit 1
-fi
+load_backup_bucket() {
+  local env_file="$1"
+  local line count=0 val=""
+
+  test -f "$env_file" || { echo "Missing $env_file" >&2; exit 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^BACKUP_BUCKET=([A-Za-z0-9._-]+)$ ]]; then
+      count=$((count + 1))
+      val="${BASH_REMATCH[1]}"
+    else
+      echo "Invalid line in $env_file: $line" >&2
+      exit 1
+    fi
+  done < "$env_file"
+
+  if (( count == 0 )); then
+    echo "BACKUP_BUCKET is not set in $env_file" >&2
+    exit 1
+  fi
+  if (( count > 1 )); then
+    echo "Multiple BACKUP_BUCKET entries in $env_file" >&2
+    exit 1
+  fi
+  BACKUP_BUCKET="$val"
+}
+
+load_backup_bucket "$STACK_CFG/backup.env"
 
 SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
 

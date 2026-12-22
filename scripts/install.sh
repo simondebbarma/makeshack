@@ -60,6 +60,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ || "$VERSION" == *..* ]]; then
+  die "invalid version '${VERSION}' (expected letters, digits, '.', '_', or '-' without '..')"
+fi
+
 detect_arch() {
   local machine
   machine="$(uname -m)"

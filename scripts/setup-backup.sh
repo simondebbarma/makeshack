@@ -80,6 +80,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ || "$VERSION" == *..* ]]; then
+  die "invalid version '${VERSION}' (expected letters, digits, '.', '_', or '-' without '..')"
+fi
+
 prompt_yes_no() {
   local prompt="$1"
   local default="${2:-n}"
@@ -487,7 +491,10 @@ fetch_template() {
   tmp="$(mktemp "${dir}/.setup-backup.XXXXXX")"
 
   if [[ -f "$local_src" ]]; then
-    cp "$local_src" "$tmp"
+    if ! cp "$local_src" "$tmp"; then
+      rm -f "$tmp"
+      die "failed to copy ${local_src}"
+    fi
   else
     local base_url url sums_path
     base_url="$(release_base_url)"
