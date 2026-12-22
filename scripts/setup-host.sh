@@ -7,7 +7,7 @@
 # Does NOT install Makeshack, write Quadlets, or manage secrets/backups.
 #
 # Usage:
-#   ./scripts/setup-host.sh [--user <name>] [--set-low-ports] [--check-only]
+#   ./scripts/setup-host.sh [--user <name>] [--set-low-ports] [--check-only] [-v|--verbose]
 # =============================================================================
 
 set -Eeuo pipefail
@@ -15,6 +15,100 @@ set -Eeuo pipefail
 TARGET_USER="${USER:-$(id -un)}"
 SET_LOW_PORTS=false
 CHECK_ONLY=false
+VERBOSE=false
+[[ "${MAKESHACK_VERBOSE:-0}" == "1" ]] && VERBOSE=true
+
+RUN_STARTED=$SECONDS
+LOG_DIR="${HOME}/.cache/stack"
+LOG_FILE="${LOG_DIR}/setup-host.log"
+
+USE_FANCY=false
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+  USE_FANCY=true
+fi
+
+human_dur() {
+  local s="$1"
+  if (( s < 60 )); then
+    printf '%ss' "$s"
+  elif (( s % 60 == 0 )); then
+    printf '%sm' "$((s / 60))"
+  else
+    printf '%sm %ss' "$((s / 60))" "$((s % 60))"
+  fi
+}
+
+print_ok() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[32m✓\033[0m %s\n' "$*"
+  else
+    printf 'OK   %s\n' "$*"
+  fi
+}
+
+print_warn() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[33m!\033[0m %s\n' "$*" >&2
+  else
+    printf 'WARN %s\n' "$*" >&2
+  fi
+}
+
+print_fail() {
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '\033[31m✗\033[0m %s\n' "$*" >&2
+  else
+    printf 'FAIL %s\n' "$*" >&2
+  fi
+}
+
+init_log() {
+  umask 077
+  mkdir -p "$LOG_DIR"
+  chmod 700 "$LOG_DIR"
+  printf '=== setup-host.sh started at %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOG_FILE"
+  chmod 600 "$LOG_FILE"
+}
+
+run_step() {
+  local label="$1"
+  shift
+  local start=$SECONDS rc=0 dur
+
+  if [[ "$VERBOSE" == true ]]; then
+    printf '==> %s\n' "$label"
+    "$@"
+    return $?
+  fi
+
+  printf '\n--- %s ---\n' "$label" >> "$LOG_FILE"
+  if [[ "$USE_FANCY" == true ]]; then
+    printf '%s... ' "$label"
+  fi
+
+  set +e
+  "$@" >> "$LOG_FILE" 2>&1
+  rc=$?
+  set -e
+
+  dur="$(human_dur "$((SECONDS - start))")"
+  if (( rc == 0 )); then
+    if [[ "$USE_FANCY" == true ]]; then
+      printf '\r\033[K\033[32m✓\033[0m %s (%s)\n' "$label" "$dur"
+    else
+      printf '%s... done (%s)\n' "$label" "$dur"
+    fi
+  else
+    if [[ "$USE_FANCY" == true ]]; then
+      printf '\r\033[K'
+    fi
+    print_fail "${label} (exit ${rc})"
+    printf -- '--- last 25 lines of %s ---\n' "$LOG_FILE" >&2
+    tail -n 25 "$LOG_FILE" >&2 || true
+    printf 'Full log: %s\n' "$LOG_FILE" >&2
+    exit "$rc"
+  fi
+}
 
 usage() {
   cat <<'EOF'
@@ -24,6 +118,7 @@ Options:
   --user <name>      Target Linux user for lingering & subuid/subgid (default: current user)
   --set-low-ports    Configure net.ipv4.ip_unprivileged_port_start=80 via sudo sysctl.d
   --check-only       Report readiness without installing packages or mutating sysctl
+  -v, --verbose      Stream full command output instead of capturing to log
   -h, --help         Show this help
 EOF
 }
@@ -43,6 +138,10 @@ while [[ $# -gt 0 ]]; do
       CHECK_ONLY=true
       shift
       ;;
+    -v|--verbose)
+      VERBOSE=true
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -55,9 +154,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-log()  { printf '==> %s\n' "$*"; }
-warn() { printf 'WARN: %s\n' "$*" >&2; }
-die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+warn() { print_warn "$*"; }
+die()  { print_fail "$*"; exit 1; }
 
 id -u "$TARGET_USER" >/dev/null 2>&1 || die "user does not exist: $TARGET_USER"
 
@@ -65,33 +163,46 @@ if [[ ! -d /run/systemd/system ]]; then
   warn "systemd not detected under /run/systemd/system; Quadlets require systemd"
 fi
 
-if [[ -r /sys/fs/cgroup/cgroup.controllers ]]; then
-  log "cgroup v2 controllers detected"
-else
+if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
   warn "cgroup v2 not clearly detected; rootless Podman Quadlets may fail"
 fi
 
+install_packages() {
+  "${SUDO[@]}" apt-get update -q && \
+    "${SUDO[@]}" apt-get install -y -q podman passt uidmap age rclone
+}
+
+configure_low_ports() {
+  printf 'net.ipv4.ip_unprivileged_port_start=80\n' \
+    | "${SUDO[@]}" tee /etc/sysctl.d/99-makeshack-ports.conf >/dev/null && \
+    "${SUDO[@]}" sysctl --system >/dev/null
+}
+
 if [[ "$CHECK_ONLY" != true ]]; then
   SUDO=()
-  [[ $EUID -ne 0 ]] && SUDO=(sudo)
+  if [[ $EUID -ne 0 ]]; then
+    SUDO=(sudo)
+    if command -v sudo >/dev/null 2>&1; then
+      sudo -v
+    fi
+  fi
+
+  if [[ "$VERBOSE" != true ]]; then
+    init_log
+  fi
 
   if command -v apt-get >/dev/null 2>&1; then
-    log "Installing stock runtime packages (podman, passt, uidmap, age, rclone)..."
-    "${SUDO[@]}" apt-get update -q
-    "${SUDO[@]}" apt-get install -y -q podman passt uidmap age rclone
+    run_step "Installing runtime packages (podman, passt, uidmap, age, rclone)" install_packages
   else
     warn "apt-get not found; install podman (>=5.4), passt/pasta, uidmap, age, and rclone manually"
   fi
 
   if command -v loginctl >/dev/null 2>&1; then
-    log "Enabling systemd lingering for ${TARGET_USER}..."
-    "${SUDO[@]}" loginctl enable-linger "$TARGET_USER"
+    run_step "Enabling systemd lingering for ${TARGET_USER}" "${SUDO[@]}" loginctl enable-linger "$TARGET_USER"
   fi
 
   if [[ "$SET_LOW_PORTS" == true ]]; then
-    log "Setting net.ipv4.ip_unprivileged_port_start=80..."
-    printf 'net.ipv4.ip_unprivileged_port_start=80\n' | "${SUDO[@]}" tee /etc/sysctl.d/99-makeshack-ports.conf >/dev/null
-    "${SUDO[@]}" sysctl --system >/dev/null
+    run_step "Configuring unprivileged low ports (<=80)" configure_low_ports
   fi
 fi
 
@@ -103,7 +214,7 @@ check_podman_version() {
   raw="$(podman --version 2>/dev/null || true)"
   token="$(printf '%s\n' "$raw" | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')"
   if [[ -z "$token" ]]; then
-    printf 'ERROR: could not parse podman version from "%s" (requires >= 5.4.0)\n' "${raw:-<empty>}" >&2
+    print_fail "podman: could not parse version from \"${raw:-<empty>}\" (requires >= 5.4.0)"
     FAILED=true
     return
   fi
@@ -115,15 +226,15 @@ check_podman_version() {
   patch="${patch:-0}"
 
   if [[ -z "$major" || -z "$minor" ]]; then
-    printf 'ERROR: could not parse podman version from "%s" (requires >= 5.4.0)\n' "$raw" >&2
+    print_fail "podman: could not parse version from \"${raw}\" (requires >= 5.4.0)"
     FAILED=true
     return
   fi
 
   if (( major > 5 || (major == 5 && minor >= 4) )); then
-    printf 'ok: podman %s.%s.%s (%s, >= 5.4.0)\n' "$major" "$minor" "$patch" "$(command -v podman)"
+    print_ok "podman ${major}.${minor}.${patch} ($(command -v podman))"
   else
-    printf 'ERROR: podman %s is too old (requires >= 5.4.0; Ubuntu 26.04+ or Debian 13+ required)\n' "$token" >&2
+    print_fail "podman ${token} is too old (requires >= 5.4.0; Ubuntu 26.04+ or Debian 13+)"
     FAILED=true
   fi
 }
@@ -131,30 +242,30 @@ check_podman_version() {
 if command -v podman >/dev/null 2>&1; then
   check_podman_version
 else
-  printf 'missing: podman (requires >= 5.4.0)\n'
+  print_fail "podman: missing (requires >= 5.4.0)"
   FAILED=true
 fi
 
 for bin in age rclone; do
   if command -v "$bin" >/dev/null 2>&1; then
-    printf 'ok: %s (%s)\n' "$bin" "$(command -v "$bin")"
+    print_ok "${bin} ($(command -v "$bin"))"
   else
-    printf 'missing: %s\n' "$bin"
+    print_fail "${bin}: missing"
     FAILED=true
   fi
 done
 
 if command -v pasta >/dev/null 2>&1; then
-  printf 'ok: pasta (%s)\n' "$(command -v pasta)"
+  print_ok "pasta ($(command -v pasta))"
 else
-  echo "missing: pasta (from the 'passt' package)"
+  print_fail "pasta: missing (from the 'passt' package)"
   FAILED=true
 fi
 
 TARGET_UID="$(id -u "$TARGET_USER")"
 for map_file in /etc/subuid /etc/subgid; do
   if [[ -r "$map_file" ]] && awk -F: -v u="$TARGET_USER" -v id="$TARGET_UID" '$1 == u || $1 == id { found = 1 } END { exit !found }' "$map_file"; then
-    printf 'ok: %s entry present for %s\n' "$map_file" "$TARGET_USER"
+    print_ok "${map_file} entry present for ${TARGET_USER}"
   elif [[ -r "$map_file" ]]; then
     warn "no entry for ${TARGET_USER} (uid ${TARGET_UID}) in ${map_file}; rootless Podman requires subordinate ID ranges"
   else
@@ -163,14 +274,29 @@ for map_file in /etc/subuid /etc/subgid; do
 done
 
 if [[ -r /proc/sys/net/ipv4/ip_unprivileged_port_start ]]; then
-  printf 'info: ip_unprivileged_port_start=%s\n' "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
+  port_start="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
+  if (( port_start <= 80 )); then
+    print_ok "ip_unprivileged_port_start=${port_start}"
+  else
+    print_warn "ip_unprivileged_port_start=${port_start} (re-run with --set-low-ports for :80/:443)"
+  fi
 fi
 
 if command -v loginctl >/dev/null 2>&1; then
   linger="$(loginctl show-user "$TARGET_USER" -p Linger --value 2>/dev/null || echo unknown)"
-  printf 'info: linger(%s)=%s\n' "$TARGET_USER" "$linger"
+  if [[ "$linger" == "yes" ]]; then
+    print_ok "linger enabled for ${TARGET_USER}"
+  else
+    print_warn "linger(${TARGET_USER})=${linger}"
+  fi
 fi
 
 if [[ "$FAILED" == true ]]; then
   exit 1
+fi
+
+if [[ "$CHECK_ONLY" != true ]]; then
+  printf '\nHost ready (%s). Next: ./scripts/install.sh && makeshack check\n' "$(human_dur "$((SECONDS - RUN_STARTED))")"
+else
+  printf '\nNext: ./scripts/install.sh && makeshack check\n'
 fi

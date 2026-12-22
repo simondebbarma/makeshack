@@ -37,6 +37,7 @@ Scripts that touch `sudo`, secrets, or systemd units (`setup-host.sh`, `setup-ba
 - **Atomic writes:** generated files (and `eject` updates) write to a sibling temp file and rename into place.
 - **No auto-deletion:** stale managed units emit warnings instead of being deleted.
 - **No secrets in git or logs:** never commit real keys, `.env` files, or unredacted `podman inspect` output. Interactive secret prompts use `read -r -s` and `umask 077` (`0600` files).
+- **Quiet-by-default UX:** interactive TTYs show concise status lines with ANSI color and Unicode symbols (`✓` / `!` / `✗`). Non-TTY output, `NO_COLOR`, and `TERM=dumb` fall back to plain ASCII with no ANSI escapes or `\r` overwrites. Helper scripts capture detailed step output under `~/.cache/stack/*.log` (`0600`, never `~/.cache/makeshack/`), dump the tail on failure, and support `-v` / `--verbose` (`MAKESHACK_VERBOSE=1`).
 
 ## Determinism and fixtures
 

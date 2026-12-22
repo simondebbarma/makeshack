@@ -1,3 +1,4 @@
+use crate::ui::Style;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1111,9 +1112,17 @@ pub fn run_apply(
         }
     }
 
+    let style = Style::stdout();
+
     // Warn (never auto-delete) on stale managed units in systemd_dir.
     for stale in find_stale_managed_units(systemd_dir, &files)? {
-        println!("WARN stale managed unit (not deleted): {}", stale.display());
+        println!(
+            "{}",
+            style.warn(
+                "stale managed unit (not deleted):",
+                &stale.display().to_string()
+            )
+        );
     }
 
     if !dry_run {
@@ -1124,6 +1133,8 @@ pub fn run_apply(
     }
 
     let mut systemd_changed = false;
+    let mut written = 0usize;
+    let mut unchanged_count = 0usize;
     for file in &files {
         let dir = match file.kind {
             TargetKind::Systemd => systemd_dir,
@@ -1137,21 +1148,30 @@ pub fn run_apply(
             is_regular && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
 
         if unchanged {
-            println!("UNCHANGED {}", dest.display());
+            println!("{} {}", style.dim("UNCHANGED"), dest.display());
+            unchanged_count += 1;
             continue;
         }
 
         if dry_run {
-            println!("WOULD WRITE {}", dest.display());
+            let label = if style.is_fancy() {
+                style.bold(&style.cyan("WOULD WRITE"))
+            } else {
+                "WOULD WRITE".to_string()
+            };
+            println!("{label} {}", dest.display());
+            written += 1;
         } else {
             write_atomic(&dest, file.content.as_bytes())?;
-            println!("WROTE {}", dest.display());
+            println!("{} {}", style.green("WROTE"), dest.display());
+            written += 1;
             if file.kind == TargetKind::Systemd {
                 systemd_changed = true;
             }
         }
     }
 
+    let mut reloaded = false;
     if !dry_run && reload && systemd_changed {
         let out = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -1163,10 +1183,39 @@ pub fn run_apply(
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        println!("RELOADED systemd user daemon");
+        println!("{} systemd user daemon", style.green("RELOADED"));
+        reloaded = true;
+    }
+
+    if dry_run {
+        println!("Dry run complete: {written} would write, {unchanged_count} unchanged.");
+    } else if reloaded {
+        println!(
+            "Applied {written} written, {unchanged_count} unchanged (systemd daemon reloaded)."
+        );
+    } else {
+        println!("Applied {written} written, {unchanged_count} unchanged.");
+    }
+
+    if !dry_run && reload {
+        if let Some(units) = format_start_units_hint(&ir) {
+            println!("{} systemctl --user start {units}", style.dim("Next:"));
+        }
     }
 
     Ok(())
+}
+
+pub fn format_start_units_hint(ir: &StackIr) -> Option<String> {
+    let mut units: Vec<String> = ir.services.keys().map(|k| format!("{k}.service")).collect();
+    if ir.caddy.is_some() {
+        units.push("caddy.service".to_string());
+    }
+    if units.is_empty() {
+        None
+    } else {
+        Some(units.join(" "))
+    }
 }
 
 #[cfg(test)]
@@ -1745,5 +1794,28 @@ upstream = "app:8080"
         assert_eq!(mode, 0o600);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_start_units_hint_for_stacks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        let demo_raw = fs::read_to_string(root.join("makeshack.toml")).unwrap();
+        let demo_ir = parse_stack(&demo_raw).unwrap();
+        assert_eq!(
+            format_start_units_hint(&demo_ir).as_deref(),
+            Some("postgres.service rails.service caddy.service")
+        );
+
+        let static_raw =
+            fs::read_to_string(root.join("tests/fixtures/static_site/makeshack.toml")).unwrap();
+        let static_ir = parse_stack(&static_raw).unwrap();
+        assert_eq!(
+            format_start_units_hint(&static_ir).as_deref(),
+            Some("caddy.service")
+        );
+
+        let empty_ir = parse_stack("").unwrap();
+        assert_eq!(format_start_units_hint(&empty_ir), None);
     }
 }

@@ -108,7 +108,9 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 | `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
 | `makeshack apply` | Atomically renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files or symlinks without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` + `--stack-dir <path>` (must be paired; disables reload), `--dry-run`, `--force`, `--no-reload` |
 | `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
-| `makeshack backup` | Triggers `systemctl --user start stack-backup.service` (falls back to `~/.local/bin/stack-backup.sh`). | — |
+| `makeshack backup` | Triggers `systemctl --user start stack-backup.service` with live elapsed progress and inline journal tail on error (falls back to `~/.local/bin/stack-backup.sh` with `MAKESHACK_VERBOSE=1` when `--verbose`). | `--verbose`, `-v` |
+
+> **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`).
 
 <details>
 <summary>Stale-unit warning behavior (safe by default)</summary>
@@ -222,7 +224,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 <summary>Repository layout</summary>
 
 * [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) — single-crate pure-Rust CLI manifest (`MPL-2.0`)
-* [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
+* [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`, `ui.rs`)
 * [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
 * [`scripts/setup-host.sh`](scripts/setup-host.sh) — optional pre-CLI host setup (checks `podman >= 5.4.0`, packages, linger, optional low-port sysctl)

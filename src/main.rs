@@ -1,11 +1,16 @@
 mod apply;
 mod eject;
+mod ui;
 
 use serde::Deserialize;
 use std::env;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use ui::{human_duration, Style};
 
 #[derive(Debug, Deserialize)]
 struct PodmanContainer {
@@ -35,7 +40,7 @@ struct PodmanHealth {
     status: String,
 }
 
-const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup|--help|--version>";
+const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup [--verbose|-v]|--help|--version>";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn resolve_current_user() -> Option<String> {
@@ -225,24 +230,66 @@ fn parse_semver(version_output: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+fn print_check_line(style: &Style, line: &str, warn_count: &mut usize) {
+    if let Some(rest) = line.strip_prefix("OK   ") {
+        println!("{}", style.ok("", rest));
+    } else if let Some(rest) = line.strip_prefix("WARN ") {
+        *warn_count += 1;
+        println!("{}", style.warn("", rest));
+    } else if let Some(rest) = line.strip_prefix("FAIL ") {
+        println!("{}", style.fail("", rest));
+    } else {
+        println!("{line}");
+    }
+}
+
+fn format_check_summary(failed_count: usize, warn_count: usize) -> String {
+    if failed_count > 0 {
+        let noun = if failed_count == 1 { "check" } else { "checks" };
+        format!(
+            "{failed_count} {noun} failed — fix items marked above and re-run `makeshack check`."
+        )
+    } else if warn_count == 0 {
+        "All core checks passed.".to_string()
+    } else {
+        let noun = if warn_count == 1 {
+            "warning"
+        } else {
+            "warnings"
+        };
+        format!("All core checks passed ({warn_count} {noun}).")
+    }
+}
+
 fn cmd_check() -> ExitCode {
-    let mut failed = false;
+    let style = Style::stdout();
+    let mut failed_count = 0usize;
+    let mut warn_count = 0usize;
 
     // 1. Podman >= 5.4.0
     match Command::new("podman").arg("--version").output() {
         Ok(out) if out.status.success() => {
             let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
             match parse_semver(&line) {
-                Some(v) if v >= (5, 4, 0) => println!("OK   podman: {line}"),
+                Some(v) if v >= (5, 4, 0) => println!("{}", style.ok("podman:", &line)),
                 _ => {
-                    println!("FAIL podman: {line} (requires >= 5.4.0; Ubuntu 26.04+ / Debian 13+)");
-                    failed = true;
+                    println!(
+                        "{}",
+                        style.fail(
+                            "podman:",
+                            &format!("{line} (requires >= 5.4.0; Ubuntu 26.04+ / Debian 13+)")
+                        )
+                    );
+                    failed_count += 1;
                 }
             }
         }
         _ => {
-            println!("FAIL podman: not found (install podman >= 5.4.0)");
-            failed = true;
+            println!(
+                "{}",
+                style.fail("podman:", "not found (install podman >= 5.4.0)")
+            );
+            failed_count += 1;
         }
     }
 
@@ -255,11 +302,11 @@ fn cmd_check() -> ExitCode {
                 .unwrap_or("available")
                 .trim()
                 .to_string();
-            println!("OK   pasta: {first}");
+            println!("{}", style.ok("pasta:", &first));
         }
         _ => {
-            println!("FAIL pasta: not found (install passt)");
-            failed = true;
+            println!("{}", style.fail("pasta:", "not found (install passt)"));
+            failed_count += 1;
         }
     }
 
@@ -269,16 +316,28 @@ fn cmd_check() -> ExitCode {
         .output()
     {
         Ok(out) if out.status.success() => {
-            println!("OK   netns: podman unshare --rootless-netns passed")
+            println!(
+                "{}",
+                style.ok("netns:", "podman unshare --rootless-netns passed")
+            );
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            println!("FAIL netns: {err} (check AppArmor userns profile or kernel support)");
-            failed = true;
+            println!(
+                "{}",
+                style.fail(
+                    "netns:",
+                    &format!("{err} (check AppArmor userns profile or kernel support)")
+                )
+            );
+            failed_count += 1;
         }
         Err(e) => {
-            println!("FAIL netns: could not execute podman ({e})");
-            failed = true;
+            println!(
+                "{}",
+                style.fail("netns:", &format!("could not execute podman ({e})"))
+            );
+            failed_count += 1;
         }
     }
 
@@ -287,12 +346,30 @@ fn cmd_check() -> ExitCode {
         Ok(raw) => {
             let port: u32 = raw.trim().parse().unwrap_or(1024);
             if port <= 80 {
-                println!("OK   ports: ip_unprivileged_port_start={port}");
+                println!(
+                    "{}",
+                    style.ok("ports:", &format!("ip_unprivileged_port_start={port}"))
+                );
             } else {
-                println!("WARN ports: ip_unprivileged_port_start={port} (set <= 80 for rootless :80/:443)");
+                warn_count += 1;
+                println!(
+                    "{}",
+                    style.warn(
+                        "ports:",
+                        &format!(
+                            "ip_unprivileged_port_start={port} (set <= 80 for rootless :80/:443)"
+                        )
+                    )
+                );
             }
         }
-        Err(_) => println!("WARN ports: could not read ip_unprivileged_port_start"),
+        Err(_) => {
+            warn_count += 1;
+            println!(
+                "{}",
+                style.warn("ports:", "could not read ip_unprivileged_port_start")
+            );
+        }
     }
 
     // 5. Systemd user lingering
@@ -304,14 +381,28 @@ fn cmd_check() -> ExitCode {
             Ok(out)
                 if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "yes" =>
             {
-                println!("OK   linger: enabled for {user}");
+                println!("{}", style.ok("linger:", &format!("enabled for {user}")));
             }
             _ => {
-                println!("WARN linger: not enabled (run: sudo loginctl enable-linger {user})");
+                warn_count += 1;
+                println!(
+                    "{}",
+                    style.warn(
+                        "linger:",
+                        &format!("not enabled (run: sudo loginctl enable-linger {user})")
+                    )
+                );
             }
         },
         None => {
-            println!("WARN linger: could not determine user (USER is unset and `id -un` failed)");
+            warn_count += 1;
+            println!(
+                "{}",
+                style.warn(
+                    "linger:",
+                    "could not determine user (USER is unset and `id -un` failed)"
+                )
+            );
         }
     }
 
@@ -325,9 +416,18 @@ fn cmd_check() -> ExitCode {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                println!("OK   {bin}: {first}");
+                println!("{}", style.ok(&format!("{bin}:"), &first));
             }
-            _ => println!("WARN {bin}: not found (required for offsite backups)"),
+            _ => {
+                warn_count += 1;
+                println!(
+                    "{}",
+                    style.warn(
+                        &format!("{bin}:"),
+                        "not found (required for offsite backups)"
+                    )
+                );
+            }
         }
     }
 
@@ -336,11 +436,15 @@ fn cmd_check() -> ExitCode {
         Some(home) => {
             let stack_dir = PathBuf::from(home).join(".config/stack");
             for line in check_backup_files(&stack_dir) {
-                println!("{line}");
+                print_check_line(&style, &line, &mut warn_count);
             }
         }
         None => {
-            println!("WARN backup files: skipped (HOME is not set or empty)");
+            warn_count += 1;
+            println!(
+                "{}",
+                style.warn("backup files:", "skipped (HOME is not set or empty)")
+            );
         }
     }
 
@@ -358,12 +462,20 @@ fn cmd_check() -> ExitCode {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
-    println!(
-        "{}",
-        format_backup_timer_status(enabled_str.as_deref(), active_str.as_deref())
-    );
+    let timer_line = format_backup_timer_status(enabled_str.as_deref(), active_str.as_deref());
+    print_check_line(&style, &timer_line, &mut warn_count);
 
-    if failed {
+    let summary = format_check_summary(failed_count, warn_count);
+    let styled_summary = if failed_count > 0 {
+        style.red(&summary)
+    } else if warn_count > 0 {
+        style.yellow(&summary)
+    } else {
+        style.green(&summary)
+    };
+    println!("\n{styled_summary}");
+
+    if failed_count > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -417,50 +529,206 @@ fn format_backup_failure(stderr: &str) -> String {
     }
 }
 
-fn cmd_backup() -> ExitCode {
-    match Command::new("systemctl")
-        .args(["--user", "start", "stack-backup.service"])
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BackupArgs {
+    verbose: bool,
+}
+
+fn parse_backup_args<I>(args: I) -> Result<BackupArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = BackupArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--verbose" | "-v" => parsed.verbose = true,
+            other => return Err(format!("unknown backup flag: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn format_backup_progress(elapsed_secs: u64) -> String {
+    format!(
+        "Running stack-backup.service... {}",
+        human_duration(elapsed_secs)
+    )
+}
+
+fn print_backup_journal_tail(lines: &str) {
+    match Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            "stack-backup.service",
+            "-n",
+            lines,
+            "--no-pager",
+        ])
         .output()
     {
-        Ok(out) if out.status.success() => ExitCode::SUCCESS,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if is_unit_not_found(&stderr) {
-                let Some(home) = non_empty_env("HOME") else {
-                    eprintln!("{}", format_backup_failure(&stderr));
-                    return ExitCode::from(1);
-                };
-                let fallback_script = PathBuf::from(home).join(".local/bin/stack-backup.sh");
-                if fallback_script.is_file() {
-                    match Command::new(&fallback_script).status() {
-                        Ok(status) if status.success() => ExitCode::SUCCESS,
-                        Ok(status) => {
-                            eprintln!(
-                                "error: {} exited with status {}",
-                                fallback_script.display(),
-                                status.code().unwrap_or(1)
-                            );
-                            ExitCode::from(1)
-                        }
-                        Err(e) => {
-                            eprintln!("error: failed to run {}: {e}", fallback_script.display());
-                            ExitCode::from(1)
-                        }
-                    }
-                } else {
-                    eprintln!("{}", format_backup_failure(&stderr));
-                    ExitCode::from(1)
-                }
-            } else {
-                eprintln!("{}", format_backup_failure(&stderr));
-                ExitCode::from(1)
+        Ok(out) if out.status.success() => {
+            let body = String::from_utf8_lossy(&out.stdout);
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                eprintln!("--- last {lines} lines of stack-backup.service ---");
+                eprintln!("{trimmed}");
             }
         }
+        _ => {}
+    }
+}
+
+fn run_backup_fallback_script(fallback_script: &std::path::Path, verbose: bool) -> ExitCode {
+    let mut cmd = Command::new(fallback_script);
+    if verbose {
+        cmd.env("MAKESHACK_VERBOSE", "1");
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!(
+                "error: {} exited with status {}",
+                fallback_script.display(),
+                status.code().unwrap_or(1)
+            );
+            ExitCode::from(1)
+        }
         Err(e) => {
-            eprintln!("error: failed to run systemctl: {e}");
+            eprintln!("error: failed to run {}: {e}", fallback_script.display());
             ExitCode::from(1)
         }
     }
+}
+
+fn cmd_backup(verbose: bool) -> ExitCode {
+    let style = Style::stdout();
+    let started = Instant::now();
+
+    let mut journal_child = if verbose {
+        Command::new("journalctl")
+            .args([
+                "--user",
+                "-u",
+                "stack-backup.service",
+                "-f",
+                "-n",
+                "0",
+                "--no-pager",
+            ])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+
+    let mut child = match Command::new("systemctl")
+        .args(["--user", "start", "stack-backup.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(mut j) = journal_child.take() {
+                let _ = j.kill();
+                let _ = j.wait();
+            }
+            eprintln!("error: failed to run systemctl: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    if verbose {
+        println!("Starting stack-backup.service...");
+    } else if style.is_fancy() {
+        print!("{}", format_backup_progress(0));
+        let _ = io::stdout().flush();
+    } else {
+        println!("Starting stack-backup.service...");
+    }
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if !verbose && style.is_fancy() {
+                    let secs = started.elapsed().as_secs();
+                    print!("\r\x1b[K{}", format_backup_progress(secs));
+                    let _ = io::stdout().flush();
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                if let Some(mut j) = journal_child.take() {
+                    let _ = j.kill();
+                    let _ = j.wait();
+                }
+                if !verbose && style.is_fancy() {
+                    print!("\r\x1b[K");
+                    let _ = io::stdout().flush();
+                }
+                eprintln!("error: failed waiting for systemctl: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    let elapsed = human_duration(started.elapsed().as_secs());
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(mut j) = journal_child.take() {
+        thread::sleep(Duration::from_millis(150));
+        let _ = j.kill();
+        let _ = j.wait();
+    }
+
+    if status.success() {
+        if !verbose && style.is_fancy() {
+            print!("\r\x1b[K");
+        }
+        println!("{}", style.ok("", &format!("Backup complete ({elapsed})")));
+        return ExitCode::SUCCESS;
+    }
+
+    if !verbose && style.is_fancy() {
+        print!("\r\x1b[K");
+        let _ = io::stdout().flush();
+    }
+
+    if is_unit_not_found(&stderr) {
+        if let Some(home) = non_empty_env("HOME") {
+            let fallback_script = PathBuf::from(home).join(".local/bin/stack-backup.sh");
+            if fallback_script.is_file() {
+                return run_backup_fallback_script(&fallback_script, verbose);
+            }
+        }
+        eprintln!("{}", format_backup_failure(&stderr));
+        return ExitCode::from(1);
+    }
+
+    eprintln!("{}", style.fail("", &format!("Backup failed ({elapsed})")));
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        eprintln!("{trimmed}");
+    }
+    if !verbose {
+        print_backup_journal_tail("25");
+    }
+    eprintln!("run: journalctl --user -u stack-backup.service -n 50 --no-pager");
+    ExitCode::from(1)
 }
 
 fn parse_ps_ids(raw: &str) -> Vec<String> {
@@ -546,7 +814,117 @@ fn filter_containers_by_name(
         .collect()
 }
 
+fn print_status_table(containers: &[PodmanContainer], missing: &[String], style: &Style) {
+    if !style.is_fancy() {
+        for line in format_status_lines(containers, missing) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    let svc_w = containers
+        .iter()
+        .map(|c| c.name.trim_start_matches('/').len())
+        .chain(missing.iter().map(String::len))
+        .max()
+        .unwrap_or(0)
+        .max("SERVICE".len());
+    let status_w = containers
+        .iter()
+        .map(|c| c.state.status.len())
+        .chain(missing.iter().map(|_| "missing".len()))
+        .max()
+        .unwrap_or(0)
+        .max("STATUS".len());
+    let health_w = containers
+        .iter()
+        .map(|c| {
+            c.state
+                .health
+                .as_ref()
+                .map(|h| h.status.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none")
+                .len()
+        })
+        .max()
+        .unwrap_or(0)
+        .max("HEALTH".len());
+    let image_w = containers
+        .iter()
+        .map(|c| c.image_name.len())
+        .max()
+        .unwrap_or(0)
+        .max("IMAGE".len());
+
+    let header = format!(
+        "{:<svc_w$}  {:<status_w$}  {:<health_w$}  {:<image_w$}  ID",
+        "SERVICE", "STATUS", "HEALTH", "IMAGE"
+    );
+    println!("{}", style.dim(&header));
+
+    let mut problem_units: Vec<String> = Vec::new();
+    for c in containers {
+        let name = c.name.trim_start_matches('/');
+        let status_raw = if c.state.status.is_empty() {
+            "unknown"
+        } else {
+            c.state.status.as_str()
+        };
+        let health_raw = c
+            .state
+            .health
+            .as_ref()
+            .map(|h| h.status.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let short_id: String = c.id.chars().take(12).collect();
+
+        let status_padded = format!("{status_raw:<status_w$}");
+        let status_styled = match status_raw {
+            "running" => style.green(&status_padded),
+            "created" | "paused" | "restarting" => style.yellow(&status_padded),
+            _ => style.red(&status_padded),
+        };
+        let health_padded = format!("{health_raw:<health_w$}");
+        let health_styled = match health_raw {
+            "healthy" => style.green(&health_padded),
+            "starting" => style.yellow(&health_padded),
+            "none" => style.dim(&health_padded),
+            _ => style.red(&health_padded),
+        };
+
+        if status_raw != "running" || health_raw == "unhealthy" {
+            problem_units.push(name.to_string());
+        }
+
+        println!(
+            "{name:<svc_w$}  {status_styled}  {health_styled}  {:<image_w$}  {}",
+            c.image_name,
+            style.dim(&short_id)
+        );
+    }
+
+    for name in missing {
+        problem_units.push(name.clone());
+        let status_styled = style.red(&format!("{:<status_w$}", "missing"));
+        let health_styled = style.dim(&format!("{:<health_w$}", "-"));
+        println!(
+            "{name:<svc_w$}  {status_styled}  {health_styled}  {:<image_w$}  -",
+            "-"
+        );
+    }
+
+    if let Some(first) = problem_units.first() {
+        println!(
+            "\n{} inspect logs with journalctl --user -u {first}.service -n 50 --no-pager",
+            style.dim("Hint:")
+        );
+    }
+}
+
 fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
+    let style = Style::stdout();
     let configured_names = match &config {
         Some(path) => match load_container_names_from_config(path) {
             Ok(names) => Some(names),
@@ -632,9 +1010,7 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
                 if missing_names.is_empty() {
                     println!("No containers found");
                 } else {
-                    for line in format_status_lines(&[], &missing_names) {
-                        println!("{line}");
-                    }
+                    print_status_table(&[], &missing_names, &style);
                 }
                 return ExitCode::SUCCESS;
             }
@@ -681,9 +1057,7 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    for line in format_status_lines(&containers, &missing_names) {
-        println!("{line}");
-    }
+    print_status_table(&containers, &missing_names, &style);
 
     ExitCode::SUCCESS
 }
@@ -766,7 +1140,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("backup") => cmd_backup(),
+        Some("backup") => match parse_backup_args(args) {
+            Ok(parsed) => cmd_backup(parsed.verbose),
+            Err(e) => {
+                eprintln!("error: {e}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -1038,6 +1418,35 @@ mod tests {
             aligned[0].find("status="),
             aligned[1].find("status="),
             "status columns should align for names longer than 10 chars"
+        );
+    }
+
+    #[test]
+    fn parses_backup_args_and_formats_progress() {
+        let to_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_backup_args(to_args(&[]).into_iter()).unwrap(),
+            BackupArgs { verbose: false }
+        );
+        assert_eq!(
+            parse_backup_args(to_args(&["--verbose"]).into_iter()).unwrap(),
+            BackupArgs { verbose: true }
+        );
+        assert_eq!(
+            parse_backup_args(to_args(&["-v"]).into_iter()).unwrap(),
+            BackupArgs { verbose: true }
+        );
+        let err = parse_backup_args(to_args(&["--bogus"]).into_iter()).unwrap_err();
+        assert!(err.contains("--bogus"));
+
+        assert_eq!(
+            format_backup_progress(4),
+            "Running stack-backup.service... 4s"
+        );
+        assert_eq!(
+            format_backup_progress(72),
+            "Running stack-backup.service... 1m 12s"
         );
     }
 }

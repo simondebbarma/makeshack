@@ -18,20 +18,20 @@ Run `scripts/setup-backup.sh` to create the three files that `makeshack check` p
 
 ### `age` key modes
 
-1. **Paste an existing `age1...` public key (recommended default).** Generate the keypair offline on your own machine (`age-keygen -o makeshack-backup.key`) and paste only the public key. The private key never touches the server.
+1. **Paste an existing `age1...` public key (recommended default).** Generate the keypair offline on your own machine (`age-keygen -o makeshack-backup.key`) and paste only the public key. The private key never touches the server. You can even paste an `age1...` key directly at the `[1/2]` menu prompt—`setup-backup.sh` detects and validates it automatically.
 2. **Generate a new keypair on this host.** `age-keygen` runs strictly in memory (never written to disk), prints the private key once, warns about terminal scrollback / SSH / tmux logs, and requires `[y/N]` confirmation before writing `backup.pub`. Answering anything other than `y` aborts without writing any file.
 
-Both modes verify the public key with `printf '' | age -r "$PUBKEY" >/dev/null`.
+Both modes verify the public key with `printf '' | age -r "$PUBKEY" >/dev/null`. Invalid menu selections retry inline instead of aborting.
 
 ### Storage providers
 
 `setup-backup.sh` configures the `[backups]` remote using `type = s3` and `env_auth = false`:
 
-- **Cloudflare R2 (default):** `provider = Cloudflare`, `region = auto`, `acl = private`, `endpoint = https://<account-id>.r2.cloudflarestorage.com`.
+- **Cloudflare R2 (default):** `provider = Cloudflare`, `region = auto`, `acl = private`, `endpoint = https://<account-id>.r2.cloudflarestorage.com`. If you paste an endpoint with a trailing `/<bucket>` path, `setup-backup.sh` offers to strip it automatically.
 - **Backblaze B2 (S3-compatible API):** `provider = Other`, `endpoint = https://s3.<region>.backblazeb2.com`.
 - **Generic S3-compatible (MinIO, Wasabi, Hetzner, etc.):** `provider = Other`, optional `region`, custom `http://` or `https://` endpoint.
 
-Secrets are entered with `read -r -s` (no echo). When using a bucket-scoped token (default `Y`), `no_check_bucket = true` is added so `rclone` doesn't fail on missing account-level bucket creation/check permissions.
+Secrets are entered with `read -r -s` (no echo). Before writing `rclone.conf` and `backup.env`, `setup-backup.sh` prints a summary (with the secret hidden) and asks for `[Y/n]` confirmation; answering `n` lets you re-enter the fields without exiting. When using a bucket-scoped token (default `Y`), `no_check_bucket = true` is added so `rclone` doesn't fail on missing account-level bucket creation/check permissions.
 
 At the end of remote setup, `setup-backup.sh` offers an optional connectivity smoke test:
 
@@ -69,4 +69,14 @@ When you need to restore onto a blank host, follow the standalone runbook at the
 
 - [**RESTORE.md**](../RESTORE.md) — zero dependency on the `makeshack` binary.
 
-`scripts/stack-restore.sh` is also a demo/reference template matching the names above; customize them before restoring a non-demo stack. It validates `BACKUP_BUCKET`, `image_key`, `image_sha256`, and optional pinned `postgres_image` / `caddy_image` digests from `manifest.txt` (re-tagging pulled digests back to the expected Quadlet tags), and requires an explicit `[rclone-conf]` argument if not using `~/.config/stack/rclone.conf` (no implicit `/tmp/rclone.conf` fallback).
+`scripts/stack-restore.sh` is also a demo/reference template matching the names above; customize them before restoring a non-demo stack. It validates `BACKUP_BUCKET`, `image_key`, `image_sha256`, and optional pinned `postgres_image` / `caddy_image` digests from `manifest.txt` (re-tagging pulled digests back to the expected Quadlet tags), and requires an explicit `[rclone-conf]` argument if not using `~/.config/stack/rclone.conf` (no implicit `/tmp/rclone.conf` fallback). After starting services, it polls `https://localhost:8443/up` for up to 30s and only reports healthy once HTTP 200 arrives (otherwise it prints a warning with log-inspection commands).
+
+## Quiet output and logs
+
+`scripts/setup-host.sh`, `scripts/stack-backup.sh`, and `scripts/stack-restore.sh` stay quiet by default and capture detailed command output to `0600` log files under `~/.cache/stack/` (with `umask 077`, overwritten on each run):
+
+- `~/.cache/stack/setup-host.log` (never created during `--check-only`)
+- `~/.cache/stack/stack-backup.log`
+- `~/.cache/stack/stack-restore.log`
+
+On failure, each script automatically prints the last 25 lines of its log and the full log path. Pass `-v` / `--verbose` (or set `MAKESHACK_VERBOSE=1`) to stream output directly instead. `makeshack backup --verbose` streams `journalctl --user -u stack-backup.service -f` while the unit runs.
