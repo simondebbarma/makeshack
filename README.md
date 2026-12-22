@@ -1,65 +1,214 @@
-# Makeshack v0.1
+<div align="center">
 
-A self-hosted internet operating system built on standard Linux primitives—rootless Podman Quadlets, static Caddy, standalone systemd backup timers, client-side `age` encryption, and a single-crate pure-Rust CLI (`check`, `status`, `apply`, `eject`).
+<img src="assets/banner.gif" alt="Makeshack Banner" width="100%" />
 
-> **Status: `v0.1.0-rc1` (17 / 19 complete).** The reference Quadlet stack, `age`/R2 immutable backups, clean-room restore runbook, pure-Rust CLI, static `musl` binaries (`x86_64` & `aarch64`), and Raspberry Pi 4 cross-verification (Debian 13 / Trixie) are complete. Ubuntu 26.04 VPS verification (real HTTPS + AppArmor) and the final `Tamper -> Eject -> Kill -> Clean-Room Restore` sequence remain before tagging `v0.1.0`.
+**A self-hosted internet operating system built on standard Linux primitives.**  
+Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` Backups · Pure-Rust CLI
+
+[![Release](https://img.shields.io/github/v/release/simondebbarma/makeshack?include_prereleases&style=flat-square)](https://github.com/simondebbarma/makeshack/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/simondebbarma/makeshack/release.yml?style=flat-square&label=release%20build)](https://github.com/simondebbarma/makeshack/actions/workflows/release.yml)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-blue.svg?style=flat-square)](LICENSE)
+[![Rust: Static musl](https://img.shields.io/badge/Rust-static%20musl%20(~1.3MB)-orange.svg?style=flat-square)](#architecture)
+[![Arch: x86_64 | aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey.svg?style=flat-square)](#verified-environments)
+
+[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#generalized-makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
+
+</div>
+
+---
+
+<div align="center">
+  <img src="assets/demo.gif" alt="Makeshack Terminal Showcase" width="90%" />
+</div>
 
 ## The Independence Rule
 
-One-way dependencies by design: **if Makeshack disappears tomorrow, your node keeps serving, backing up, and restoring with standard Linux tools.**
+> **If Makeshack disappears tomorrow, your node keeps serving, backing up, and restoring with standard Linux tools.**
 
-* No control-plane daemon, license keys, or proprietary lock-in.
-* Runtime units are standard systemd user services generated from Podman Quadlets.
-* Backups are plain POSIX bundles encrypted with `age` (private key kept offline) and stored in Object Lock-enabled object storage (Cloudflare R2 / Backblaze B2).
-* Recovery is documented end-to-end in [RESTORE.md](RESTORE.md) using standard Linux tooling—no Makeshack binary required.
+Most self-hosting tools wrap your server in a control-plane daemon, database, or proprietary lock-in. Makeshack enforces **one-way dependencies** by design:
 
-## Architecture (v0.1)
+* **Zero daemons, zero lock-in** — `makeshack` is a stateless single binary (~1.3 MB static `musl` build, 3 Rust crates: `serde`, `serde_json`, `toml`).
+* **Standard runtime units** — emits plain rootless Podman Quadlets (`~/.config/containers/systemd/`) and a static `Caddyfile` (`admin off`).
+* **Clean exit anytime** — `makeshack eject` strips `# managed-by: makeshack` headers with **zero container restarts**.
+* **Encrypted, immutable backups** — plain POSIX archives encrypted with `age` (private key kept offline) and pushed via `rclone` to Object Lock storage.
 
-* **Containers & supervision:** Rootless Podman 5.x + systemd user units with lingering (`postgres`, `rails`, `caddy`, network, and volume units).
-* **Reverse proxy:** Static `Caddyfile` with the admin API disabled.
-* **Backups:** Standalone `stack-backup.sh` + `stack-backup.timer` (`pg_dump`, Active Storage, Quadlets, `Caddyfile`, secrets, and OCI image archive) encrypted with an `age` public key and pushed via `rclone` to an immutable bucket.
-* **CLI (`v0.1.0-alpha.1`):** Single-crate pure-Rust binary (`serde`, `serde_json`, `toml`—zero C/OpenSSL/network/TLS crates) built as 1.3M static `musl` binaries for `x86_64` and `aarch64`:
-  * `makeshack check` — read-only host & runtime probe checks
-  * `makeshack status [--fixture <path>]` — read-only unit/container inspection
-  * `makeshack apply [--config <path>] [--dry-run] [--force] [--no-reload]` — emit Quadlets and `Caddyfile` with `# managed-by: makeshack` headers (refuses to overwrite unmanaged files without `--force`)
-  * `makeshack eject [--dry-run]` — strip management headers cleanly with zero container restarts
+---
 
 ## Quickstart
 
-1. **Prepare the host (one-time):** Run `scripts/prep-node.sh` (or install stock `podman`, `passt`, `uidmap`, `age`, and `rclone` and enable `loginctl enable-linger "$USER"`). Add `--set-low-ports` if you want `net.ipv4.ip_unprivileged_port_start=80`.
-2. **Install the static binary:** Copy the matching `x86_64` or `aarch64` binary into `~/.local/bin/makeshack` (making sure `~/.local/bin` is on your `PATH`).
-3. **Verify the host:** `makeshack check`
-4. **Apply & inspect:** Configure `makeshack.toml`, provide host-only secrets (`postgres.env`, `rails.env`, and `rclone.conf` + `age` public key), and load/build your app image for the host architecture, then run `makeshack apply --dry-run`, `makeshack apply`, and `makeshack status`.
-5. **Exit cleanly anytime:** `makeshack eject`
+### 1. Prepare the host (one-time)
 
-## Prerequisites & Verified Environments
+Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering:
 
-* **Host:** Linux with systemd user services, cgroup v2, and lingering enabled (verified on Ubuntu 26.04 WSL2 with Podman 5.7.0 and Raspberry Pi 4 / Raspberry Pi OS Lite Debian 13 with Podman 5.4.2; Ubuntu 26.04 VPS HTTPS + AppArmor still pending).
-* **Container runtime:** Podman 5.x (rootless Quadlets, `pasta`/rootless networking).
-* **Backup/restore tools (optional):** `age` (public key on node, private key offline) and `rclone` configured for an Object Lock-capable bucket (e.g., Cloudflare R2).
-* **Cross-arch note:** Multi-arch deploys need matching OCI archives per architecture (e.g., separate `x86_64` and `aarch64` images).
+```bash
+./scripts/prep-node.sh                # Add --set-low-ports to allow rootless :80/:443
+```
 
-## Repository Layout
+### 2. Install `makeshack`
 
-* `Cargo.toml` / `Cargo.lock` — single-crate pure-Rust CLI manifest (`makeshack`, MPL-2.0).
-* `src/` — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`).
-* `makeshack.toml` — reference stack manifest for the demo Rails + Postgres + Caddy stack.
-* `scripts/prep-node.sh` — optional pre-CLI host-preparation script (packages, linger, optional low-port sysctl).
-* `RESTORE.md` — clean-room disaster-recovery runbook (no Makeshack CLI required).
-* `examples/rails-demo/` — reference Rails + PostgreSQL + Active Storage app used to validate the stack and OCI archive restore flow.
-* `tests/fixtures/` — Quadlet templates, `Caddyfile`, reference backup/restore scripts, and the Podman 5.x inspect fixture (`podman_inspect_5x.json`).
+```bash
+# Latest stable release
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
-## Current Progress (17 / 19)
+# Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.1 bash
+```
 
-* [x] **Phase 1 — Host Baseline & Golden Stack (8/8):** Ubuntu 26.04 WSL2 baseline, Podman 5.x Quadlets, static Caddyfile, Rails + Active Storage demo, OCI export, and fixtures.
-* [x] **Phase 2 — Backups, Immutability & Restore (5/5):** `age`-encrypted R2 Object Lock backups, timer, tamper verification, and clean-room restore test.
-* [x] **Phase 3 — Single-Crate Rust CLI (3/3):** `check`/`status`, `apply`, and `eject` with fixture-backed unit tests and zero-restart verification.
-* [ ] **Phase 4 — Target Hardware & v0.1 Release (1/3):** static `musl` binaries built (`x86_64` & `aarch64`); Ubuntu 26.04 VPS HTTPS + AppArmor check and full `Tamper -> Eject -> Kill -> Clean-Room Restore` + `v0.1.0` tag pending.
+<details>
+<summary>What <code>install.sh</code> does</summary>
 
-## Recovery
+* Detects `uname -m` (`x86_64` or `aarch64`)
+* Downloads `makeshack-linux-<arch>` and `SHA256SUMS.txt` from GitHub Releases
+* Verifies the SHA-256 checksum before installing to `~/.local/bin/makeshack` (`0755`)
+* Prints `PATH` instructions if `~/.local/bin` isn't on your `PATH`
 
-See [RESTORE.md](RESTORE.md) for full restore steps, offline key handling, and verification checks.
+</details>
+
+### 3. Verify, apply, and inspect
+
+```bash
+makeshack check                   # Verify Podman, pasta, netns, linger, ports & backup readiness
+makeshack apply --dry-run         # Preview generated Quadlets + Caddyfile
+makeshack apply                   # Write units & reload systemd user daemon
+makeshack status                  # Inspect running containers & health
+makeshack backup                  # Trigger an encrypted offsite backup
+makeshack eject                   # Hand everything back to plain Linux (zero restarts)
+```
+
+---
+
+## CLI Reference
+
+| Command | Description | Key Flags |
+| :--- | :--- | :--- |
+| `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
+| `makeshack status` | Inspects containers defined in `--config` / `./makeshack.toml`, or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
+| `makeshack apply` | Renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files without `--force` and warns on stale units. | `--config <path>`, `--dry-run`, `--force`, `--no-reload` |
+| `makeshack eject` | Strips `# managed-by: makeshack` headers from managed files without touching `.env` secrets or restarting containers. | `--dry-run` |
+| `makeshack backup` | Triggers `systemctl --user start stack-backup.service` (falls back to `~/.local/bin/stack-backup.sh`). | — |
+
+<details>
+<summary>Stale-unit warning behavior (safe by default)</summary>
+
+When you rename or remove a service, volume, or network from `makeshack.toml` and run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` for files starting with `# managed-by: makeshack` that are no longer in your manifest:
+
+```text
+WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/old-worker.container
+```
+
+Makeshack **never auto-deletes** stale units so running workloads and data stay safe. Stop and remove obsolete units manually once confirmed (`systemctl --user disable --now <unit>`, delete the file, then `systemctl --user daemon-reload`).
+
+</details>
+
+---
+
+## Generalized `makeshack.toml` Schema
+
+`v0.1.1` introduces `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites, while remaining backwards-compatible with the legacy `v0.1` manifest ([`makeshack.toml`](makeshack.toml)).
+
+```toml
+schema_version = "0.1.1"
+
+[networks.app]
+
+[volumes.dbdata]
+
+[services.db]
+description = "PostgreSQL"
+image = "docker.io/library/postgres:17-alpine"
+networks = ["app"]
+volumes = ["dbdata:/var/lib/postgresql/data"]
+env = { POSTGRES_USER = "app", POSTGRES_DB = "app_production" }
+env_files = ["%h/.config/stack/db.env"]
+restart = "always"
+
+[services.api]
+description = "API Service"
+image = "localhost/my-api:local"
+networks = ["app"]
+depends_on = ["db"]
+env_files = ["%h/.config/stack/api.env"]
+restart = "always"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["app"]
+ports = ["8443:8443"]
+volume = "caddydata"
+disable_redirects = true
+
+[[caddy.routes]]
+host = "localhost:8443"
+tls = "internal"
+upstream = "api:3000"
+```
+
+<details>
+<summary>Full schema reference & example manifests</summary>
+
+* **`[networks.<name>]`** — generates `<name>.network`.
+* **`[volumes.<name>]`** — generates `<name>.volume`.
+* **`[services.<name>]`** — generates `<name>.container`:
+  * `description`, `image`, `networks`, `volumes`, `ports`
+  * `env` (sorted deterministically), `env_files`, `depends_on`
+  * `user`, `user_ns` (e.g. `"keep-id"`), `exec`, `restart`, `restart_sec`
+  * `[services.<name>.healthcheck]` — `cmd`, `interval`, `retries`, `start_period`, `timeout`
+* **`[caddy]` & `[[caddy.routes]]`** — `host`, optional `path`, optional `tls` (e.g. `"internal"`), and either `upstream` (`"api:3000"`) or `root` (`"/srv/static"`).
+
+**Examples:**
+* [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
+* [`examples/makeshack.static-site.toml`](examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
+* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` Rails + Postgres + Caddy demo stack
+
+</details>
+
+---
+
+## Architecture
+
+<div align="center">
+  <img src="assets/architecture.jpg" alt="Makeshack Architecture" width="100%" />
+  
+**Zero bloat:** Pure Rust (`serde`, `serde_json`, `toml` only) — no C, OpenSSL, HTTP, or TLS crates.
+**Deterministic:** `BTreeMap`-ordered tables and fixture-tested output across `x86_64` and `aarch64`.
+
+</div>
+
+---
+
+## Backups & Clean-Room Recovery
+
+Backups are handled by standalone [`stack-backup.sh`](tests/fixtures/demo/bin/stack-backup.sh) + `stack-backup.timer` (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), encrypted with your `age` public key and uploaded via `rclone` to an Object Lock-capable bucket (Cloudflare R2 / Backblaze B2).
+
+If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTORE.md**](RESTORE.md) on any blank Ubuntu 26.04+ or Debian 13+ host with your offline `age` private key.
+
+---
+
+## Verified Environments
+
+| Environment | Architecture | Podman | Status |
+| :--- | :--- | :--- | :--- |
+| Ubuntu 26.04 (WSL2) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, `eject`, `backup`, `install.sh`) |
+| Raspberry Pi 4 (Debian 13 / Trixie) | `aarch64` | `5.4.2` | Verified (`check`, `apply`, `eject`, `install.sh`) |
+| Ubuntu 26.04 VPS (HTTPS + AppArmor) | `x86_64` | `5.x` | Pending final field check |
+
+<details>
+<summary>Repository layout</summary>
+
+* [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) — single-crate pure-Rust CLI manifest (`MPL-2.0`)
+* [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
+* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` demo manifest
+* [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
+* [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
+* [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline
+* [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
+* [`tests/fixtures/`](tests/fixtures/) — byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `podman_inspect_5x.json`)
+
+</details>
+
+---
 
 ## License
 
-**MPL-2.0**
+[**MPL-2.0**](LICENSE)
