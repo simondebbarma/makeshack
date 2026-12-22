@@ -38,11 +38,18 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 
 ### 1. Prepare the host (one-time)
 
-Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering:
+Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it before running:
 
 ```bash
-./scripts/prep-node.sh                # Add --set-low-ports to allow rootless :80/:443
+# Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
+curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+less setup-host.sh
+bash setup-host.sh                    # Add --set-low-ports to allow rootless :80/:443
 ```
+
+Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` reports readiness without making changes).
 
 ### 2. Install `makeshack`
 
@@ -200,7 +207,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
 * [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
-* [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
+* [`scripts/setup-host.sh`](scripts/setup-host.sh) — optional pre-CLI host setup
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
 * [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)

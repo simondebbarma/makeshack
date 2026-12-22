@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================================
-# prep-node.sh — Makeshack Host Preparation (Pre-CLI)
+# setup-host.sh — Makeshack Host Setup (Pre-CLI)
 #
 # Prepares a Linux user account for rootless Podman Quadlets, static Caddy,
 # age + rclone backups, and the standalone `makeshack` CLI.
 # Does NOT install Makeshack, write Quadlets, or manage secrets/backups.
 #
 # Usage:
-#   ./scripts/prep-node.sh [--user <name>] [--set-low-ports] [--check-only]
+#   ./scripts/setup-host.sh [--user <name>] [--set-low-ports] [--check-only]
 # =============================================================================
 
 set -Eeuo pipefail
@@ -18,7 +18,7 @@ CHECK_ONLY=false
 
 usage() {
   cat <<'EOF'
-Usage: prep-node.sh [options]
+Usage: setup-host.sh [options]
 
 Options:
   --user <name>      Target Linux user for lingering & subuid/subgid (default: current user)
@@ -96,7 +96,45 @@ if [[ "$CHECK_ONLY" != true ]]; then
 fi
 
 # Read-only readiness summary
-for bin in podman age rclone; do
+FAILED=false
+
+check_podman_version() {
+  local raw token major minor patch
+  raw="$(podman --version 2>/dev/null || true)"
+  token="$(printf '%s\n' "$raw" | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')"
+  if [[ -z "$token" ]]; then
+    printf 'ERROR: could not parse podman version from "%s" (requires >= 5.4.0)\n' "${raw:-<empty>}" >&2
+    FAILED=true
+    return
+  fi
+
+  IFS='.' read -r major minor patch <<< "${token%%-*}"
+  major="${major%%[!0-9]*}"
+  minor="${minor%%[!0-9]*}"
+  patch="${patch%%[!0-9]*}"
+  patch="${patch:-0}"
+
+  if [[ -z "$major" || -z "$minor" ]]; then
+    printf 'ERROR: could not parse podman version from "%s" (requires >= 5.4.0)\n' "$raw" >&2
+    FAILED=true
+    return
+  fi
+
+  if (( major > 5 || (major == 5 && minor >= 4) )); then
+    printf 'ok: podman %s.%s.%s (%s, >= 5.4.0)\n' "$major" "$minor" "$patch" "$(command -v podman)"
+  else
+    printf 'ERROR: podman %s is too old (requires >= 5.4.0; Ubuntu 26.04+ or Debian 13+ required)\n' "$token" >&2
+    FAILED=true
+  fi
+}
+
+if command -v podman >/dev/null 2>&1; then
+  check_podman_version
+else
+  printf 'missing: podman (requires >= 5.4.0)\n'
+fi
+
+for bin in age rclone; do
   if command -v "$bin" >/dev/null 2>&1; then
     printf 'ok: %s (%s)\n' "$bin" "$(command -v "$bin")"
   else
@@ -117,4 +155,8 @@ fi
 if command -v loginctl >/dev/null 2>&1; then
   linger="$(loginctl show-user "$TARGET_USER" -p Linger --value 2>/dev/null || echo unknown)"
   printf 'info: linger(%s)=%s\n' "$TARGET_USER" "$linger"
+fi
+
+if [[ "$FAILED" == true ]]; then
+  exit 1
 fi
