@@ -150,7 +150,7 @@ case ":${PATH}:" in
     ;;
   *)
     warn "${INSTALL_DIR} is not on your PATH."
-    printf '  Add it with: export PATH="%s:%s"\n' "$INSTALL_DIR" '$PATH'
+    printf '  Add it with: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
     printf '  Then run:    makeshack check\n'
     ;;
 esac
