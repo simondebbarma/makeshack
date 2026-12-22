@@ -1,4 +1,5 @@
 use crate::apply::{is_temp_file_name, write_atomic, MANAGED_HEADER};
+use crate::ui::Style;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,7 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
     entries.sort();
 
     let header = MANAGED_HEADER.as_bytes();
+    let style = Style::stdout();
     let mut ejected = 0;
 
     for path in entries {
@@ -36,10 +38,15 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
             fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if let Some(stripped) = bytes.strip_prefix(header) {
             if dry_run {
-                println!("WOULD EJECT {}", path.display());
+                let label = if style.is_fancy() {
+                    style.bold(&style.cyan("WOULD EJECT"))
+                } else {
+                    "WOULD EJECT".to_string()
+                };
+                println!("{label} {}", path.display());
             } else {
                 write_atomic(&path, stripped)?;
-                println!("EJECTED {}", path.display());
+                println!("{} {}", style.green("EJECTED"), path.display());
             }
             ejected += 1;
         }
@@ -49,12 +56,20 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
 }
 
 pub fn run_eject_dirs(dirs: &[PathBuf], dry_run: bool) -> Result<usize, String> {
+    let style = Style::stdout();
     let mut total = 0;
     for dir in dirs {
         total += eject_dir(dir, dry_run)?;
     }
     if total == 0 {
-        println!("NOTHING TO EJECT (no managed files found)");
+        println!("{}", style.dim("NOTHING TO EJECT (no managed files found)"));
+    } else {
+        let noun = if total == 1 { "file" } else { "files" };
+        if dry_run {
+            println!("Dry run complete: {total} {noun} would be ejected.");
+        } else {
+            println!("Ejected {total} {noun} (zero container restarts).");
+        }
     }
     Ok(total)
 }
