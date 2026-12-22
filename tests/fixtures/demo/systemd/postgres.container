@@ -6,8 +6,8 @@ Image=docker.io/library/postgres:17-alpine
 ContainerName=postgres
 Network=makeshack.network
 Volume=pgdata.volume:/var/lib/postgresql/data
-Environment=POSTGRES_USER=app
 Environment=POSTGRES_DB=app_production
+Environment=POSTGRES_USER=app
 EnvironmentFile=%h/.config/stack/postgres.env
 HealthCmd=pg_isready -U app -d app_production
 HealthInterval=10s

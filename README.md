@@ -11,7 +11,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 [![Rust: Static musl](https://img.shields.io/badge/Rust-static%20musl%20(~1.3MB)-orange.svg?style=flat-square)](#architecture)
 [![Arch: x86_64 | aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey.svg?style=flat-square)](#verified-environments)
 
-[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#generalized-makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
+[The Independence Rule](#the-independence-rule) · [Quickstart](#quickstart) · [CLI](#cli-reference) · [Schema (`0.1.1`)](#makeshacktoml-schema) · [Backups & Recovery](#backups--clean-room-recovery)
 
 </div>
 
@@ -51,7 +51,7 @@ Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enabl
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.1 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.2 bash
 ```
 
 <details>
@@ -82,9 +82,9 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 | Command | Description | Key Flags |
 | :--- | :--- | :--- |
 | `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
-| `makeshack status` | Inspects containers defined in `--config` / `./makeshack.toml`, or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
-| `makeshack apply` | Renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` (disables reload), `--stack-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
-| `makeshack eject` | Strips `# managed-by: makeshack` headers from managed files without touching `.env` secrets or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
+| `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
+| `makeshack apply` | Atomically renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files or symlinks without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` + `--stack-dir <path>` (must be paired; disables reload), `--dry-run`, `--force`, `--no-reload` |
+| `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
 | `makeshack backup` | Triggers `systemctl --user start stack-backup.service` (falls back to `~/.local/bin/stack-backup.sh`). | — |
 
 <details>
@@ -102,9 +102,9 @@ Makeshack **never auto-deletes** stale units so running workloads and data stay 
 
 ---
 
-## 📋 Generalized `makeshack.toml` Schema
+## 📋 `makeshack.toml` Schema
 
-`v0.1.1` introduces `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites, while remaining backwards-compatible with the legacy `v0.1` manifest ([`makeshack.toml`](makeshack.toml)).
+Makeshack uses `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites (see [`makeshack.toml`](makeshack.toml)).
 
 ```toml
 schema_version = "0.1.1"
@@ -149,7 +149,7 @@ upstream = "api:3000"
 * **`[networks.<name>]`** — generates `<name>.network`.
 * **`[volumes.<name>]`** — generates `<name>.volume`.
 * **`[services.<name>]`** — generates `<name>.container`:
-  * `description`, `image`, `networks`, `volumes`, `ports`
+  * `container_name` (must be unique and not `"caddy"` when `[caddy]` is present), `description`, `image`, `networks`, `volumes`, `ports`
   * `env` (sorted deterministically), `env_files`, `depends_on`
   * `user`, `user_ns` (e.g. `"keep-id"`), `exec`, `restart`, `restart_sec`
   * `[services.<name>.healthcheck]` — `cmd`, `interval`, `retries`, `start_period`, `timeout`
@@ -158,7 +158,7 @@ upstream = "api:3000"
 **Examples:**
 * [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
 * [`examples/makeshack.static-site.toml`](examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
-* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` Rails + Postgres + Caddy demo stack
+* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo stack
 
 </details>
 
@@ -198,11 +198,11 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 * [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) — single-crate pure-Rust CLI manifest (`MPL-2.0`)
 * [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`)
-* [`makeshack.toml`](makeshack.toml) — legacy `v0.1` demo manifest
+* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
 * [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
 * [`scripts/prep-node.sh`](scripts/prep-node.sh) — optional pre-CLI host preparation
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified binary installer
-* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / `stack-backup.{service,timer}` — demo/reference backup & clean-room restore templates
+* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` release pipeline (gated on checks)
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
@@ -216,6 +216,6 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 [**MPL-2.0**](LICENSE)
 
-> Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code—just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
+> Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code — just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
 
 <img src="https://media3.giphy.com/media/v1.Y2lkPTc5MGI3NjExanNvaXNyZW9lNG05NWwyYWVheHNwbHY3Mmx6bXBiOGNleTU3Z2cxdSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/137EaR4vAOCn1S/giphy.gif" alt="Makeshack Banner" width="100%" />
