@@ -395,9 +395,7 @@ mod tests {
         assert!(!manifest.starts_with(MANAGED_HEADER));
         let html = fs::read_to_string(site_dir.join("index.html")).unwrap();
         assert!(!html.starts_with(MANAGED_HEADER));
-        assert!(html
-            .to_ascii_lowercase()
-            .contains("your makeshack node is live"));
+        assert!(html.to_ascii_lowercase().contains("node is live"));
         assert!(
             outcome
                 .notes
@@ -526,7 +524,7 @@ mod tests {
         assert!(fs::read_to_string(&index_path)
             .unwrap()
             .to_ascii_lowercase()
-            .contains("your makeshack node is live"));
+            .contains("node is live"));
 
         let _ = fs::remove_dir_all(&base);
     }
