@@ -1,0 +1,58 @@
+schema_version = "0.1.1"
+
+[networks.blog]
+[networks.api]
+
+[volumes.dbdata]
+[volumes.caddydata]
+
+[services.blog]
+description = "Blog Service"
+image = "ghcr.io/example/blog:1.0"
+networks = ["blog"]
+restart = "always"
+
+[services.db]
+description = "API Database"
+image = "docker.io/library/postgres:17-alpine"
+networks = ["api"]
+volumes = ["dbdata:/var/lib/postgresql/data"]
+env = { POSTGRES_USER = "api", POSTGRES_DB = "api_prod" }
+env_files = ["%h/.config/stack/db.env"]
+restart = "always"
+
+[services.db.healthcheck]
+cmd = "pg_isready -U api -d api_prod"
+interval = "10s"
+retries = 5
+start_period = "15s"
+timeout = "5s"
+
+[services.api]
+description = "API Service"
+image = "ghcr.io/example/api:1.0"
+networks = ["api"]
+env = { PORT = "3000" }
+env_files = ["%h/.config/stack/api.env"]
+depends_on = ["db"]
+restart = "always"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["blog", "api"]
+ports = ["80:80", "443:443"]
+volume = "caddydata"
+volumes = ["%h/.config/stack/site:/srv/static:ro,Z"]
+
+[[caddy.routes]]
+host = "example.com"
+root = "/srv/static"
+
+[[caddy.routes]]
+host = "blog.example.com"
+upstream = "blog:8080"
+
+[[caddy.routes]]
+host = "api.example.com"
+path = "/v1/*"
+upstream = "api:3000"

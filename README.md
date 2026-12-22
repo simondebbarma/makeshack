@@ -72,9 +72,27 @@ curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/script
 
 </details>
 
-### 3. Configure offsite backups (optional)
+### 3. Scaffold & launch in 30 seconds
 
-`setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
+```bash
+makeshack check
+makeshack init                       # Creates makeshack.toml + ~/.config/stack/site/index.html
+makeshack apply
+systemctl --user start caddy.service # Live at https://localhost:8443
+```
+
+Open `https://localhost:8443` (or check with `curl -kfsS https://localhost:8443`) to see the self-contained welcome page. Both generated files are user-owned (no `# managed-by: makeshack` header).
+
+### 4. Swap in your own app or configure backups (optional)
+
+* **Bring your own image:** scaffold a production pattern in place of the static site:
+  ```bash
+  makeshack init --template app --force       # Single container behind Caddy
+  makeshack init --template app-db --force    # App + PostgreSQL + healthcheck
+  makeshack init --template multi-app --force # Static site + isolated blog & API networks
+  ```
+* **Inspect, manage, or leave:** `makeshack status` checks container health, `makeshack backup` runs encrypted offsite backups, and `makeshack eject` strips `# managed-by: makeshack` headers with zero container restarts.
+* **Offsite backups:** `setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
 
 ```bash
 # Latest stable release (replace latest/download with download/v0.1.3 to pin a tag)
@@ -87,17 +105,6 @@ bash setup-backup.sh
 
 Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>` pins remote demo templates if not run from a clone).
 
-### 4. Verify, apply, and inspect
-
-```bash
-makeshack check                   # Verify Podman, pasta, netns, linger, ports & backup readiness
-makeshack apply --dry-run         # Preview generated Quadlets + Caddyfile
-makeshack apply                   # Write units & reload systemd user daemon
-makeshack status                  # Inspect running containers & health
-makeshack backup                  # Trigger an encrypted offsite backup
-makeshack eject                   # Hand everything back to plain Linux (zero restarts)
-```
-
 ---
 
 ## 📚 CLI Reference
@@ -105,6 +112,7 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 | Command | Description | Key Flags |
 | :--- | :--- | :--- |
 | `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
+| `makeshack init` | Scaffolds user-owned `makeshack.toml` (and `~/.config/stack/site/index.html` for `static-site`) with zero repo clone. Fails closed on existing files/symlinks (including dangling ones) unless `--force`; always refuses directories. | `--template static-site\|app\|app-db\|multi-app`, `--dir <path>`, `--site-dir <path>`, `--force` |
 | `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
 | `makeshack apply` | Atomically renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files or symlinks without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` + `--stack-dir <path>` (must be paired; disables reload), `--dry-run`, `--force`, `--no-reload` |
 | `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
@@ -181,9 +189,10 @@ upstream = "api:3000"
 * **`[caddy]` & `[[caddy.routes]]`** — `host`, optional `path`, optional `tls` (e.g. `"internal"`), and either `upstream` (`"api:3000"`) or `root` (`"/srv/static"`).
 
 **Examples:**
-* [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
 * [`examples/makeshack.static-site.toml`](examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
-* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo stack
+* [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
+* [`examples/makeshack.multi-app.toml`](examples/makeshack.multi-app.toml) — single Caddy bridging isolated `blog` and `api` networks plus static site
+* [`makeshack.toml`](makeshack.toml) — legacy `v0.1.0` full-stack demo reference (Rails + Postgres + Caddy; kept alongside `examples/rails-demo/` until `v0.2.0` generalizes backups)
 
 </details>
 
@@ -224,9 +233,9 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 <summary>Repository layout</summary>
 
 * [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) — single-crate pure-Rust CLI manifest (`MPL-2.0`)
-* [`src/`](src/) — CLI implementation (`main.rs`, `apply.rs`, `eject.rs`, `ui.rs`)
-* [`makeshack.toml`](makeshack.toml) — Rails + Postgres + Caddy demo manifest
-* [`examples/`](examples/) — generalized & static-site TOML examples + `rails-demo/`
+* [`src/`](src/) — CLI implementation (`main.rs`, `init.rs`, `apply.rs`, `eject.rs`, `ui.rs`, `templates/`)
+* [`makeshack.toml`](makeshack.toml) — legacy `v0.1.0` Rails + Postgres + Caddy demo manifest
+* [`examples/`](examples/) — static-site, generalized, and multi-app TOML examples + legacy `rails-demo/` reference
 * [`scripts/setup-host.sh`](scripts/setup-host.sh) — optional pre-CLI host setup (checks `podman >= 5.4.0`, packages, linger, optional low-port sysctl)
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified non-interactive binary installer
 * [`scripts/setup-backup.sh`](scripts/setup-backup.sh) — guided `age` public-key and S3-compatible `[backups]` setup (demo script/timer opt-in)

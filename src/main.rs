@@ -1,5 +1,6 @@
 mod apply;
 mod eject;
+mod init;
 mod ui;
 
 use serde::Deserialize;
@@ -40,7 +41,7 @@ struct PodmanHealth {
     status: String,
 }
 
-const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup [--verbose|-v]|--help|--version>";
+const USAGE: &str = "usage: makeshack <check|init [--template static-site|app|app-db|multi-app] [--dir <path>] [--site-dir <path>] [--force]|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup [--verbose|-v]|--help|--version>";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn resolve_current_user() -> Option<String> {
@@ -121,6 +122,34 @@ where
         Some(v) if !v.is_empty() => Ok(PathBuf::from(v)),
         _ => Err(format!("missing value for {flag}")),
     }
+}
+
+fn parse_init_args<I>(mut args: I) -> Result<init::InitArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = init::InitArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--template" => {
+                let raw = next_flag_value(&mut args, "--template")?;
+                let raw_str = raw
+                    .to_str()
+                    .ok_or_else(|| "template name must be valid UTF-8".to_string())?;
+                parsed.template = init::Template::parse(raw_str)?;
+            }
+            "--dir" => parsed.dir = Some(next_flag_value(&mut args, "--dir")?),
+            "--site-dir" => parsed.site_dir = Some(next_flag_value(&mut args, "--site-dir")?),
+            "--force" => parsed.force = true,
+            other if other.starts_with('-') => return Err(format!("unknown init flag: {other}")),
+            other => {
+                return Err(format!(
+                    "unexpected positional argument '{other}' (use --dir <path> instead)"
+                ))
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1074,6 +1103,30 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => cmd_check(),
+        Some("init") => {
+            let parsed = match parse_init_args(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            let home = non_empty_env("HOME");
+            match init::run_init(&parsed, home.as_deref()) {
+                Ok(outcome) => {
+                    init::print_outcome(parsed.template, &outcome, &Style::stdout());
+                    ExitCode::SUCCESS
+                }
+                Err(init::InitError::Usage(e)) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(2)
+                }
+                Err(init::InitError::Runtime(e)) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("status") => match parse_status_args(args) {
             Ok(parsed) => cmd_status(parsed.config, parsed.fixture),
             Err(e) => {
@@ -1308,6 +1361,57 @@ mod tests {
 
         let empty_msg = format_backup_failure("   ");
         assert!(empty_msg.contains("journalctl --user -u stack-backup.service -n 50 --no-pager"));
+    }
+
+    #[test]
+    fn parses_init_args_and_rejects_invalid_inputs() {
+        let to_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_init_args(to_args(&[]).into_iter()).unwrap(),
+            init::InitArgs::default()
+        );
+        for (raw, expected) in [
+            ("static-site", init::Template::StaticSite),
+            ("app", init::Template::App),
+            ("app-db", init::Template::AppDb),
+            ("multi-app", init::Template::MultiApp),
+        ] {
+            let parsed = parse_init_args(to_args(&["--template", raw]).into_iter()).unwrap();
+            assert_eq!(parsed.template, expected);
+        }
+
+        let parsed = parse_init_args(
+            to_args(&[
+                "--template",
+                "app-db",
+                "--dir",
+                "/tmp/node",
+                "--site-dir",
+                "/tmp/site",
+                "--force",
+            ])
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(parsed.template, init::Template::AppDb);
+        assert_eq!(parsed.dir, Some(PathBuf::from("/tmp/node")));
+        assert_eq!(parsed.site_dir, Some(PathBuf::from("/tmp/site")));
+        assert!(parsed.force);
+
+        for flag in ["--template", "--dir", "--site-dir"] {
+            let err = parse_init_args(to_args(&[flag]).into_iter()).unwrap_err();
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+        let err_tpl = parse_init_args(to_args(&["--template", "nope"]).into_iter()).unwrap_err();
+        for name in ["static-site", "app", "app-db", "multi-app"] {
+            assert!(
+                err_tpl.contains(name),
+                "expected {name} in error: {err_tpl}"
+            );
+        }
+        assert!(parse_init_args(to_args(&["my-dir"]).into_iter()).is_err());
+        assert!(parse_init_args(to_args(&["--bogus"]).into_iter()).is_err());
     }
 
     #[test]

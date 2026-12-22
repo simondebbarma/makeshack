@@ -1,0 +1,31 @@
+schema_version = "0.1.1"
+
+[networks.app]
+
+[volumes.appdata]
+[volumes.caddydata]
+
+[services.app]
+description = "Application Service"
+image = "ghcr.io/example/app:1.0"
+networks = ["app"]
+volumes = ["appdata:/data"]
+# env = { PORT = "8080" }
+# env_files = ["%h/.config/stack/app.env"]
+restart = "always"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["app"]
+ports = ["8443:8443"]
+# For production HTTPS on a real domain (after setting ip_unprivileged_port_start=80):
+# ports = ["80:80", "443:443"]
+# and remove `disable_redirects = true` below.
+volume = "caddydata"
+disable_redirects = true
+
+[[caddy.routes]]
+# For production HTTPS, set host = "app.example.com" and remove `tls = "internal"`.
+host = "localhost:8443"
+tls = "internal"
+upstream = "app:8080"

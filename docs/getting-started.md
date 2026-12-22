@@ -46,7 +46,48 @@ curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/script
 
 If `~/.local/bin` isn't on your `PATH`, add it as printed at the end of the script.
 
-## 3. Configure offsite backups (optional)
+## 3. Check, scaffold, and launch
+
+```bash
+makeshack check                        # Read-only host + backup readiness checks
+makeshack init                         # Writes makeshack.toml + ~/.config/stack/site/index.html
+makeshack apply --dry-run              # Preview generated Quadlets and Caddyfile
+makeshack apply                        # Atomically write units and reload systemd --user
+systemctl --user start caddy.service   # Live at https://localhost:8443
+makeshack status                       # Inspect configured containers and health
+```
+
+Open `https://localhost:8443` (or run `curl -kfsS https://localhost:8443`) to confirm the welcome page is serving over internal TLS.
+
+When using `--dir <path>` with `static-site` without `--site-dir`, `makeshack init` leaves `$HOME` untouched, writes only `<path>/makeshack.toml`, and prints a note explaining how to scaffold `index.html` with `--site-dir`.
+
+Inspect unit logs anytime with `journalctl --user -u <unit>`.
+
+## 4. Going to production (your own app & domain)
+
+Pick the starter template that matches your node—everything for one node lives in a single `makeshack.toml`:
+
+- **Single app (`--template app`):** one pre-packaged container image, one network, and one volume behind Caddy.
+- **App + database (`--template app-db`):** API container + PostgreSQL with healthcheck and `depends_on` ordering on one network.
+- **Multi-app node (`--template multi-app`):** one Caddy bridging isolated per-app networks (`blog` and `api`) plus a static site root, so separate apps cannot reach each other's databases.
+
+To move from local testing to a public domain:
+
+1. Run `setup-host.sh --set-low-ports` (or set `net.ipv4.ip_unprivileged_port_start=80`) so rootless Caddy can bind `:80` and `:443`.
+2. In `makeshack.toml`, replace `ports = ["8443:8443"]` with `ports = ["80:80", "443:443"]`, remove `disable_redirects = true`, set `host = "app.example.com"`, and remove `tls = "internal"`. Caddy will automatically obtain and renew TLS certificates.
+3. Create any referenced secret files (such as `~/.config/stack/db.env` or `~/.config/stack/api.env`) with restrictive permissions:
+   ```bash
+   chmod 600 ~/.config/stack/*.env
+   ```
+4. Apply changes and start your services:
+   ```bash
+   makeshack apply --dry-run
+   makeshack apply
+   ```
+
+Makeshack also coexists cleanly with plain unmanaged `.container` files dropped directly into `~/.config/containers/systemd/`—it only touches files it manages and never deletes unmanaged units.
+
+## 5. Configure offsite backups (optional)
 
 `setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `~/.config/stack/rclone.conf` (`0600`), and `~/.config/stack/backup.env` (`0600`):
 
@@ -60,18 +101,7 @@ bash setup-backup.sh
 
 See [Backups and Restore](backups-and-restore.md) for `age` key handling, R2/B2 quirks, and why the demo backup script/timer are opt-in.
 
-## 4. Check, apply, and verify
-
-```bash
-makeshack check                   # Read-only host + backup readiness checks
-makeshack apply --dry-run         # Preview generated Quadlets and Caddyfile
-makeshack apply                   # Atomically write units and reload systemd --user
-makeshack status                  # Inspect configured containers and health
-```
-
-Start and enable your units with standard `systemctl --user` commands (or inspect logs with `journalctl --user -u <unit>`).
-
-## 5. Run backups or eject
+## 6. Run backups or eject
 
 ```bash
 makeshack backup                  # Starts stack-backup.service (or falls back to ~/.local/bin/stack-backup.sh)
