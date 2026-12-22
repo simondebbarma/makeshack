@@ -35,14 +35,23 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
     Ok(ejected)
 }
 
-pub fn run_eject(systemd_dir: &Path, stack_dir: &Path, dry_run: bool) -> Result<usize, String> {
+pub fn run_eject_dirs(dirs: &[PathBuf], dry_run: bool) -> Result<usize, String> {
     let mut total = 0;
-    total += eject_dir(systemd_dir, dry_run)?;
-    total += eject_dir(stack_dir, dry_run)?;
+    for dir in dirs {
+        total += eject_dir(dir, dry_run)?;
+    }
     if total == 0 {
         println!("NOTHING TO EJECT (no managed files found)");
     }
     Ok(total)
+}
+
+#[cfg(test)]
+pub fn run_eject(systemd_dir: &Path, stack_dir: &Path, dry_run: bool) -> Result<usize, String> {
+    run_eject_dirs(
+        &[systemd_dir.to_path_buf(), stack_dir.to_path_buf()],
+        dry_run,
+    )
 }
 
 #[cfg(test)]

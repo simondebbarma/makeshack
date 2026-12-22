@@ -55,6 +55,45 @@ fn resolve_dir(
     Ok(PathBuf::from(home).join(suffix))
 }
 
+fn resolve_apply_dirs(
+    systemd_dir: Option<PathBuf>,
+    stack_dir: Option<PathBuf>,
+    home: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    match (systemd_dir, stack_dir) {
+        (Some(sd), Some(st)) => Ok((sd, st)),
+        (None, None) => Ok((
+            resolve_dir(None, home, ".config/containers/systemd")?,
+            resolve_dir(None, home, ".config/stack")?,
+        )),
+        (Some(_), None) | (None, Some(_)) => Err(
+            "--systemd-dir and --stack-dir must be provided together (or omit both to use defaults under $HOME)"
+                .to_string(),
+        ),
+    }
+}
+
+fn resolve_eject_dirs(
+    systemd_dir: Option<PathBuf>,
+    stack_dir: Option<PathBuf>,
+    home: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    if systemd_dir.is_none() && stack_dir.is_none() {
+        return Ok(vec![
+            resolve_dir(None, home, ".config/containers/systemd")?,
+            resolve_dir(None, home, ".config/stack")?,
+        ]);
+    }
+    let mut dirs = Vec::new();
+    if let Some(sd) = systemd_dir {
+        dirs.push(sd);
+    }
+    if let Some(st) = stack_dir {
+        dirs.push(st);
+    }
+    Ok(dirs)
+}
+
 fn next_flag_value<I>(args: &mut I, flag: &str) -> Result<PathBuf, String>
 where
     I: Iterator<Item = String>,
@@ -642,24 +681,14 @@ fn main() -> ExitCode {
                 }
             };
             let home = non_empty_env("HOME");
-            let systemd_dir = match resolve_dir(
-                parsed.systemd_dir,
-                home.as_deref(),
-                ".config/containers/systemd",
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let stack_dir = match resolve_dir(parsed.stack_dir, home.as_deref(), ".config/stack") {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let (systemd_dir, stack_dir) =
+                match resolve_apply_dirs(parsed.systemd_dir, parsed.stack_dir, home.as_deref()) {
+                    Ok(dirs) => dirs,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
 
             match apply::run_apply(
                 &parsed.config,
@@ -685,26 +714,16 @@ fn main() -> ExitCode {
                 }
             };
             let home = non_empty_env("HOME");
-            let systemd_dir = match resolve_dir(
-                parsed.systemd_dir,
-                home.as_deref(),
-                ".config/containers/systemd",
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let stack_dir = match resolve_dir(parsed.stack_dir, home.as_deref(), ".config/stack") {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let dirs =
+                match resolve_eject_dirs(parsed.systemd_dir, parsed.stack_dir, home.as_deref()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
 
-            match eject::run_eject(&systemd_dir, &stack_dir, parsed.dry_run) {
+            match eject::run_eject_dirs(&dirs, parsed.dry_run) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -755,12 +774,12 @@ mod tests {
     }
 
     #[test]
-    fn loads_container_names_from_legacy_and_generalized_configs() {
+    fn loads_container_names_from_demo_generalized_and_static_configs() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-        let legacy_names = load_container_names_from_config(&root.join("makeshack.toml"))
-            .expect("legacy config should load");
-        assert_eq!(legacy_names, vec!["postgres", "rails", "caddy"]);
+        let demo_names = load_container_names_from_config(&root.join("makeshack.toml"))
+            .expect("demo config should load");
+        assert_eq!(demo_names, vec!["postgres", "rails", "caddy"]);
 
         let gen_names = load_container_names_from_config(
             &root.join("tests/fixtures/generalized/makeshack.toml"),
@@ -908,6 +927,32 @@ mod tests {
         );
         assert!(resolve_dir(None, None, ".config/stack").is_err());
         assert!(resolve_dir(None, Some(""), ".config/stack").is_err());
+
+        assert_eq!(
+            resolve_apply_dirs(Some(PathBuf::from("/sd")), Some(PathBuf::from("/st")), None)
+                .unwrap(),
+            (PathBuf::from("/sd"), PathBuf::from("/st"))
+        );
+        assert!(resolve_apply_dirs(Some(PathBuf::from("/sd")), None, Some("/home/alice")).is_err());
+        assert!(resolve_apply_dirs(None, Some(PathBuf::from("/st")), Some("/home/alice")).is_err());
+        assert!(resolve_apply_dirs(None, None, None).is_err());
+
+        assert_eq!(
+            resolve_eject_dirs(Some(PathBuf::from("/sd")), None, None).unwrap(),
+            vec![PathBuf::from("/sd")]
+        );
+        assert_eq!(
+            resolve_eject_dirs(None, Some(PathBuf::from("/st")), None).unwrap(),
+            vec![PathBuf::from("/st")]
+        );
+        assert_eq!(
+            resolve_eject_dirs(None, None, Some("/home/alice")).unwrap(),
+            vec![
+                PathBuf::from("/home/alice/.config/containers/systemd"),
+                PathBuf::from("/home/alice/.config/stack")
+            ]
+        );
+        assert!(resolve_eject_dirs(None, None, None).is_err());
     }
 
     #[test]
