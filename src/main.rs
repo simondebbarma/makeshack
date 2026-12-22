@@ -5,9 +5,12 @@ mod ui;
 use serde::Deserialize;
 use std::env;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
-use ui::Style;
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use ui::{human_duration, Style};
 
 #[derive(Debug, Deserialize)]
 struct PodmanContainer {
@@ -37,7 +40,7 @@ struct PodmanHealth {
     status: String,
 }
 
-const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup|--help|--version>";
+const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup [--verbose|-v]|--help|--version>";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn resolve_current_user() -> Option<String> {
@@ -526,50 +529,206 @@ fn format_backup_failure(stderr: &str) -> String {
     }
 }
 
-fn cmd_backup() -> ExitCode {
-    match Command::new("systemctl")
-        .args(["--user", "start", "stack-backup.service"])
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BackupArgs {
+    verbose: bool,
+}
+
+fn parse_backup_args<I>(args: I) -> Result<BackupArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut parsed = BackupArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--verbose" | "-v" => parsed.verbose = true,
+            other => return Err(format!("unknown backup flag: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn format_backup_progress(elapsed_secs: u64) -> String {
+    format!(
+        "Running stack-backup.service... {}",
+        human_duration(elapsed_secs)
+    )
+}
+
+fn print_backup_journal_tail(lines: &str) {
+    match Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            "stack-backup.service",
+            "-n",
+            lines,
+            "--no-pager",
+        ])
         .output()
     {
-        Ok(out) if out.status.success() => ExitCode::SUCCESS,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if is_unit_not_found(&stderr) {
-                let Some(home) = non_empty_env("HOME") else {
-                    eprintln!("{}", format_backup_failure(&stderr));
-                    return ExitCode::from(1);
-                };
-                let fallback_script = PathBuf::from(home).join(".local/bin/stack-backup.sh");
-                if fallback_script.is_file() {
-                    match Command::new(&fallback_script).status() {
-                        Ok(status) if status.success() => ExitCode::SUCCESS,
-                        Ok(status) => {
-                            eprintln!(
-                                "error: {} exited with status {}",
-                                fallback_script.display(),
-                                status.code().unwrap_or(1)
-                            );
-                            ExitCode::from(1)
-                        }
-                        Err(e) => {
-                            eprintln!("error: failed to run {}: {e}", fallback_script.display());
-                            ExitCode::from(1)
-                        }
-                    }
-                } else {
-                    eprintln!("{}", format_backup_failure(&stderr));
-                    ExitCode::from(1)
-                }
-            } else {
-                eprintln!("{}", format_backup_failure(&stderr));
-                ExitCode::from(1)
+        Ok(out) if out.status.success() => {
+            let body = String::from_utf8_lossy(&out.stdout);
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                eprintln!("--- last {lines} lines of stack-backup.service ---");
+                eprintln!("{trimmed}");
             }
         }
+        _ => {}
+    }
+}
+
+fn run_backup_fallback_script(fallback_script: &std::path::Path, verbose: bool) -> ExitCode {
+    let mut cmd = Command::new(fallback_script);
+    if verbose {
+        cmd.env("MAKESHACK_VERBOSE", "1");
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!(
+                "error: {} exited with status {}",
+                fallback_script.display(),
+                status.code().unwrap_or(1)
+            );
+            ExitCode::from(1)
+        }
         Err(e) => {
-            eprintln!("error: failed to run systemctl: {e}");
+            eprintln!("error: failed to run {}: {e}", fallback_script.display());
             ExitCode::from(1)
         }
     }
+}
+
+fn cmd_backup(verbose: bool) -> ExitCode {
+    let style = Style::stdout();
+    let started = Instant::now();
+
+    let mut journal_child = if verbose {
+        Command::new("journalctl")
+            .args([
+                "--user",
+                "-u",
+                "stack-backup.service",
+                "-f",
+                "-n",
+                "0",
+                "--no-pager",
+            ])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+
+    let mut child = match Command::new("systemctl")
+        .args(["--user", "start", "stack-backup.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(mut j) = journal_child.take() {
+                let _ = j.kill();
+                let _ = j.wait();
+            }
+            eprintln!("error: failed to run systemctl: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    if verbose {
+        println!("Starting stack-backup.service...");
+    } else if style.is_fancy() {
+        print!("{}", format_backup_progress(0));
+        let _ = io::stdout().flush();
+    } else {
+        println!("Starting stack-backup.service...");
+    }
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if !verbose && style.is_fancy() {
+                    let secs = started.elapsed().as_secs();
+                    print!("\r\x1b[K{}", format_backup_progress(secs));
+                    let _ = io::stdout().flush();
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                if let Some(mut j) = journal_child.take() {
+                    let _ = j.kill();
+                    let _ = j.wait();
+                }
+                if !verbose && style.is_fancy() {
+                    print!("\r\x1b[K");
+                    let _ = io::stdout().flush();
+                }
+                eprintln!("error: failed waiting for systemctl: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    let elapsed = human_duration(started.elapsed().as_secs());
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(mut j) = journal_child.take() {
+        thread::sleep(Duration::from_millis(150));
+        let _ = j.kill();
+        let _ = j.wait();
+    }
+
+    if status.success() {
+        if !verbose && style.is_fancy() {
+            print!("\r\x1b[K");
+        }
+        println!("{}", style.ok("", &format!("Backup complete ({elapsed})")));
+        return ExitCode::SUCCESS;
+    }
+
+    if !verbose && style.is_fancy() {
+        print!("\r\x1b[K");
+        let _ = io::stdout().flush();
+    }
+
+    if is_unit_not_found(&stderr) {
+        if let Some(home) = non_empty_env("HOME") {
+            let fallback_script = PathBuf::from(home).join(".local/bin/stack-backup.sh");
+            if fallback_script.is_file() {
+                return run_backup_fallback_script(&fallback_script, verbose);
+            }
+        }
+        eprintln!("{}", format_backup_failure(&stderr));
+        return ExitCode::from(1);
+    }
+
+    eprintln!("{}", style.fail("", &format!("Backup failed ({elapsed})")));
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        eprintln!("{trimmed}");
+    }
+    if !verbose {
+        print_backup_journal_tail("25");
+    }
+    eprintln!("run: journalctl --user -u stack-backup.service -n 50 --no-pager");
+    ExitCode::from(1)
 }
 
 fn parse_ps_ids(raw: &str) -> Vec<String> {
@@ -981,7 +1140,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("backup") => cmd_backup(),
+        Some("backup") => match parse_backup_args(args) {
+            Ok(parsed) => cmd_backup(parsed.verbose),
+            Err(e) => {
+                eprintln!("error: {e}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -1253,6 +1418,35 @@ mod tests {
             aligned[0].find("status="),
             aligned[1].find("status="),
             "status columns should align for names longer than 10 chars"
+        );
+    }
+
+    #[test]
+    fn parses_backup_args_and_formats_progress() {
+        let to_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_backup_args(to_args(&[]).into_iter()).unwrap(),
+            BackupArgs { verbose: false }
+        );
+        assert_eq!(
+            parse_backup_args(to_args(&["--verbose"]).into_iter()).unwrap(),
+            BackupArgs { verbose: true }
+        );
+        assert_eq!(
+            parse_backup_args(to_args(&["-v"]).into_iter()).unwrap(),
+            BackupArgs { verbose: true }
+        );
+        let err = parse_backup_args(to_args(&["--bogus"]).into_iter()).unwrap_err();
+        assert!(err.contains("--bogus"));
+
+        assert_eq!(
+            format_backup_progress(4),
+            "Running stack-backup.service... 4s"
+        );
+        assert_eq!(
+            format_backup_progress(72),
+            "Running stack-backup.service... 1m 12s"
         );
     }
 }

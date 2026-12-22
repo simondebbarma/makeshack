@@ -112,7 +112,6 @@ impl Style {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn human_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
