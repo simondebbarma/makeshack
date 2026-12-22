@@ -143,7 +143,7 @@ pull_and_tag_image "caddy_image" "$CADDY_IMAGE_PIN" "docker.io/library/caddy:2-a
 
 echo "[5/6] Restoring PostgreSQL database and Active Storage volume..."
 systemctl --user daemon-reload
-systemctl --user start storage-volume.service
+systemctl --user restart storage-volume.service
 gzip -dc "$WORK/storage.tar.gz" | podman volume import storage -
 
 systemctl --user start postgres.service
