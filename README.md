@@ -83,8 +83,8 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 | :--- | :--- | :--- |
 | `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
 | `makeshack status` | Inspects containers defined in `--config` / `./makeshack.toml`, or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
-| `makeshack apply` | Renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files without `--force` and warns on stale units. | `--config <path>`, `--dry-run`, `--force`, `--no-reload` |
-| `makeshack eject` | Strips `# managed-by: makeshack` headers from managed files without touching `.env` secrets or restarting containers. | `--dry-run` |
+| `makeshack apply` | Renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` (disables reload), `--stack-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
+| `makeshack eject` | Strips `# managed-by: makeshack` headers from managed files without touching `.env` secrets or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
 | `makeshack backup` | Triggers `systemctl --user start stack-backup.service` (falls back to `~/.local/bin/stack-backup.sh`). | — |
 
 <details>
