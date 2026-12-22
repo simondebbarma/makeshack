@@ -61,7 +61,7 @@ The reference backup script stores two distinct prefixes:
 
 During `setup-backup.sh`, installing and enabling them defaults to **NO (`[y/N]`)** with an explicit warning. If you skip them, `makeshack check` honestly reports `WARN stack-backup.timer` until you install your own backup unit.
 
-When opted in, `setup-backup.sh` copies templates from the local clone directory if present, or fetches them from tag-pinned `https://raw.githubusercontent.com/<repo>/<tag>/scripts/<file>` (`--version <tag>` / `MAKESHACK_VERSION`).
+When opted in, `setup-backup.sh` copies templates from the local clone directory if present, or downloads them from GitHub Releases (`latest` by default, or `--version <tag>` / `MAKESHACK_VERSION`) and verifies each file against `SHA256SUMS.txt` before installing.
 
 ## Clean-room restore
 
@@ -69,4 +69,4 @@ When you need to restore onto a blank host, follow the standalone runbook at the
 
 - [**RESTORE.md**](../RESTORE.md) — zero dependency on the `makeshack` binary.
 
-`scripts/stack-restore.sh` is also a demo/reference template matching the names above; customize them before restoring a non-demo stack.
+`scripts/stack-restore.sh` is also a demo/reference template matching the names above; customize them before restoring a non-demo stack. It validates `BACKUP_BUCKET`, `image_key`, `image_sha256`, and optional pinned `postgres_image` / `caddy_image` digests from `manifest.txt` (re-tagging pulled digests back to the expected Quadlet tags), and requires an explicit `[rclone-conf]` argument if not using `~/.config/stack/rclone.conf` (no implicit `/tmp/rclone.conf` fallback).

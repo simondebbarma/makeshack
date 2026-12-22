@@ -22,9 +22,54 @@ OCI_REL="images/demo-rails.oci.tar"
 PUBKEY="$STACK_CFG/backup.pub"
 RCLONE_CONF="$STACK_CFG/rclone.conf"
 
-# shellcheck source=/dev/null
-source "$STACK_CFG/backup.env"
-: "${BACKUP_BUCKET:?BACKUP_BUCKET is not set in $STACK_CFG/backup.env}"
+load_backup_bucket() {
+  local env_file="$1"
+  local line count=0 val=""
+
+  test -f "$env_file" || { echo "Missing $env_file" >&2; exit 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^BACKUP_BUCKET=([A-Za-z0-9._-]+)$ ]]; then
+      count=$((count + 1))
+      val="${BASH_REMATCH[1]}"
+    else
+      echo "Invalid line in $env_file: $line" >&2
+      exit 1
+    fi
+  done < "$env_file"
+
+  if (( count == 0 )); then
+    echo "BACKUP_BUCKET is not set in $env_file" >&2
+    exit 1
+  fi
+  if (( count > 1 )); then
+    echo "Multiple BACKUP_BUCKET entries in $env_file" >&2
+    exit 1
+  fi
+  BACKUP_BUCKET="$val"
+}
+
+load_backup_bucket "$STACK_CFG/backup.env"
+
+SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
+
+resolve_repo_digest() {
+  local container="$1"
+  local expected_repo="$2"
+  local image_id digest_ref
+
+  image_id="$(podman inspect --format '{{.Image}}' "$container" 2>/dev/null || true)"
+  [[ -n "$image_id" ]] || return 0
+
+  digest_ref="$(podman image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$image_id" 2>/dev/null \
+    | awk -v repo="$expected_repo" 'index($0, repo "@sha256:") == 1 { print; exit }' || true)"
+
+  if [[ "$digest_ref" =~ ^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+    printf '%s\n' "$digest_ref"
+  fi
+}
 
 test -f "$PUBKEY" || { echo "Missing $PUBKEY" >&2; exit 1; }
 test -f "$RCLONE_CONF" || { echo "Missing $RCLONE_CONF" >&2; exit 1; }
@@ -84,18 +129,33 @@ if [ "${#QUADLETS[@]}" -gt 0 ]; then
 fi
 cp "$STACK_CFG"/{Caddyfile,postgres.env,rails.env,backup.pub,backup.env,rclone.conf} \
    "$PAYLOAD/config/stack/"
-cp "$HOME/.local/bin/stack-backup.sh" "$PAYLOAD/bin/"
+if [ -f "$HOME/.local/bin/stack-backup.sh" ]; then
+  cp "$HOME/.local/bin/stack-backup.sh" "$PAYLOAD/bin/stack-backup.sh"
+elif [ -f "$SCRIPT_PATH" ]; then
+  cp "$SCRIPT_PATH" "$PAYLOAD/bin/stack-backup.sh"
+else
+  echo "ERROR: could not locate stack-backup.sh to embed in backup" >&2
+  exit 1
+fi
 if [ -f "$USER_SYSTEMD_DIR/stack-backup.service" ]; then
   cp "$USER_SYSTEMD_DIR"/stack-backup.{service,timer} "$PAYLOAD/config/systemd/user/"
 fi
 
-# 5. Minimal manifest + checksums (pinning decoupled OCI archive)
+# 5. Minimal manifest + checksums (pinning decoupled OCI archive and base image digests)
+POSTGRES_IMAGE_PIN="$(resolve_repo_digest postgres docker.io/library/postgres)"
+CADDY_IMAGE_PIN="$(resolve_repo_digest caddy docker.io/library/caddy)"
 {
   echo "timestamp=${STAMP}"
   echo "hostname=$(hostname)"
   echo "podman=$(podman --version)"
   echo "image_key=${IMAGE_KEY}"
   echo "image_sha256=${IMAGE_SHA256}"
+  if [ -n "$POSTGRES_IMAGE_PIN" ]; then
+    echo "postgres_image=${POSTGRES_IMAGE_PIN}"
+  fi
+  if [ -n "$CADDY_IMAGE_PIN" ]; then
+    echo "caddy_image=${CADDY_IMAGE_PIN}"
+  fi
   (cd "$PAYLOAD" && sha256sum db.sql.gz storage.tar.gz)
 } > "$PAYLOAD/manifest.txt"
 

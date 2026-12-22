@@ -19,7 +19,7 @@ set -Eeuo pipefail
 umask 077
 
 REPO="${MAKESHACK_REPO:-simondebbarma/makeshack}"
-VERSION="${MAKESHACK_VERSION:-v0.1.3}"
+VERSION="${MAKESHACK_VERSION:-latest}"
 
 STACK_CFG="${HOME}/.config/stack"
 BIN_DIR="${HOME}/.local/bin"
@@ -28,6 +28,14 @@ PUBKEY_FILE="${STACK_CFG}/backup.pub"
 RCLONE_CONF="${STACK_CFG}/rclone.conf"
 BACKUP_ENV="${STACK_CFG}/backup.env"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SUMS_WORK_DIR=""
+
+cleanup() {
+  if [[ -n "$SUMS_WORK_DIR" && -d "$SUMS_WORK_DIR" ]]; then
+    rm -rf "$SUMS_WORK_DIR"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -35,7 +43,7 @@ Usage: setup-backup.sh [options]
 
 Options:
   --version <tag>    Release tag for fetching demo templates if not run from a local clone
-                     (default: v0.1.3)
+                     (default: latest)
   -h, --help         Show this help
 
 Environment variables:
@@ -72,6 +80,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ || "$VERSION" == *..* ]]; then
+  die "invalid version '${VERSION}' (expected letters, digits, '.', '_', or '-' without '..')"
+fi
+
 prompt_yes_no() {
   local prompt="$1"
   local default="${2:-n}"
@@ -82,6 +94,11 @@ prompt_yes_no() {
     [Yy]|[Yy][Ee][Ss]) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+has_control_chars() {
+  local value="$1"
+  [[ "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" =~ [[:cntrl:]] ]]
 }
 
 prompt_non_empty() {
@@ -102,11 +119,16 @@ prompt_non_empty() {
       value="${value#"${value%%[![:space:]]*}"}"
       value="${value%"${value##*[![:space:]]}"}"
     fi
-    if [[ -n "$value" ]]; then
-      printf -v "$var_name" '%s' "$value"
-      return 0
+    if [[ -z "$value" ]]; then
+      warn "value cannot be empty"
+      continue
     fi
-    warn "value cannot be empty"
+    if has_control_chars "$value"; then
+      warn "value must not contain newlines or control characters"
+      continue
+    fi
+    printf -v "$var_name" '%s' "$value"
+    return 0
   done
 }
 
@@ -343,9 +365,16 @@ EOF
   fi
 
   if [[ "$choice" == "3" ]]; then
-    read -r -p "Region (optional, press Enter to skip): " region || die "input aborted"
-    region="${region#"${region%%[![:space:]]*}"}"
-    region="${region%"${region##*[![:space:]]}"}"
+    while true; do
+      read -r -p "Region (optional, press Enter to skip): " region || die "input aborted"
+      region="${region#"${region%%[![:space:]]*}"}"
+      region="${region%"${region##*[![:space:]]}"}"
+      if has_control_chars "$region"; then
+        warn "region must not contain newlines or control characters"
+        continue
+      fi
+      break
+    done
   fi
 
   prompt_non_empty access_key "Access Key ID: "
@@ -397,6 +426,60 @@ secret_access_key = ${secret_key}
 # -----------------------------------------------------------------------------
 # 3. Optional demo/reference stack-backup.{sh,service,timer} install
 # -----------------------------------------------------------------------------
+verify_sha256() {
+  local sums_file="$1"
+  local asset_name="$2"
+  local target_file="$3"
+  local expected actual
+
+  expected="$(awk -v name="$asset_name" '
+    {
+      file = $2
+      sub(/^\*/, "", file)
+      sub(/^\.\//, "", file)
+      if (file == name) {
+        print $1
+        found = 1
+        exit
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$sums_file")" || die "checksum entry for ${asset_name} not found in SHA256SUMS.txt"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$target_file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$target_file" | awk '{print $1}')"
+  else
+    die "neither sha256sum nor shasum is installed"
+  fi
+
+  if [[ "$actual" != "$expected" ]]; then
+    die "checksum mismatch for ${asset_name}: expected ${expected}, got ${actual}"
+  fi
+}
+
+release_base_url() {
+  if [[ "$VERSION" == "latest" ]]; then
+    printf 'https://github.com/%s/releases/latest/download\n' "$REPO"
+  else
+    printf 'https://github.com/%s/releases/download/%s\n' "$REPO" "$VERSION"
+  fi
+}
+
+ensure_sums_file() {
+  local base_url="$1"
+  if [[ -z "$SUMS_WORK_DIR" ]]; then
+    SUMS_WORK_DIR="$(mktemp -d)"
+  fi
+  local sums_path="${SUMS_WORK_DIR}/SHA256SUMS.txt"
+  if [[ ! -f "$sums_path" ]]; then
+    log "Fetching SHA256SUMS.txt (${VERSION})..."
+    download "${base_url}/SHA256SUMS.txt" "$sums_path" \
+      || die "failed to download ${base_url}/SHA256SUMS.txt"
+  fi
+}
+
 fetch_template() {
   local name="$1"
   local dest="$2"
@@ -408,14 +491,26 @@ fetch_template() {
   tmp="$(mktemp "${dir}/.setup-backup.XXXXXX")"
 
   if [[ -f "$local_src" ]]; then
-    cp "$local_src" "$tmp"
+    if ! cp "$local_src" "$tmp"; then
+      rm -f "$tmp"
+      die "failed to copy ${local_src}"
+    fi
   else
-    local url="https://raw.githubusercontent.com/${REPO}/${VERSION}/scripts/${name}"
-    log "Fetching ${name} from ${VERSION}..."
+    local base_url url sums_path
+    base_url="$(release_base_url)"
+    ensure_sums_file "$base_url"
+    sums_path="${SUMS_WORK_DIR}/SHA256SUMS.txt"
+    url="${base_url}/${name}"
+    log "Fetching ${name} (${VERSION})..."
     if ! download "$url" "$tmp"; then
       rm -f "$tmp"
       die "failed to download ${url}"
     fi
+    if ! (verify_sha256 "$sums_path" "$name" "$tmp"); then
+      rm -f "$tmp"
+      exit 1
+    fi
+    log "Checksum OK for ${name}."
   fi
 
   chmod "$mode" "$tmp"

@@ -35,7 +35,21 @@ struct PodmanHealth {
     status: String,
 }
 
-const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup>";
+const USAGE: &str = "usage: makeshack <check|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup|--help|--version>";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn resolve_current_user() -> Option<String> {
+    if let Some(user) = non_empty_env("USER") {
+        return Some(user);
+    }
+    Command::new("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
@@ -282,7 +296,7 @@ fn cmd_check() -> ExitCode {
     }
 
     // 5. Systemd user lingering
-    match non_empty_env("USER") {
+    match resolve_current_user() {
         Some(user) => match Command::new("loginctl")
             .args(["show-user", &user, "-p", "Linger", "--value"])
             .output()
@@ -297,7 +311,7 @@ fn cmd_check() -> ExitCode {
             }
         },
         None => {
-            println!("WARN linger: could not determine user (USER is not set or empty)");
+            println!("WARN linger: could not determine user (USER is unset and `id -un` failed)");
         }
     }
 
@@ -387,7 +401,10 @@ fn format_backup_timer_status(enabled: Option<&str>, active: Option<&str>) -> St
 
 fn is_unit_not_found(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("not found") || lower.contains("does not exist")
+    lower.contains("unit stack-backup.service")
+        && (lower.contains("not found")
+            || lower.contains("not loaded")
+            || lower.contains("does not exist"))
 }
 
 fn format_backup_failure(stderr: &str) -> String {
@@ -479,6 +496,13 @@ fn partition_configured_targets(
 }
 
 fn format_status_lines(containers: &[PodmanContainer], missing: &[String]) -> Vec<String> {
+    let width = containers
+        .iter()
+        .map(|c| c.name.trim_start_matches('/').len())
+        .chain(missing.iter().map(String::len))
+        .max()
+        .unwrap_or(10)
+        .max(10);
     let mut lines = Vec::with_capacity(containers.len() + missing.len());
     for c in containers {
         let name = c.name.trim_start_matches('/');
@@ -491,12 +515,12 @@ fn format_status_lines(containers: &[PodmanContainer], missing: &[String]) -> Ve
             .unwrap_or("none");
         let short_id: String = c.id.chars().take(12).collect();
         lines.push(format!(
-            "{name:<10} status={:<10} running={:<5} health={health:<8} image={} id={short_id}",
+            "{name:<width$} status={:<10} running={:<5} health={health:<8} image={} id={short_id}",
             c.state.status, c.state.running, c.image_name
         ));
     }
     for name in missing {
-        lines.push(format!("{name:<10} status=missing"));
+        lines.push(format!("{name:<width$} status=missing"));
     }
     lines
 }
@@ -667,6 +691,14 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("-V" | "--version") => {
+            println!("makeshack {VERSION}");
+            ExitCode::SUCCESS
+        }
         Some("check") => cmd_check(),
         Some("status") => match parse_status_args(args) {
             Ok(parsed) => cmd_status(parsed.config, parsed.fixture),
@@ -880,6 +912,12 @@ mod tests {
         assert!(is_unit_not_found(
             "Unit stack-backup.service does not exist."
         ));
+        assert!(is_unit_not_found(
+            "Failed to start stack-backup.service: Unit stack-backup.service not loaded."
+        ));
+        assert!(!is_unit_not_found(
+            "Failed to start stack-backup.service: rclone: command not found"
+        ));
         assert!(!is_unit_not_found(
             "Job for stack-backup.service failed because the control process exited with error code."
         ));
@@ -993,5 +1031,13 @@ mod tests {
         assert!(lines[0].contains("status=running"));
         assert!(lines[0].contains("health=healthy"));
         assert_eq!(lines[1], "rails      status=missing");
+
+        let long_missing = vec!["very-long-worker".to_string()];
+        let aligned = format_status_lines(&containers, &long_missing);
+        assert_eq!(
+            aligned[0].find("status="),
+            aligned[1].find("status="),
+            "status columns should align for names longer than 10 chars"
+        );
     }
 }

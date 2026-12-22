@@ -8,7 +8,7 @@
 #
 # Usage:
 #   ./scripts/install.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.2 ./scripts/install.sh
+#   MAKESHACK_VERSION=v0.1.3 ./scripts/install.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -22,7 +22,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>    Release tag to install (e.g. v0.1.2; default: latest)
+  --version <tag>    Release tag to install (e.g. v0.1.3; default: latest)
   -h, --help         Show this help
 
 Environment variables:
@@ -59,6 +59,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ || "$VERSION" == *..* ]]; then
+  die "invalid version '${VERSION}' (expected letters, digits, '.', '_', or '-' without '..')"
+fi
 
 detect_arch() {
   local machine

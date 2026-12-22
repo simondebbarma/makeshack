@@ -57,23 +57,76 @@ if [ "${#USER_UNITS[@]}" -gt 0 ]; then
 fi
 
 echo "[4/6] Fetching, verifying, and loading pinned app OCI image..."
-IMAGE_KEY="$(grep '^image_key=' "$WORK/manifest.txt" | cut -d= -f2-)"
-IMAGE_SHA256="$(grep '^image_sha256=' "$WORK/manifest.txt" | cut -d= -f2-)"
+IMAGE_KEY="$({ grep '^image_key=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+IMAGE_SHA256="$({ grep '^image_sha256=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+POSTGRES_IMAGE_PIN="$({ grep '^postgres_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+CADDY_IMAGE_PIN="$({ grep '^caddy_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+
 test -n "$IMAGE_KEY" || { echo "Missing image_key in manifest.txt" >&2; exit 1; }
 test -n "$IMAGE_SHA256" || { echo "Missing image_sha256 in manifest.txt" >&2; exit 1; }
+if [[ ! "$IMAGE_KEY" =~ ^images/[A-Za-z0-9._-]+-[0-9a-f]{64}\.oci\.tar\.age$ ]]; then
+  echo "Invalid image_key in manifest.txt: $IMAGE_KEY" >&2
+  exit 1
+fi
+if [[ ! "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Invalid image_sha256 in manifest.txt: $IMAGE_SHA256" >&2
+  exit 1
+fi
 
 if [ -n "$RCLONE_CONF_ARG" ]; then
   RCLONE_CONF="$RCLONE_CONF_ARG"
-elif [ -f /tmp/rclone.conf ]; then
-  RCLONE_CONF="/tmp/rclone.conf"
 else
   RCLONE_CONF="$HOME/.config/stack/rclone.conf"
 fi
 test -f "$RCLONE_CONF" || { echo "Missing rclone config: $RCLONE_CONF" >&2; exit 1; }
 
-# shellcheck source=/dev/null
-source "$HOME/.config/stack/backup.env"
-: "${BACKUP_BUCKET:?BACKUP_BUCKET is not set in $HOME/.config/stack/backup.env}"
+load_backup_bucket() {
+  local env_file="$1"
+  local line count=0 val=""
+
+  test -f "$env_file" || { echo "Missing $env_file" >&2; exit 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^BACKUP_BUCKET=([A-Za-z0-9._-]+)$ ]]; then
+      count=$((count + 1))
+      val="${BASH_REMATCH[1]}"
+    else
+      echo "Invalid line in $env_file: $line" >&2
+      exit 1
+    fi
+  done < "$env_file"
+
+  if (( count == 0 )); then
+    echo "BACKUP_BUCKET is not set in $env_file" >&2
+    exit 1
+  fi
+  if (( count > 1 )); then
+    echo "Multiple BACKUP_BUCKET entries in $env_file" >&2
+    exit 1
+  fi
+  BACKUP_BUCKET="$val"
+}
+
+load_backup_bucket "$HOME/.config/stack/backup.env"
+
+pull_and_tag_image() {
+  local label="$1"
+  local pinned_ref="$2"
+  local expected_tag="$3"
+
+  if [ -n "$pinned_ref" ]; then
+    if [[ ! "$pinned_ref" =~ ^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+      echo "Invalid ${label} digest in manifest.txt: ${pinned_ref}" >&2
+      exit 1
+    fi
+    podman pull "$pinned_ref"
+    podman tag "$pinned_ref" "$expected_tag"
+  else
+    podman pull "$expected_tag"
+  fi
+}
 
 IMAGE_ARCHIVE="$WORK/image.oci.tar.age"
 IMAGE_STAGED="$WORK/demo-rails.oci.tar"
@@ -85,11 +138,12 @@ age -d -i "$KEY_FILE" "$IMAGE_ARCHIVE" > "$IMAGE_STAGED"
 echo "${IMAGE_SHA256}  ${IMAGE_STAGED}" | sha256sum -c -
 mv -f "$IMAGE_STAGED" "$IMAGE_TAR"
 podman load -i "$IMAGE_TAR"
-podman pull docker.io/library/postgres:17-alpine docker.io/library/caddy:2-alpine
+pull_and_tag_image "postgres_image" "$POSTGRES_IMAGE_PIN" "docker.io/library/postgres:17-alpine"
+pull_and_tag_image "caddy_image" "$CADDY_IMAGE_PIN" "docker.io/library/caddy:2-alpine"
 
 echo "[5/6] Restoring PostgreSQL database and Active Storage volume..."
 systemctl --user daemon-reload
-systemctl --user start storage-volume.service
+systemctl --user restart storage-volume.service
 gzip -dc "$WORK/storage.tar.gz" | podman volume import storage -
 
 systemctl --user start postgres.service

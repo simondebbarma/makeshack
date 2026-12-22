@@ -44,6 +44,8 @@ It never deletes them automatically so running workloads and data stay safe. Dis
 ### `--systemd-dir` and `--stack-dir` must be paired on `apply`
 `makeshack apply` refuses a partial override (passing only `--systemd-dir` or only `--stack-dir`) so a test or staging run cannot accidentally write half its output into live defaults under `$HOME`. Passing `--systemd-dir` also disables automatic `systemctl --user daemon-reload`.
 
+Note that the generated `caddy.container` always mounts `%h/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro` regardless of `--stack-dir`, so staged units still point at the standard runtime path once installed.
+
 ### Unmanaged files and symlinks
 - `makeshack apply` refuses to overwrite existing files without `# managed-by: makeshack`—and refuses symlinks (including dangling ones)—unless `--force` is passed.
 - `makeshack eject` only strips the header from regular managed files. It skips symlinks, temp files, and unmanaged files (such as `.env` secrets), and never restarts containers.
