@@ -132,6 +132,7 @@ if command -v podman >/dev/null 2>&1; then
   check_podman_version
 else
   printf 'missing: podman (requires >= 5.4.0)\n'
+  FAILED=true
 fi
 
 for bin in age rclone; do
@@ -139,14 +140,27 @@ for bin in age rclone; do
     printf 'ok: %s (%s)\n' "$bin" "$(command -v "$bin")"
   else
     printf 'missing: %s\n' "$bin"
+    FAILED=true
   fi
 done
 
-if command -v pasta >/dev/null 2>&1 || command -v passt >/dev/null 2>&1; then
-  echo "ok: pasta/passt present"
+if command -v pasta >/dev/null 2>&1; then
+  printf 'ok: pasta (%s)\n' "$(command -v pasta)"
 else
-  echo "missing: pasta/passt"
+  echo "missing: pasta (from the 'passt' package)"
+  FAILED=true
 fi
+
+TARGET_UID="$(id -u "$TARGET_USER")"
+for map_file in /etc/subuid /etc/subgid; do
+  if [[ -r "$map_file" ]] && awk -F: -v u="$TARGET_USER" -v id="$TARGET_UID" '$1 == u || $1 == id { found = 1 } END { exit !found }' "$map_file"; then
+    printf 'ok: %s entry present for %s\n' "$map_file" "$TARGET_USER"
+  elif [[ -r "$map_file" ]]; then
+    warn "no entry for ${TARGET_USER} (uid ${TARGET_UID}) in ${map_file}; rootless Podman requires subordinate ID ranges"
+  else
+    warn "could not read ${map_file}; verify subordinate ID ranges for ${TARGET_USER}"
+  fi
+done
 
 if [[ -r /proc/sys/net/ipv4/ip_unprivileged_port_start ]]; then
   printf 'info: ip_unprivileged_port_start=%s\n' "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
