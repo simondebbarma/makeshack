@@ -270,6 +270,136 @@ impl StackIr {
     }
 }
 
+fn validate_single_line(field: &str, value: &str) -> Result<(), String> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(format!("{field}: must not contain newlines or NUL bytes"));
+    }
+    Ok(())
+}
+
+fn validate_ir(ir: &StackIr) -> Result<(), String> {
+    for (key, net) in &ir.networks {
+        validate_single_line(&format!("[networks.{key}]"), key)?;
+        validate_single_line(&format!("[networks.{key}].name"), &net.name)?;
+        if let Some(driver) = &net.driver {
+            validate_single_line(&format!("[networks.{key}].driver"), driver)?;
+        }
+    }
+
+    for (key, vol) in &ir.volumes {
+        validate_single_line(&format!("[volumes.{key}]"), key)?;
+        validate_single_line(&format!("[volumes.{key}].name"), &vol.name)?;
+    }
+
+    let mut seen_container_names: BTreeMap<&str, &str> = BTreeMap::new();
+    for (key, svc) in &ir.services {
+        let prefix = format!("[services.{key}]");
+        validate_single_line(&prefix, key)?;
+        validate_single_line(&format!("{prefix}.description"), &svc.description)?;
+        validate_single_line(&format!("{prefix}.image"), &svc.image)?;
+        validate_single_line(&format!("{prefix}.container_name"), &svc.container_name)?;
+
+        if ir.caddy.is_some() && svc.container_name == "caddy" {
+            return Err(format!(
+                "{prefix}: container_name 'caddy' conflicts with top-level [caddy]"
+            ));
+        }
+        if let Some(prev) = seen_container_names.insert(svc.container_name.as_str(), key.as_str()) {
+            return Err(format!(
+                "{prefix}: duplicate container_name '{}' (already used by [services.{prev}])",
+                svc.container_name
+            ));
+        }
+
+        if let Some(mode) = &svc.network_mode {
+            validate_single_line(&format!("{prefix}.network"), mode)?;
+        }
+        for net in &svc.networks {
+            validate_single_line(&format!("{prefix}.networks"), net)?;
+        }
+        for port in &svc.ports {
+            validate_single_line(&format!("{prefix}.ports"), port)?;
+        }
+        for vol in &svc.volumes {
+            validate_single_line(&format!("{prefix}.volumes"), vol)?;
+        }
+        for (k, v) in &svc.env {
+            validate_single_line(&format!("{prefix}.env key"), k)?;
+            if k.contains('=') {
+                return Err(format!("{prefix}.env key '{k}': must not contain '='"));
+            }
+            validate_single_line(&format!("{prefix}.env.{k}"), v)?;
+        }
+        for ef in &svc.env_files {
+            validate_single_line(&format!("{prefix}.env_files"), ef)?;
+        }
+        validate_single_line(&format!("{prefix}.restart"), &svc.restart)?;
+        if let Some(exec) = &svc.exec {
+            validate_single_line(&format!("{prefix}.exec"), exec)?;
+        }
+        if let Some(user) = &svc.user {
+            validate_single_line(&format!("{prefix}.user"), user)?;
+        }
+        if let Some(user_ns) = &svc.user_ns {
+            validate_single_line(&format!("{prefix}.user_ns"), user_ns)?;
+        }
+        for dev in &svc.devices {
+            validate_single_line(&format!("{prefix}.devices"), dev)?;
+        }
+        if let Some(args) = &svc.podman_args {
+            validate_single_line(&format!("{prefix}.podman_args"), args)?;
+        }
+        if let Some(hc) = &svc.healthcheck {
+            validate_single_line(&format!("{prefix}.healthcheck.cmd"), &hc.cmd)?;
+            if let Some(interval) = &hc.interval {
+                validate_single_line(&format!("{prefix}.healthcheck.interval"), interval)?;
+            }
+            if let Some(start_period) = &hc.start_period {
+                validate_single_line(&format!("{prefix}.healthcheck.start_period"), start_period)?;
+            }
+            if let Some(timeout) = &hc.timeout {
+                validate_single_line(&format!("{prefix}.healthcheck.timeout"), timeout)?;
+            }
+        }
+    }
+
+    if let Some(c) = &ir.caddy {
+        validate_single_line("[caddy].image", &c.image)?;
+        for net in &c.networks {
+            validate_single_line("[caddy].networks", net)?;
+        }
+        for port in &c.ports {
+            validate_single_line("[caddy].ports", port)?;
+        }
+        if let Some(vol) = &c.volume {
+            validate_single_line("[caddy].volume", vol)?;
+        }
+        for vol in &c.volumes {
+            validate_single_line("[caddy].volumes", vol)?;
+        }
+        for svc in &c.after {
+            validate_single_line("[caddy].after", svc)?;
+        }
+        for route in &c.routes {
+            validate_single_line("[[caddy.routes]].host", &route.host)?;
+            if let Some(tls) = &route.tls {
+                validate_single_line("[[caddy.routes]].tls", tls)?;
+            }
+            if let Some(path) = &route.path {
+                validate_single_line("[[caddy.routes]].path", path)?;
+            }
+            if let Some(upstream) = &route.upstream {
+                validate_single_line("[[caddy.routes]].upstream", upstream)?;
+            }
+            if let Some(root) = &route.root {
+                validate_single_line("[[caddy.routes]].root", root)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_schema_version(ver: Option<&str>) -> Result<(), String> {
     if let Some(v) = ver {
         if !matches!(v, "0.1" | "0.1.1" | "1") {
@@ -410,14 +540,16 @@ pub fn parse_stack(raw: &str) -> Result<StackIr, String> {
         ));
     }
 
-    if !legacy_keys.is_empty() {
+    let ir = if !legacy_keys.is_empty() {
         // Re-parse original source so toml preserves exact line/column/field errors.
         let cfg: LegacyStackConfig = toml::from_str(raw).map_err(|e| format!("{e}"))?;
-        lower_legacy(&cfg)
+        lower_legacy(&cfg)?
     } else {
         let cfg: GeneralizedStackConfig = toml::from_str(raw).map_err(|e| format!("{e}"))?;
-        lower_generalized(&cfg)
-    }
+        lower_generalized(&cfg)?
+    };
+    validate_ir(&ir)?;
+    Ok(ir)
 }
 
 fn lower_legacy(cfg: &LegacyStackConfig) -> Result<StackIr, String> {
@@ -975,6 +1107,34 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
     files
 }
 
+pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid destination filename {}", dest.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{name}.makeshack-tmp.{}.{nanos}",
+        std::process::id()
+    ));
+
+    if let Err(e) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {e}", dest.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
 pub fn find_stale_managed_units(
     systemd_dir: &Path,
     rendered: &[RenderedFile],
@@ -995,10 +1155,10 @@ pub fn find_stale_managed_units(
     for entry in entries {
         let entry =
             entry.map_err(|e| format!("failed to read entry in {}: {e}", systemd_dir.display()))?;
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
+        let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -1031,22 +1191,41 @@ pub fn run_apply(
 
     let files = render_all(&ir);
 
-    // Pre-flight check: refuse to overwrite unmanaged files unless --force
+    // Pre-flight check: refuse to overwrite unmanaged files or symlinks unless --force
     for file in &files {
         let dir = match file.kind {
             TargetKind::Systemd => systemd_dir,
             TargetKind::Stack => stack_dir,
         };
         let dest = dir.join(&file.filename);
-        if dest.exists() {
-            let existing = fs::read_to_string(&dest)
-                .map_err(|e| format!("failed to read existing {}: {e}", dest.display()))?;
-            if !existing.starts_with(MANAGED_HEADER) && !force {
-                return Err(format!(
-                    "refusing to overwrite unmanaged file {} (pass --force to adopt it)",
-                    dest.display()
-                ));
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!(
+                        "refusing to overwrite directory {}",
+                        dest.display()
+                    ));
+                }
+                if meta.file_type().is_symlink() {
+                    if !force {
+                        return Err(format!(
+                            "refusing to overwrite unmanaged symlink {} (pass --force to replace it)",
+                            dest.display()
+                        ));
+                    }
+                    continue;
+                }
+                let existing = fs::read(&dest)
+                    .map_err(|e| format!("failed to read existing {}: {e}", dest.display()))?;
+                if !existing.starts_with(MANAGED_HEADER.as_bytes()) && !force {
+                    return Err(format!(
+                        "refusing to overwrite unmanaged file {} (pass --force to adopt it)",
+                        dest.display()
+                    ));
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to inspect {}: {e}", dest.display())),
         }
     }
 
@@ -1069,7 +1248,11 @@ pub fn run_apply(
             TargetKind::Stack => stack_dir,
         };
         let dest = dir.join(&file.filename);
-        let unchanged = fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
+        let is_regular = fs::symlink_metadata(&dest)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        let unchanged =
+            is_regular && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
 
         if unchanged {
             println!("UNCHANGED {}", dest.display());
@@ -1079,8 +1262,7 @@ pub fn run_apply(
         if dry_run {
             println!("WOULD WRITE {}", dest.display());
         } else {
-            fs::write(&dest, &file.content)
-                .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+            write_atomic(&dest, file.content.as_bytes())?;
             println!("WROTE {}", dest.display());
             if file.kind == TargetKind::Systemd {
                 systemd_changed = true;
@@ -1305,5 +1487,158 @@ volumes = ["missing:/data"]
         assert!(unmanaged.exists(), "unmanaged unit must be untouched");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "makeshack-apply-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn rejects_container_name_collisions_and_newlines() {
+        let dup_raw = r#"
+[services.a]
+image = "alpine"
+container_name = "shared"
+
+[services.b]
+image = "alpine"
+container_name = "shared"
+"#;
+        let dup_err = parse_stack(dup_raw).unwrap_err();
+        assert!(dup_err.contains("duplicate container_name"), "{dup_err}");
+
+        let caddy_collision_raw = r#"
+[services.proxy_helper]
+image = "alpine"
+container_name = "caddy"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+"#;
+        let caddy_err = parse_stack(caddy_collision_raw).unwrap_err();
+        assert!(caddy_err.contains("caddy"), "{caddy_err}");
+
+        let newline_raw = r#"
+[services.api]
+image = "alpine"
+env = { OK = "line1\nEnvironment=INJECTED=1" }
+"#;
+        let nl_err = parse_stack(newline_raw).unwrap_err();
+        assert!(nl_err.contains("newlines"), "{nl_err}");
+
+        let eq_key_raw = r#"
+[services.api]
+image = "alpine"
+env = { "BAD=KEY" = "val" }
+"#;
+        let eq_err = parse_stack(eq_key_raw).unwrap_err();
+        assert!(eq_err.contains("'='"), "{eq_err}");
+    }
+
+    #[test]
+    fn dry_run_force_and_idempotency_work_without_temp_leftovers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config_path = root.join("makeshack.toml");
+        let base = temp_test_dir("safety");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+
+        // --dry-run creates no directories or files
+        run_apply(&config_path, &systemd_dir, &stack_dir, true, false, false).unwrap();
+        assert!(!systemd_dir.exists());
+        assert!(!stack_dir.exists());
+
+        // Unmanaged file blocks apply without --force
+        fs::create_dir_all(&stack_dir).unwrap();
+        let caddyfile = stack_dir.join("Caddyfile");
+        fs::write(&caddyfile, "localhost:80 {\n}\n").unwrap();
+        let err =
+            run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap_err();
+        assert!(err.contains("--force"), "unexpected error: {err}");
+        assert!(
+            !systemd_dir.exists(),
+            "pre-flight failure must not write units"
+        );
+
+        // --force adopts unmanaged file
+        run_apply(&config_path, &systemd_dir, &stack_dir, false, true, false).unwrap();
+        let adopted = fs::read_to_string(&caddyfile).unwrap();
+        assert!(adopted.starts_with(MANAGED_HEADER));
+
+        // Second apply is idempotent (no temp files left behind)
+        run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap();
+        for dir in [&systemd_dir, &stack_dir] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".makeshack-tmp."),
+                    "leftover temp file in {}: {name}",
+                    dir.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_dangling_symlink_without_force_and_replaces_with_force() {
+        use std::os::unix::fs::symlink;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config_path = root.join("makeshack.toml");
+        let base = temp_test_dir("dangling-symlink");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+
+        let dangling_target = base.join("does-not-exist");
+        let caddyfile = stack_dir.join("Caddyfile");
+        symlink(&dangling_target, &caddyfile).unwrap();
+
+        let err =
+            run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(!dangling_target.exists());
+
+        run_apply(&config_path, &systemd_dir, &stack_dir, false, true, false).unwrap();
+        let meta = fs::symlink_metadata(&caddyfile).unwrap();
+        assert!(
+            meta.is_file(),
+            "forced apply should replace symlink with file"
+        );
+        assert!(!meta.file_type().is_symlink());
+        assert!(!dangling_target.exists(), "must not write through symlink");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn examples_match_fixtures_byte_for_byte() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (ex, fix) in [
+            (
+                "examples/makeshack.generalized.toml",
+                "tests/fixtures/generalized/makeshack.toml",
+            ),
+            (
+                "examples/makeshack.static-site.toml",
+                "tests/fixtures/static_site/makeshack.toml",
+            ),
+        ] {
+            let a = fs::read_to_string(root.join(ex)).unwrap();
+            let b = fs::read_to_string(root.join(fix)).unwrap();
+            assert_eq!(a, b, "{ex} drifted from {fix}");
+        }
     }
 }
