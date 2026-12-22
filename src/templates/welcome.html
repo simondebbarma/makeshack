@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Makeshack — Node Live</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --bg-elevated: rgba(17, 22, 31, 0.82);
+      --bg-code: #080b10;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
+      --text: #e6edf3;
+      --text-muted: #93a1b5;
+      --text-subtle: #6e7d94;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+      --ok: #34d399;
+      --ok-soft: rgba(52, 211, 153, 0.14);
+      --grid-line: rgba(148, 163, 184, 0.055);
+      --glow-a: rgba(56, 189, 248, 0.14);
+      --glow-b: rgba(52, 211, 153, 0.1);
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fb;
+        --bg-elevated: rgba(255, 255, 255, 0.88);
+        --bg-code: #eef2f7;
+        --border: rgba(15, 23, 42, 0.1);
+        --border-strong: rgba(15, 23, 42, 0.18);
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-subtle: #64748b;
+        --accent: #0284c7;
+        --accent-soft: rgba(2, 132, 199, 0.09);
+        --ok: #059669;
+        --ok-soft: rgba(5, 150, 105, 0.11);
+        --grid-line: rgba(15, 23, 42, 0.045);
+        --glow-a: rgba(2, 132, 199, 0.11);
+        --glow-b: rgba(5, 150, 105, 0.08);
+        --shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-family: var(--sans);
+      color: var(--text);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(ellipse 68% 48% at 18% -6%, var(--glow-a), transparent 70%),
+        radial-gradient(ellipse 56% 42% at 88% 8%, var(--glow-b), transparent 68%),
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: auto, auto, 44px 44px, 44px 44px;
+      background-position: center top, center top, center top, center top;
+    }
+
+    main {
+      width: min(100%, 960px);
+      margin: 0 auto;
+      padding: clamp(2.5rem, 6vw, 4.75rem) clamp(1.25rem, 4vw, 2rem) 3rem;
+      flex: 1;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: clamp(2rem, 5vw, 3.25rem);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-family: var(--mono);
+      font-size: 0.92rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--text);
+    }
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      display: inline-grid;
+      place-items: center;
+      background: var(--accent-soft);
+      border: 1px solid var(--border-strong);
+      color: var(--accent);
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.34rem 0.72rem;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 500;
+      color: var(--ok);
+      background: var(--ok-soft);
+      border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .dot {
+        animation: pulse 2.8s ease-in-out infinite;
+      }
+
+      @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.55; }
+      }
+    }
+
+    .hero {
+      max-width: 680px;
+      margin-bottom: clamp(2rem, 4.5vw, 2.75rem);
+    }
+
+    h1 {
+      margin: 0 0 0.85rem;
+      font-size: clamp(2rem, 5vw, 3.1rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      font-weight: 750;
+    }
+
+    .lede {
+      margin: 0;
+      font-size: clamp(1rem, 2vw, 1.125rem);
+      line-height: 1.62;
+      color: var(--text-muted);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+
+    @media (max-width: 760px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      padding: 1.2rem 1.25rem;
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+    }
+
+    .card-kicker {
+      display: inline-block;
+      margin-bottom: 0.5rem;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .card h2 {
+      margin: 0 0 0.45rem;
+      font-size: 0.96rem;
+      font-weight: 650;
+      font-family: var(--mono);
+      word-break: break-word;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 0.9rem;
+      line-height: 1.55;
+      color: var(--text-muted);
+    }
+
+    .panel {
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      backdrop-filter: blur(8px);
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.85rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .steps {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .step {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+      gap: 0.75rem 1.25rem;
+      align-items: center;
+      padding: 0.95rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .step:last-child {
+      border-bottom: 0;
+    }
+
+    @media (max-width: 720px) {
+      .step {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .step-label {
+      font-size: 0.92rem;
+      font-weight: 600;
+      margin: 0 0 0.15rem;
+    }
+
+    .step-desc {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    pre {
+      margin: 0;
+      padding: 0.65rem 0.85rem;
+      border-radius: 8px;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.5;
+      color: var(--text);
+      overflow-x: auto;
+      user-select: all;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      color: var(--text);
+      background: var(--bg-code);
+      padding: 0.12rem 0.34rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+
+    footer {
+      width: min(100%, 960px);
+      margin: 0 auto;
+      padding: 0 clamp(1.25rem, 4vw, 2rem) 2rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem 1.25rem;
+      font-size: 0.82rem;
+      color: var(--text-subtle);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <span>makeshack</span>
+      </div>
+      <div class="badge">
+        <span class="dot" aria-hidden="true"></span>
+        <span>caddy serving tls</span>
+      </div>
+    </header>
+
+    <section class="hero">
+      <h1>Your Makeshack node is live.</h1>
+      <p class="lede">
+        Static Caddy is serving this page over HTTPS from a rootless Podman Quadlet.
+        Replace <code>index.html</code> with your own site, or add container images in
+        <code>makeshack.toml</code> and keep the host free of background daemons.
+      </p>
+    </section>
+
+    <section class="grid" aria-label="Node layout">
+      <article class="card">
+        <span class="card-kicker">Quadlets</span>
+        <h2>~/.config/containers/systemd/</h2>
+        <p>Standard rootless Podman unit files managed by <code>systemd --user</code>. Inspect or edit them directly at any time.</p>
+      </article>
+      <article class="card">
+        <span class="card-kicker">Static Proxy</span>
+        <h2>~/.config/stack/Caddyfile</h2>
+        <p>Generated with <code>admin off</code> so no mutable runtime API is exposed. Config changes are plain, reviewable files.</p>
+      </article>
+      <article class="card">
+        <span class="card-kicker">Zero Daemon</span>
+        <h2>Stateless CLI</h2>
+        <p>No control-plane process runs in the background. If you remove <code>makeshack</code>, this node keeps serving with stock Linux tools.</p>
+      </article>
+    </section>
+
+    <section class="panel" aria-label="Next commands">
+      <div class="panel-head">
+        <span>Next commands</span>
+        <span>Standard Linux workflow</span>
+      </div>
+      <ol class="steps">
+        <li class="step">
+          <div>
+            <p class="step-label">Inspect running containers</p>
+            <p class="step-desc">Verify unit state, health, and image tags.</p>
+          </div>
+          <pre>makeshack status</pre>
+        </li>
+        <li class="step">
+          <div>
+            <p class="step-label">Deploy changes or your own app</p>
+            <p class="step-desc">Edit <code>makeshack.toml</code>, preview with <code>--dry-run</code>, then apply.</p>
+          </div>
+          <pre>makeshack apply --dry-run &amp;&amp; makeshack apply</pre>
+        </li>
+        <li class="step">
+          <div>
+            <p class="step-label">Hand back to plain Linux</p>
+            <p class="step-desc">Strip managed headers with zero container restarts.</p>
+          </div>
+          <pre>makeshack eject</pre>
+        </li>
+      </ol>
+    </section>
+  </main>
+
+  <footer>
+    <span>Served from <code>~/.config/stack/site/index.html</code></span>
+    <span>Zero external requests &middot; Self-contained page</span>
+  </footer>
+</body>
+</html>

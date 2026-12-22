@@ -1818,4 +1818,56 @@ upstream = "app:8080"
         let empty_ir = parse_stack("").unwrap();
         assert_eq!(format_start_units_hint(&empty_ir), None);
     }
+
+    #[test]
+    fn parses_app_starter_template() {
+        let raw = include_str!("templates/app.toml");
+        let ir = parse_stack(raw).expect("app.toml starter should parse cleanly");
+        let rendered = render_all(&ir);
+        let caddyfile = rendered
+            .iter()
+            .find(|f| f.filename == "Caddyfile")
+            .expect("Caddyfile should be rendered");
+        assert!(caddyfile.content.contains("admin off"));
+        assert!(caddyfile.content.contains("reverse_proxy app:8080"));
+    }
+
+    #[test]
+    fn parses_and_isolates_multi_app_example() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = fs::read_to_string(root.join("examples/makeshack.multi-app.toml"))
+            .expect("multi-app example should be readable");
+        let ir = parse_stack(&raw).expect("multi-app example should parse cleanly");
+        let rendered = render_all(&ir);
+
+        let by_name = |name: &str| {
+            rendered
+                .iter()
+                .find(|f| f.filename == name)
+                .unwrap_or_else(|| panic!("missing rendered file {name}"))
+        };
+
+        let caddyfile = by_name("Caddyfile");
+        assert!(caddyfile.content.contains("admin off"));
+        assert!(caddyfile.content.contains("root * /srv/static"));
+        assert!(caddyfile.content.contains("reverse_proxy blog:8080"));
+        assert!(caddyfile.content.contains("reverse_proxy api:3000"));
+
+        assert_eq!(by_name("blog.network").kind, TargetKind::Systemd);
+        assert_eq!(by_name("api.network").kind, TargetKind::Systemd);
+
+        let blog_unit = by_name("blog.container");
+        assert!(blog_unit.content.contains("Network=blog.network"));
+        assert!(!blog_unit.content.contains("Network=api.network"));
+
+        let api_unit = by_name("api.container");
+        assert!(api_unit.content.contains("Network=api.network"));
+        assert!(!api_unit.content.contains("Network=blog.network"));
+
+        let caddy_unit = by_name("caddy.container");
+        assert!(caddy_unit.content.contains("Network=blog.network"));
+        assert!(caddy_unit.content.contains("Network=api.network"));
+        assert!(caddy_unit.content.contains("After=api.service"));
+        assert!(caddy_unit.content.contains("After=blog.service"));
+    }
 }
