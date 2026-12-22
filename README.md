@@ -170,6 +170,7 @@ upstream = "api:3000"
   <img src="assets/architecture.jpg" alt="Makeshack Architecture" width="100%" />
 
 **Zero bloat:** Pure Rust (`serde`, `serde_json`, `toml` only) — no C, OpenSSL, HTTP, or TLS crates.
+
 **Deterministic:** `BTreeMap`-ordered tables and fixture-tested output across `x86_64` and `aarch64`.
 
 </div>
