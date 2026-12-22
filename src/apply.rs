@@ -234,27 +234,73 @@ fn validate_single_line(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_non_empty(field: &str, value: &str) -> Result<(), String> {
+    validate_single_line(field, value)?;
+    if value.is_empty() {
+        return Err(format!("{field}: must not be empty"));
+    }
+    Ok(())
+}
+
+fn validate_unit_key(field: &str, value: &str) -> Result<(), String> {
+    validate_non_empty(field, value)?;
+    if value.contains("..") {
+        return Err(format!("{field} '{value}': must not contain '..'"));
+    }
+    let mut chars = value.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "{field} '{value}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_caddy_token(field: &str, value: &str) -> Result<(), String> {
+    validate_non_empty(field, value)?;
+    if value.contains(['{', '}']) {
+        return Err(format!("{field}: must not contain '{{' or '}}'"));
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err(format!("{field}: must not contain whitespace"));
+    }
+    Ok(())
+}
+
+fn validate_caddy_tls(field: &str, value: &str) -> Result<(), String> {
+    validate_non_empty(field, value)?;
+    if value.contains(['{', '}']) {
+        return Err(format!("{field}: must not contain '{{' or '}}'"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field}: must not contain control characters"));
+    }
+    Ok(())
+}
+
 fn validate_ir(ir: &StackIr) -> Result<(), String> {
     for (key, net) in &ir.networks {
-        validate_single_line(&format!("[networks.{key}]"), key)?;
-        validate_single_line(&format!("[networks.{key}].name"), &net.name)?;
+        validate_unit_key(&format!("[networks.{key}]"), key)?;
+        validate_unit_key(&format!("[networks.{key}].name"), &net.name)?;
         if let Some(driver) = &net.driver {
             validate_single_line(&format!("[networks.{key}].driver"), driver)?;
         }
     }
 
     for (key, vol) in &ir.volumes {
-        validate_single_line(&format!("[volumes.{key}]"), key)?;
-        validate_single_line(&format!("[volumes.{key}].name"), &vol.name)?;
+        validate_unit_key(&format!("[volumes.{key}]"), key)?;
+        validate_unit_key(&format!("[volumes.{key}].name"), &vol.name)?;
     }
 
     let mut seen_container_names: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, svc) in &ir.services {
         let prefix = format!("[services.{key}]");
-        validate_single_line(&prefix, key)?;
+        validate_unit_key(&prefix, key)?;
         validate_single_line(&format!("{prefix}.description"), &svc.description)?;
-        validate_single_line(&format!("{prefix}.image"), &svc.image)?;
-        validate_single_line(&format!("{prefix}.container_name"), &svc.container_name)?;
+        validate_non_empty(&format!("{prefix}.image"), &svc.image)?;
+        validate_unit_key(&format!("{prefix}.container_name"), &svc.container_name)?;
 
         if ir.caddy.is_some() && svc.container_name == "caddy" {
             return Err(format!(
@@ -281,7 +327,7 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line(&format!("{prefix}.volumes"), vol)?;
         }
         for (k, v) in &svc.env {
-            validate_single_line(&format!("{prefix}.env key"), k)?;
+            validate_non_empty(&format!("{prefix}.env key"), k)?;
             if k.contains('=') {
                 return Err(format!("{prefix}.env key '{k}': must not contain '='"));
             }
@@ -321,7 +367,7 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
     }
 
     if let Some(c) = &ir.caddy {
-        validate_single_line("[caddy].image", &c.image)?;
+        validate_non_empty("[caddy].image", &c.image)?;
         for net in &c.networks {
             validate_single_line("[caddy].networks", net)?;
         }
@@ -338,18 +384,18 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             validate_single_line("[caddy].after", svc)?;
         }
         for route in &c.routes {
-            validate_single_line("[[caddy.routes]].host", &route.host)?;
+            validate_caddy_token("[[caddy.routes]].host", &route.host)?;
             if let Some(tls) = &route.tls {
-                validate_single_line("[[caddy.routes]].tls", tls)?;
+                validate_caddy_tls("[[caddy.routes]].tls", tls)?;
             }
             if let Some(path) = &route.path {
-                validate_single_line("[[caddy.routes]].path", path)?;
+                validate_caddy_token("[[caddy.routes]].path", path)?;
             }
             if let Some(upstream) = &route.upstream {
-                validate_single_line("[[caddy.routes]].upstream", upstream)?;
+                validate_caddy_token("[[caddy.routes]].upstream", upstream)?;
             }
             if let Some(root) = &route.root {
-                validate_single_line("[[caddy.routes]].root", root)?;
+                validate_caddy_token("[[caddy.routes]].root", root)?;
             }
         }
     }
@@ -897,8 +943,15 @@ fn extract_upstream_host(upstream: &str) -> &str {
         .strip_prefix("http://")
         .or_else(|| upstream.strip_prefix("https://"))
         .or_else(|| upstream.strip_prefix("h2c://"))
+        .or_else(|| upstream.strip_prefix("ws://"))
+        .or_else(|| upstream.strip_prefix("wss://"))
         .unwrap_or(upstream);
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ipv6, _)) = rest.split_once(']') {
+            return ipv6;
+        }
+    }
     authority.split(':').next().unwrap_or(authority)
 }
 
@@ -916,6 +969,10 @@ pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid destination filename {}", dest.display()))?;
+    let existing_perms = fs::symlink_metadata(dest)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -927,6 +984,9 @@ pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
         file.write_all(content)?;
         file.sync_all()?;
         Ok(())
@@ -938,6 +998,21 @@ pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
     if let Err(e) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed to replace {}: {e}", dest.display()));
+    }
+    let sync_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if let Ok(dir) = fs::File::open(sync_dir) {
+        if let Err(e) = dir.sync_all() {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) {
+                return Err(format!("failed to sync {}: {e}", sync_dir.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -972,8 +1047,8 @@ pub fn find_stale_managed_units(
         if expected.contains(name) || is_temp_file_name(name) {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&path) {
-            if content.starts_with(MANAGED_HEADER) {
+        if let Ok(bytes) = fs::read(&path) {
+            if bytes.starts_with(MANAGED_HEADER.as_bytes()) {
                 stale.push(path);
             }
         }
@@ -1473,5 +1548,146 @@ upstream = "http://my-backend:8080/api"
         let ir = parse_stack(upstream_raw).expect("valid config should parse");
         let caddy = ir.caddy.expect("caddy should be present");
         assert_eq!(caddy.after, vec!["backend".to_string()]);
+    }
+
+    #[test]
+    fn validates_unit_keys_empty_fields_and_caddy_routes() {
+        for bad_key in [
+            "../evil",
+            "sub/dir",
+            ".hidden",
+            "foo..bar",
+            "worker@1",
+            "bad name",
+            "-leading-dash",
+        ] {
+            let svc_toml = format!("[services.\"{bad_key}\"]\nimage = \"alpine\"\n");
+            assert!(
+                parse_stack(&svc_toml).is_err(),
+                "expected service key '{bad_key}' to be rejected"
+            );
+            let net_toml = format!("[networks.\"{bad_key}\"]\n");
+            assert!(
+                parse_stack(&net_toml).is_err(),
+                "expected network key '{bad_key}' to be rejected"
+            );
+            let vol_toml = format!("[volumes.\"{bad_key}\"]\n");
+            assert!(
+                parse_stack(&vol_toml).is_err(),
+                "expected volume key '{bad_key}' to be rejected"
+            );
+        }
+
+        // Valid keys with dots, underscores, and hyphens remain accepted
+        let good_key_toml = r#"
+[networks."app_net-1.0"]
+[volumes.pg_data-1]
+[services."api-v1.0_beta"]
+image = "alpine"
+container_name = "api-v1.0_beta"
+networks = ["app_net-1.0"]
+volumes = ["pg_data-1:/data"]
+"#;
+        assert!(parse_stack(good_key_toml).is_ok());
+
+        for (label, raw) in [
+            ("empty image", "[services.app]\nimage = \"\"\n"),
+            (
+                "empty container_name",
+                "[services.app]\nimage = \"alpine\"\ncontainer_name = \"\"\n",
+            ),
+            ("empty net name", "[networks.n]\nname = \"\"\n"),
+            ("empty vol name", "[volumes.v]\nname = \"\"\n"),
+            (
+                "empty env key",
+                "[services.app]\nimage = \"alpine\"\nenv = { \"\" = \"v\" }\n",
+            ),
+            ("empty caddy image", "[caddy]\nimage = \"\"\n"),
+            (
+                "brace in caddy host",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com {\"\nupstream = \"app:80\"\n",
+            ),
+            (
+                "space in caddy host",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com b.com\"\nupstream = \"app:80\"\n",
+            ),
+            (
+                "brace in caddy upstream",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com\"\nupstream = \"app:80}\"\n",
+            ),
+            (
+                "space in caddy path",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com\"\npath = \"/a /b\"\nupstream = \"app:80\"\n",
+            ),
+            (
+                "brace in caddy tls",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com\"\ntls = \"internal {\"\nupstream = \"app:80\"\n",
+            ),
+            (
+                "empty caddy root",
+                "[caddy]\nimage = \"caddy:2\"\n[[caddy.routes]]\nhost = \"a.com\"\nroot = \"\"\n",
+            ),
+        ] {
+            assert!(
+                parse_stack(raw).is_err(),
+                "expected {label} to fail validation"
+            );
+        }
+
+        // Cert/key pair syntax with space in tls remains valid
+        let custom_tls = r#"
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+
+[[caddy.routes]]
+host = "example.com"
+tls = "/etc/certs/fullchain.pem /etc/certs/privkey.pem"
+upstream = "app:8080"
+"#;
+        assert!(parse_stack(custom_tls).is_ok());
+    }
+
+    #[test]
+    fn extract_upstream_host_handles_ws_and_ipv6() {
+        assert_eq!(extract_upstream_host("ws://backend:3000/ws"), "backend");
+        assert_eq!(extract_upstream_host("wss://backend:3443/ws"), "backend");
+        assert_eq!(extract_upstream_host("http://[::1]:8080/api"), "::1");
+        assert_eq!(extract_upstream_host("[::1]:8080"), "::1");
+        assert_eq!(extract_upstream_host("app:8080"), "app");
+    }
+
+    #[test]
+    fn detects_non_utf8_stale_managed_unit() {
+        let base = temp_test_dir("stale-non-utf8");
+        let systemd_dir = base.join("systemd");
+        fs::create_dir_all(&systemd_dir).unwrap();
+
+        let bad_utf8 = systemd_dir.join("legacy.container");
+        let mut bytes = MANAGED_HEADER.as_bytes().to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        fs::write(&bad_utf8, bytes).unwrap();
+
+        let stale = find_stale_managed_units(&systemd_dir, &[]).unwrap();
+        assert_eq!(stale, vec![bad_utf8]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_test_dir("preserve-mode");
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("unit.container");
+        fs::write(&target, "old\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_atomic(&target, b"new\n").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

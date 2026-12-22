@@ -7,12 +7,18 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
         return Ok(0);
     }
 
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .filter_map(|res| res.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect();
+    let mut entries = Vec::new();
+    let read_dir =
+        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for res in read_dir {
+        let entry = res.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect {}: {e}", entry.path().display()))?;
+        if file_type.is_file() {
+            entries.push(entry.path());
+        }
+    }
     entries.sort();
 
     let header = MANAGED_HEADER.as_bytes();
