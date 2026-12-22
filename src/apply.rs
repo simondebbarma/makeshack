@@ -479,6 +479,11 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
             ));
         }
         if let Some(net) = &svc.network {
+            if net == "host" && !svc.ports.is_empty() {
+                return Err(format!(
+                    "[services.{key}]: cannot combine network = \"host\" with ports"
+                ));
+            }
             if net != "host" && !networks.contains_key(net) {
                 return Err(format!(
                     "[services.{key}]: references undeclared network '{net}'"
@@ -575,6 +580,11 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
             }
         }
 
+        let container_to_service: BTreeMap<&str, &str> = services
+            .iter()
+            .map(|(key, svc)| (svc.container_name.as_str(), key.as_str()))
+            .collect();
+
         let mut host_tls: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut routes = Vec::with_capacity(c.routes.len());
         let mut inferred_after = BTreeSet::new();
@@ -608,10 +618,11 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
             }
 
             if let Some(upstream) = &route.upstream {
-                if let Some(svc_name) = upstream.split(':').next() {
-                    if services.contains_key(svc_name) {
-                        inferred_after.insert(svc_name.to_string());
-                    }
+                let target = extract_upstream_host(upstream);
+                if services.contains_key(target) {
+                    inferred_after.insert(target.to_string());
+                } else if let Some(svc_key) = container_to_service.get(target) {
+                    inferred_after.insert((*svc_key).to_string());
                 }
             }
 
@@ -881,7 +892,23 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
     files
 }
 
+fn extract_upstream_host(upstream: &str) -> &str {
+    let without_scheme = upstream
+        .strip_prefix("http://")
+        .or_else(|| upstream.strip_prefix("https://"))
+        .or_else(|| upstream.strip_prefix("h2c://"))
+        .unwrap_or(upstream);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    authority.split(':').next().unwrap_or(authority)
+}
+
+pub(crate) fn is_temp_file_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".makeshack-tmp.")
+}
+
 pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
     let parent = dest
         .parent()
         .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
@@ -898,7 +925,13 @@ pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
         std::process::id()
     ));
 
-    if let Err(e) = fs::write(&tmp_path, content) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed to write {}: {e}", dest.display()));
     }
@@ -936,7 +969,7 @@ pub fn find_stale_managed_units(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if expected.contains(name) {
+        if expected.contains(name) || is_temp_file_name(name) {
             continue;
         }
         if let Ok(content) = fs::read_to_string(&path) {
@@ -1216,21 +1249,25 @@ volumes = ["missing:/data"]
 
     #[test]
     fn detects_stale_managed_units_without_deleting() {
-        let base =
-            std::env::temp_dir().join(format!("makeshack-stale-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("stale");
         let systemd_dir = base.join("systemd");
         let stack_dir = base.join("stack");
         fs::create_dir_all(&systemd_dir).unwrap();
 
         let stale_managed = systemd_dir.join("old-worker.container");
         let unmanaged = systemd_dir.join("custom.container");
+        let leftover_tmp = systemd_dir.join(".rails.container.makeshack-tmp.999.0");
         fs::write(
             &stale_managed,
             format!("{MANAGED_HEADER}[Container]\nImage=alpine\n"),
         )
         .unwrap();
         fs::write(&unmanaged, "[Container]\nImage=alpine\n").unwrap();
+        fs::write(
+            &leftover_tmp,
+            format!("{MANAGED_HEADER}[Container]\nImage=alpine\n"),
+        )
+        .unwrap();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let config_path = root.join("makeshack.toml");
@@ -1402,5 +1439,39 @@ env = { "BAD=KEY" = "val" }
             let b = fs::read_to_string(root.join(fix)).unwrap();
             assert_eq!(a, b, "{ex} drifted from {fix}");
         }
+    }
+
+    #[test]
+    fn rejects_host_network_with_ports_and_infers_caddy_after() {
+        let host_ports_raw = r#"
+[services.app]
+image = "alpine"
+network = "host"
+ports = ["8080:8080"]
+"#;
+        let err = parse_stack(host_ports_raw).unwrap_err();
+        assert!(err.contains("host"), "unexpected error: {err}");
+
+        let upstream_raw = r#"
+[networks.net]
+
+[services.backend]
+image = "alpine"
+container_name = "my-backend"
+networks = ["net"]
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["net"]
+ports = ["8443:8443"]
+
+[[caddy.routes]]
+host = "localhost:8443"
+tls = "internal"
+upstream = "http://my-backend:8080/api"
+"#;
+        let ir = parse_stack(upstream_raw).expect("valid config should parse");
+        let caddy = ir.caddy.expect("caddy should be present");
+        assert_eq!(caddy.after, vec!["backend".to_string()]);
     }
 }

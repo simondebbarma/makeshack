@@ -1,4 +1,4 @@
-use crate::apply::{write_atomic, MANAGED_HEADER};
+use crate::apply::{is_temp_file_name, write_atomic, MANAGED_HEADER};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,13 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
     let mut ejected = 0;
 
     for path in entries {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_temp_file_name)
+        {
+            continue;
+        }
         let bytes =
             fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if let Some(stripped) = bytes.strip_prefix(header) {
@@ -223,6 +230,25 @@ mod tests {
         let count = run_eject(&systemd_dir, &stack_dir, false).unwrap();
         assert_eq!(count, 0);
         assert_eq!(fs::read_to_string(&external).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eject_skips_temp_files() {
+        let tmp = temp_dir("eject-temp");
+        let systemd_dir = tmp.join("systemd");
+        let stack_dir = tmp.join("stack");
+        fs::create_dir_all(&systemd_dir).unwrap();
+        fs::create_dir_all(&stack_dir).unwrap();
+
+        let leftover = systemd_dir.join(".rails.container.makeshack-tmp.123.0");
+        let original = format!("{MANAGED_HEADER}[Container]\nImage=alpine\n");
+        fs::write(&leftover, &original).unwrap();
+
+        let count = run_eject(&systemd_dir, &stack_dir, false).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(fs::read_to_string(&leftover).unwrap(), original);
 
         let _ = fs::remove_dir_all(&tmp);
     }

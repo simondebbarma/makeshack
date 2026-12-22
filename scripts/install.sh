@@ -8,7 +8,7 @@
 #
 # Usage:
 #   ./scripts/install.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.0-rc1 ./scripts/install.sh
+#   MAKESHACK_VERSION=v0.1.2 ./scripts/install.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -22,7 +22,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>    Release tag to install (e.g. v0.1.0-rc1; default: latest)
+  --version <tag>    Release tag to install (e.g. v0.1.2; default: latest)
   -h, --help         Show this help
 
 Environment variables:
@@ -125,23 +125,23 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 log "Detected architecture: ${ARCH}"
 log "Fetching ${ASSET} (${VERSION}) from ${REPO}..."
-download "${BASE_URL}/${ASSET}" "${TMPDIR}/${ASSET}" \
+download "${BASE_URL}/${ASSET}" "${WORK_DIR}/${ASSET}" \
   || die "failed to download ${BASE_URL}/${ASSET}"
-download "${BASE_URL}/${SUMS_FILE}" "${TMPDIR}/${SUMS_FILE}" \
+download "${BASE_URL}/${SUMS_FILE}" "${WORK_DIR}/${SUMS_FILE}" \
   || die "failed to download ${BASE_URL}/${SUMS_FILE}"
 
 log "Verifying SHA-256 checksum..."
-verify_sha256 "${TMPDIR}/${SUMS_FILE}" "$ASSET" "${TMPDIR}/${ASSET}"
+verify_sha256 "${WORK_DIR}/${SUMS_FILE}" "$ASSET" "${WORK_DIR}/${ASSET}"
 log "Checksum OK."
 
 mkdir -p "$INSTALL_DIR"
 INSTALL_PATH="${INSTALL_DIR}/makeshack"
-install -m 0755 "${TMPDIR}/${ASSET}" "$INSTALL_PATH"
+install -m 0755 "${WORK_DIR}/${ASSET}" "$INSTALL_PATH"
 log "Installed ${INSTALL_PATH} (0755)."
 
 case ":${PATH}:" in

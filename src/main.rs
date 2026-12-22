@@ -375,6 +375,9 @@ fn format_backup_timer_status(enabled: Option<&str>, active: Option<&str>) -> St
     let a = active.unwrap_or("unknown");
     if e == "enabled" && a == "active" {
         "OK   stack-backup.timer: enabled and active".to_string()
+    } else if e == "not-found" {
+        "WARN stack-backup.timer: not installed (optional; see scripts/stack-backup.timer)"
+            .to_string()
     } else {
         format!(
             "WARN stack-backup.timer: enabled={e} active={a} (enable with: systemctl --user enable --now stack-backup.timer)"
@@ -864,6 +867,9 @@ mod tests {
         assert!(unknown.starts_with("WARN stack-backup.timer:"));
         assert!(unknown.contains("enabled=unknown"));
         assert!(unknown.contains("active=unknown"));
+
+        let missing = format_backup_timer_status(Some("not-found"), Some("inactive"));
+        assert!(missing.starts_with("WARN stack-backup.timer: not installed"));
     }
 
     #[test]

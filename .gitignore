@@ -31,9 +31,5 @@ Thumbs.db
 *.swp
 *~
 
-# Added by cargo
-
-/target
-
 # Agentic files
 AGENTS.md
