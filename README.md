@@ -21,7 +21,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
   <img src="assets/demo.gif" alt="Makeshack Terminal Showcase" width="90%" />
 </div>
 
-## The Independence Rule
+## 👩🏻‍💻 The Independence Rule
 
 > **If Makeshack disappears tomorrow, your node keeps serving, backing up, and restoring with standard Linux tools.**
 
@@ -34,7 +34,7 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 
 ---
 
-## Quickstart
+## 🐇 Quickstart
 
 ### 1. Prepare the host (one-time)
 
@@ -77,7 +77,7 @@ makeshack eject                   # Hand everything back to plain Linux (zero re
 
 ---
 
-## CLI Reference
+## 📚 CLI Reference
 
 | Command | Description | Key Flags |
 | :--- | :--- | :--- |
@@ -102,7 +102,7 @@ Makeshack **never auto-deletes** stale units so running workloads and data stay 
 
 ---
 
-## Generalized `makeshack.toml` Schema
+## 📋 Generalized `makeshack.toml` Schema
 
 `v0.1.1` introduces `schema_version = "0.1.1"` for arbitrary multi-service stacks and static sites, while remaining backwards-compatible with the legacy `v0.1` manifest ([`makeshack.toml`](makeshack.toml)).
 
@@ -164,11 +164,11 @@ upstream = "api:3000"
 
 ---
 
-## Architecture
+## 🏗️ Architecture
 
 <div align="center">
   <img src="assets/architecture.jpg" alt="Makeshack Architecture" width="100%" />
-  
+
 **Zero bloat:** Pure Rust (`serde`, `serde_json`, `toml` only) — no C, OpenSSL, HTTP, or TLS crates.
 **Deterministic:** `BTreeMap`-ordered tables and fixture-tested output across `x86_64` and `aarch64`.
 
@@ -176,7 +176,7 @@ upstream = "api:3000"
 
 ---
 
-## Backups & Clean-Room Recovery
+## ❤️‍🩹 Backups & Clean-Room Recovery
 
 Backups are handled by standalone [`stack-backup.sh`](tests/fixtures/demo/bin/stack-backup.sh) + `stack-backup.timer` (`pg_dump`, content-addressed OCI image archive, gzipped volumes, Quadlets, `Caddyfile`, and secrets), encrypted with your `age` public key and uploaded via `rclone` to an Object Lock-capable bucket (Cloudflare R2 / Backblaze B2).
 
@@ -184,7 +184,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 ---
 
-## Verified Environments
+## 🎋 Verified Environments
 
 | Environment | Architecture | Podman | Status |
 | :--- | :--- | :--- | :--- |
@@ -209,6 +209,10 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 
 ---
 
-## License
+## 🪪 License
 
 [**MPL-2.0**](LICENSE)
+
+> Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code—just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
+
+<img src="https://media3.giphy.com/media/v1.Y2lkPTc5MGI3NjExanNvaXNyZW9lNG05NWwyYWVheHNwbHY3Mmx6bXBiOGNleTU3Z2cxdSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/137EaR4vAOCn1S/giphy.gif" alt="Makeshack Banner" width="100%" />
