@@ -41,8 +41,94 @@ struct PodmanHealth {
     status: String,
 }
 
-const USAGE: &str = "usage: makeshack <check|init [--template static-site|app|app-db|multi-app] [--dir <path>] [--site-dir <path>] [--force]|status [--config <path>] [--fixture <path>]|apply [--config <path>] [--systemd-dir <path>] [--stack-dir <path>] [--dry-run] [--force] [--no-reload]|eject [--systemd-dir <path>] [--stack-dir <path>] [--dry-run]|backup [--verbose|-v]|--help|--version>";
+const USAGE: &str = "\
+usage: makeshack <command> [options]
+
+commands:
+  check    Check host prerequisites and backup readiness
+  init     Scaffold makeshack.toml (and welcome page for static-site)
+  status   Show status of configured containers
+  apply    Render Quadlets and Caddyfile from makeshack.toml
+  eject    Remove `# managed-by: makeshack` headers with no restarts
+  backup   Trigger stack-backup.service
+
+options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Run `makeshack <command> --help` for command-specific options.";
+
+const USAGE_CHECK: &str = "\
+usage: makeshack check [options]
+
+Check host prerequisites and backup readiness.
+
+options:
+  -h, --help  Print help";
+
+const USAGE_INIT: &str = "\
+usage: makeshack init [options]
+
+Scaffold makeshack.toml (and index.html for static-site).
+
+options:
+      --template <name>   Template: static-site, app, app-db, multi-app
+      --dir <path>        Target directory for makeshack.toml
+      --site-dir <path>   Target directory for static-site index.html
+      --force             Overwrite existing files or symlinks
+  -h, --help              Print help";
+
+const USAGE_STATUS: &str = "\
+usage: makeshack status [options]
+
+Show status of containers from makeshack.toml (or all containers if absent).
+
+options:
+      --config <path>   Path to makeshack.toml
+      --fixture <path>  Read podman inspect JSON from a file
+  -h, --help            Print help";
+
+const USAGE_APPLY: &str = "\
+usage: makeshack apply [options]
+
+Render Quadlets and Caddyfile from makeshack.toml.
+
+options:
+      --config <path>       Path to makeshack.toml (default: makeshack.toml)
+      --systemd-dir <path>  Output directory for Quadlet units (disables reload)
+      --stack-dir <path>    Output directory for stack config files
+      --dry-run             Show planned changes without writing files
+      --force               Overwrite unmanaged files
+      --no-reload           Do not run systemctl --user daemon-reload
+  -h, --help                Print help";
+
+const USAGE_EJECT: &str = "\
+usage: makeshack eject [options]
+
+Remove `# managed-by: makeshack` headers with no container restarts.
+
+options:
+      --systemd-dir <path>  Directory containing Quadlet units
+      --stack-dir <path>    Directory containing stack config files
+      --dry-run             Show files that would be ejected without editing
+  -h, --help                Print help";
+
+const USAGE_BACKUP: &str = "\
+usage: makeshack backup [options]
+
+Trigger stack-backup.service (or ~/.local/bin/stack-backup.sh if not installed).
+
+options:
+  -v, --verbose  Stream journal output while backup runs
+  -h, --help     Print help";
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction<T> {
+    Run(T),
+    Help,
+}
 
 fn resolve_current_user() -> Option<String> {
     if let Some(user) = non_empty_env("USER") {
@@ -124,32 +210,75 @@ where
     }
 }
 
-fn parse_init_args<I>(mut args: I) -> Result<init::InitArgs, String>
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    }
+}
+
+fn flag_value<I>(args: &mut I, flag: &str, inline: Option<&str>) -> Result<PathBuf, String>
+where
+    I: Iterator<Item = String>,
+{
+    match inline {
+        Some(v) if !v.is_empty() => Ok(PathBuf::from(v)),
+        Some(_) => Err(format!("missing value for {flag}")),
+        None => next_flag_value(args, flag),
+    }
+}
+
+fn reject_unexpected_arg(cmd: &str, arg: &str) -> String {
+    if arg.starts_with('-') {
+        format!("unknown {cmd} flag: {arg}")
+    } else {
+        format!("unexpected positional argument '{arg}'")
+    }
+}
+
+fn parse_check_args<I>(mut args: I) -> Result<CliAction<()>, String>
+where
+    I: Iterator<Item = String>,
+{
+    if let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            other => return Err(reject_unexpected_arg("check", other)),
+        }
+    }
+    Ok(CliAction::Run(()))
+}
+
+fn parse_init_args<I>(mut args: I) -> Result<CliAction<init::InitArgs>, String>
 where
     I: Iterator<Item = String>,
 {
     let mut parsed = init::InitArgs::default();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--template" => {
-                let raw = next_flag_value(&mut args, "--template")?;
+        let (flag, inline) = split_flag(&arg);
+        match (flag, inline) {
+            ("-h" | "--help", None) => return Ok(CliAction::Help),
+            ("--template", val) => {
+                let raw = flag_value(&mut args, "--template", val)?;
                 let raw_str = raw
                     .to_str()
                     .ok_or_else(|| "template name must be valid UTF-8".to_string())?;
                 parsed.template = init::Template::parse(raw_str)?;
             }
-            "--dir" => parsed.dir = Some(next_flag_value(&mut args, "--dir")?),
-            "--site-dir" => parsed.site_dir = Some(next_flag_value(&mut args, "--site-dir")?),
-            "--force" => parsed.force = true,
-            other if other.starts_with('-') => return Err(format!("unknown init flag: {other}")),
-            other => {
+            ("--dir", val) => parsed.dir = Some(flag_value(&mut args, "--dir", val)?),
+            ("--site-dir", val) => {
+                parsed.site_dir = Some(flag_value(&mut args, "--site-dir", val)?)
+            }
+            ("--force", None) => parsed.force = true,
+            _ if arg.starts_with('-') => return Err(format!("unknown init flag: {arg}")),
+            _ => {
                 return Err(format!(
-                    "unexpected positional argument '{other}' (use --dir <path> instead)"
+                    "unexpected positional argument '{arg}' (use --dir <path> instead)"
                 ))
             }
         }
     }
-    Ok(parsed)
+    Ok(CliAction::Run(parsed))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -158,19 +287,21 @@ struct StatusArgs {
     fixture: Option<PathBuf>,
 }
 
-fn parse_status_args<I>(mut args: I) -> Result<StatusArgs, String>
+fn parse_status_args<I>(mut args: I) -> Result<CliAction<StatusArgs>, String>
 where
     I: Iterator<Item = String>,
 {
     let mut parsed = StatusArgs::default();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => parsed.config = Some(next_flag_value(&mut args, "--config")?),
-            "--fixture" => parsed.fixture = Some(next_flag_value(&mut args, "--fixture")?),
-            other => return Err(format!("unknown status flag: {other}")),
+        let (flag, inline) = split_flag(&arg);
+        match (flag, inline) {
+            ("-h" | "--help", None) => return Ok(CliAction::Help),
+            ("--config", val) => parsed.config = Some(flag_value(&mut args, "--config", val)?),
+            ("--fixture", val) => parsed.fixture = Some(flag_value(&mut args, "--fixture", val)?),
+            _ => return Err(reject_unexpected_arg("status", &arg)),
         }
     }
-    Ok(parsed)
+    Ok(CliAction::Run(parsed))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -183,7 +314,7 @@ struct ApplyArgs {
     reload: bool,
 }
 
-fn parse_apply_args<I>(mut args: I) -> Result<ApplyArgs, String>
+fn parse_apply_args<I>(mut args: I) -> Result<CliAction<ApplyArgs>, String>
 where
     I: Iterator<Item = String>,
 {
@@ -196,20 +327,24 @@ where
         reload: true,
     };
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => parsed.config = next_flag_value(&mut args, "--config")?,
-            "--systemd-dir" => {
-                parsed.systemd_dir = Some(next_flag_value(&mut args, "--systemd-dir")?);
+        let (flag, inline) = split_flag(&arg);
+        match (flag, inline) {
+            ("-h" | "--help", None) => return Ok(CliAction::Help),
+            ("--config", val) => parsed.config = flag_value(&mut args, "--config", val)?,
+            ("--systemd-dir", val) => {
+                parsed.systemd_dir = Some(flag_value(&mut args, "--systemd-dir", val)?);
                 parsed.reload = false;
             }
-            "--stack-dir" => parsed.stack_dir = Some(next_flag_value(&mut args, "--stack-dir")?),
-            "--dry-run" => parsed.dry_run = true,
-            "--force" => parsed.force = true,
-            "--no-reload" => parsed.reload = false,
-            other => return Err(format!("unknown apply flag: {other}")),
+            ("--stack-dir", val) => {
+                parsed.stack_dir = Some(flag_value(&mut args, "--stack-dir", val)?)
+            }
+            ("--dry-run", None) => parsed.dry_run = true,
+            ("--force", None) => parsed.force = true,
+            ("--no-reload", None) => parsed.reload = false,
+            _ => return Err(reject_unexpected_arg("apply", &arg)),
         }
     }
-    Ok(parsed)
+    Ok(CliAction::Run(parsed))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -219,22 +354,26 @@ struct EjectArgs {
     dry_run: bool,
 }
 
-fn parse_eject_args<I>(mut args: I) -> Result<EjectArgs, String>
+fn parse_eject_args<I>(mut args: I) -> Result<CliAction<EjectArgs>, String>
 where
     I: Iterator<Item = String>,
 {
     let mut parsed = EjectArgs::default();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--systemd-dir" => {
-                parsed.systemd_dir = Some(next_flag_value(&mut args, "--systemd-dir")?);
+        let (flag, inline) = split_flag(&arg);
+        match (flag, inline) {
+            ("-h" | "--help", None) => return Ok(CliAction::Help),
+            ("--systemd-dir", val) => {
+                parsed.systemd_dir = Some(flag_value(&mut args, "--systemd-dir", val)?);
             }
-            "--stack-dir" => parsed.stack_dir = Some(next_flag_value(&mut args, "--stack-dir")?),
-            "--dry-run" => parsed.dry_run = true,
-            other => return Err(format!("unknown eject flag: {other}")),
+            ("--stack-dir", val) => {
+                parsed.stack_dir = Some(flag_value(&mut args, "--stack-dir", val)?)
+            }
+            ("--dry-run", None) => parsed.dry_run = true,
+            _ => return Err(reject_unexpected_arg("eject", &arg)),
         }
     }
-    Ok(parsed)
+    Ok(CliAction::Run(parsed))
 }
 
 fn parse_containers_json(raw: &str) -> Result<Vec<PodmanContainer>, String> {
@@ -569,18 +708,19 @@ struct BackupArgs {
     verbose: bool,
 }
 
-fn parse_backup_args<I>(args: I) -> Result<BackupArgs, String>
+fn parse_backup_args<I>(args: I) -> Result<CliAction<BackupArgs>, String>
 where
     I: Iterator<Item = String>,
 {
     let mut parsed = BackupArgs::default();
     for arg in args {
         match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
             "--verbose" | "-v" => parsed.verbose = true,
-            other => return Err(format!("unknown backup flag: {other}")),
+            other => return Err(reject_unexpected_arg("backup", other)),
         }
     }
-    Ok(parsed)
+    Ok(CliAction::Run(parsed))
 }
 
 fn format_backup_progress(elapsed_secs: u64) -> String {
@@ -1151,12 +1291,26 @@ fn main() -> ExitCode {
             println!("makeshack {VERSION}");
             ExitCode::SUCCESS
         }
-        Some("check") => cmd_check(),
+        Some("check") => match parse_check_args(args) {
+            Ok(CliAction::Help) => {
+                println!("{USAGE_CHECK}");
+                ExitCode::SUCCESS
+            }
+            Ok(CliAction::Run(())) => cmd_check(),
+            Err(e) => {
+                eprintln!("error: {e}\n{USAGE_CHECK}");
+                ExitCode::from(2)
+            }
+        },
         Some("init") => {
             let parsed = match parse_init_args(args) {
-                Ok(p) => p,
+                Ok(CliAction::Help) => {
+                    println!("{USAGE_INIT}");
+                    return ExitCode::SUCCESS;
+                }
+                Ok(CliAction::Run(p)) => p,
                 Err(e) => {
-                    eprintln!("error: {e}\n{USAGE}");
+                    eprintln!("error: {e}\n{USAGE_INIT}");
                     return ExitCode::from(2);
                 }
             };
@@ -1177,17 +1331,25 @@ fn main() -> ExitCode {
             }
         }
         Some("status") => match parse_status_args(args) {
-            Ok(parsed) => cmd_status(parsed.config, parsed.fixture),
+            Ok(CliAction::Help) => {
+                println!("{USAGE_STATUS}");
+                ExitCode::SUCCESS
+            }
+            Ok(CliAction::Run(parsed)) => cmd_status(parsed.config, parsed.fixture),
             Err(e) => {
-                eprintln!("error: {e}\n{USAGE}");
+                eprintln!("error: {e}\n{USAGE_STATUS}");
                 ExitCode::from(2)
             }
         },
         Some("apply") => {
             let parsed = match parse_apply_args(args) {
-                Ok(p) => p,
+                Ok(CliAction::Help) => {
+                    println!("{USAGE_APPLY}");
+                    return ExitCode::SUCCESS;
+                }
+                Ok(CliAction::Run(p)) => p,
                 Err(e) => {
-                    eprintln!("error: {e}\n{USAGE}");
+                    eprintln!("error: {e}\n{USAGE_APPLY}");
                     return ExitCode::from(2);
                 }
             };
@@ -1218,9 +1380,13 @@ fn main() -> ExitCode {
         }
         Some("eject") => {
             let parsed = match parse_eject_args(args) {
-                Ok(p) => p,
+                Ok(CliAction::Help) => {
+                    println!("{USAGE_EJECT}");
+                    return ExitCode::SUCCESS;
+                }
+                Ok(CliAction::Run(p)) => p,
                 Err(e) => {
-                    eprintln!("error: {e}\n{USAGE}");
+                    eprintln!("error: {e}\n{USAGE_EJECT}");
                     return ExitCode::from(2);
                 }
             };
@@ -1243,9 +1409,13 @@ fn main() -> ExitCode {
             }
         }
         Some("backup") => match parse_backup_args(args) {
-            Ok(parsed) => cmd_backup(parsed.verbose),
+            Ok(CliAction::Help) => {
+                println!("{USAGE_BACKUP}");
+                ExitCode::SUCCESS
+            }
+            Ok(CliAction::Run(parsed)) => cmd_backup(parsed.verbose),
             Err(e) => {
-                eprintln!("error: {e}\n{USAGE}");
+                eprintln!("error: {e}\n{USAGE_BACKUP}");
                 ExitCode::from(2)
             }
         },
@@ -1418,7 +1588,7 @@ mod tests {
 
         assert_eq!(
             parse_init_args(to_args(&[]).into_iter()).unwrap(),
-            init::InitArgs::default()
+            CliAction::Run(init::InitArgs::default())
         );
         for (raw, expected) in [
             ("static-site", init::Template::StaticSite),
@@ -1426,11 +1596,15 @@ mod tests {
             ("app-db", init::Template::AppDb),
             ("multi-app", init::Template::MultiApp),
         ] {
-            let parsed = parse_init_args(to_args(&["--template", raw]).into_iter()).unwrap();
+            let CliAction::Run(parsed) =
+                parse_init_args(to_args(&["--template", raw]).into_iter()).unwrap()
+            else {
+                panic!("expected CliAction::Run");
+            };
             assert_eq!(parsed.template, expected);
         }
 
-        let parsed = parse_init_args(
+        let CliAction::Run(parsed) = parse_init_args(
             to_args(&[
                 "--template",
                 "app-db",
@@ -1442,7 +1616,9 @@ mod tests {
             ])
             .into_iter(),
         )
-        .unwrap();
+        .unwrap() else {
+            panic!("expected CliAction::Run");
+        };
         assert_eq!(parsed.template, init::Template::AppDb);
         assert_eq!(parsed.dir, Some(PathBuf::from("/tmp/node")));
         assert_eq!(parsed.site_dir, Some(PathBuf::from("/tmp/site")));
@@ -1483,10 +1659,12 @@ mod tests {
         let err_empty = parse_apply_args(to_args(&["--systemd-dir", ""]).into_iter()).unwrap_err();
         assert!(err_empty.contains("--systemd-dir"));
 
-        let parsed = parse_apply_args(
+        let CliAction::Run(parsed) = parse_apply_args(
             to_args(&["--systemd-dir", "/tmp/units", "--stack-dir", "/tmp/stack"]).into_iter(),
         )
-        .expect("explicit dirs should parse");
+        .expect("explicit dirs should parse") else {
+            panic!("expected CliAction::Run");
+        };
         assert_eq!(parsed.systemd_dir, Some(PathBuf::from("/tmp/units")));
         assert_eq!(parsed.stack_dir, Some(PathBuf::from("/tmp/stack")));
         assert!(!parsed.reload, "--systemd-dir must disable reload");
@@ -1580,15 +1758,15 @@ mod tests {
 
         assert_eq!(
             parse_backup_args(to_args(&[]).into_iter()).unwrap(),
-            BackupArgs { verbose: false }
+            CliAction::Run(BackupArgs { verbose: false })
         );
         assert_eq!(
             parse_backup_args(to_args(&["--verbose"]).into_iter()).unwrap(),
-            BackupArgs { verbose: true }
+            CliAction::Run(BackupArgs { verbose: true })
         );
         assert_eq!(
             parse_backup_args(to_args(&["-v"]).into_iter()).unwrap(),
-            BackupArgs { verbose: true }
+            CliAction::Run(BackupArgs { verbose: true })
         );
         let err = parse_backup_args(to_args(&["--bogus"]).into_iter()).unwrap_err();
         assert!(err.contains("--bogus"));
@@ -1641,6 +1819,140 @@ mod tests {
             missing_hint,
             "Hint: inspect logs with journalctl --user -u api.service -n 50 --no-pager"
         );
+    }
+
+    #[test]
+    fn parsers_support_help_and_equals_syntax_and_distinguish_positionals() {
+        let to_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        for flag in ["-h", "--help"] {
+            assert_eq!(
+                parse_check_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+            assert_eq!(
+                parse_init_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+            assert_eq!(
+                parse_status_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+            assert_eq!(
+                parse_apply_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+            assert_eq!(
+                parse_eject_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+            assert_eq!(
+                parse_backup_args(to_args(&[flag]).into_iter()).unwrap(),
+                CliAction::Help
+            );
+        }
+
+        // --flag=value across init, status, apply, eject
+        let CliAction::Run(init_p) = parse_init_args(
+            to_args(&[
+                "--template=app-db",
+                "--dir=/tmp/a=b",
+                "--site-dir=/tmp/site",
+            ])
+            .into_iter(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(init_p.template, init::Template::AppDb);
+        assert_eq!(init_p.dir, Some(PathBuf::from("/tmp/a=b")));
+        assert_eq!(init_p.site_dir, Some(PathBuf::from("/tmp/site")));
+
+        let CliAction::Run(status_p) = parse_status_args(
+            to_args(&["--config=path/to/makeshack.toml", "--fixture=fix.json"]).into_iter(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            status_p.config,
+            Some(PathBuf::from("path/to/makeshack.toml"))
+        );
+        assert_eq!(status_p.fixture, Some(PathBuf::from("fix.json")));
+
+        let CliAction::Run(apply_p) = parse_apply_args(
+            to_args(&[
+                "--config=alt.toml",
+                "--systemd-dir=/tmp/sd",
+                "--stack-dir=/tmp/st",
+            ])
+            .into_iter(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(apply_p.config, PathBuf::from("alt.toml"));
+        assert_eq!(apply_p.systemd_dir, Some(PathBuf::from("/tmp/sd")));
+        assert_eq!(apply_p.stack_dir, Some(PathBuf::from("/tmp/st")));
+        assert!(!apply_p.reload);
+
+        let CliAction::Run(eject_p) = parse_eject_args(
+            to_args(&["--systemd-dir=/tmp/sd", "--stack-dir=/tmp/st"]).into_iter(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(eject_p.systemd_dir, Some(PathBuf::from("/tmp/sd")));
+        assert_eq!(eject_p.stack_dir, Some(PathBuf::from("/tmp/st")));
+
+        // Empty --flag= rejected
+        assert!(parse_status_args(to_args(&["--config="]).into_iter())
+            .unwrap_err()
+            .contains("missing value for --config"));
+        assert!(parse_apply_args(to_args(&["--systemd-dir="]).into_iter())
+            .unwrap_err()
+            .contains("missing value for --systemd-dir"));
+
+        // Boolean flags reject =value
+        assert!(parse_apply_args(to_args(&["--dry-run=yes"]).into_iter())
+            .unwrap_err()
+            .contains("unknown apply flag: --dry-run=yes"));
+        assert!(parse_backup_args(to_args(&["--verbose=1"]).into_iter())
+            .unwrap_err()
+            .contains("unknown backup flag: --verbose=1"));
+
+        // Positional args distinguished from unknown flags
+        for (err, expected) in [
+            (
+                parse_check_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+            (
+                parse_init_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+            (
+                parse_status_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+            (
+                parse_apply_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+            (
+                parse_eject_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+            (
+                parse_backup_args(to_args(&["foo"]).into_iter()).unwrap_err(),
+                "unexpected positional argument 'foo'",
+            ),
+        ] {
+            assert!(err.contains(expected), "expected '{expected}' in '{err}'");
+        }
+        assert!(parse_status_args(to_args(&["--nope"]).into_iter())
+            .unwrap_err()
+            .contains("unknown status flag: --nope"));
     }
 
     #[test]
