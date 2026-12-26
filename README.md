@@ -118,6 +118,8 @@ Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>
 | `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
 | `makeshack backup` | Triggers `systemctl --user start stack-backup.service` with live elapsed progress and inline journal tail on error. With `--verbose`, streams step summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager` while raw command logs remain in `~/.cache/stack/stack-backup.log` (falls back to `~/.local/bin/stack-backup.sh` with `MAKESHACK_VERBOSE=1` when the unit is not installed). | `--verbose`, `-v` |
 
+> **Options & exit codes:** Top-level `-h`/`--help` and `-V`/`--version` are supported. `init`, `status`, `apply`, and `eject` accept inline `--flag=value` syntax. Unlike `apply`, `eject` accepts `--systemd-dir` or `--stack-dir` independently. General exit codes: `0` success, `1` runtime/check failure, `2` usage/parse/status-probe error.
+>
 > **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`).
 
 <details>

@@ -59,7 +59,7 @@ Note that the generated `caddy.container` always mounts `%h/.config/stack/Caddyf
 ### `makeshack check` warns on backups, never fails
 Missing `backup.pub`, `rclone.conf`, `backup.env`, or an inactive `stack-backup.timer` emit `WARN` rather than `FAIL`, so fresh hosts without backups configured still pass core runtime checks.
 
-### `makeshack apply` ignores `services.caddy` with top-level `[caddy]`
+### `makeshack apply` rejects `services.caddy` with top-level `[caddy]`
 Both target `caddy.container`, so defining `[services.caddy]` (or `container_name = "caddy"`) alongside top-level `[caddy]` is rejected as an error.
 
 ## Backups & object storage
@@ -77,4 +77,4 @@ Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack accou
 Content-addressed OCI archives live under `images/` and are referenced by SHA-256 from `manifest.txt` inside `backups/stack-*.tar.age`. Expiring `images/` breaks restores of older backups.
 
 ### Demo templates are hardcoded
-`scripts/stack-backup.{sh,service,timer}` and `scripts/stack-restore.sh` target the demo Rails stack (`postgres`, `app`, `app_production`, `storage`, `postgres.env`, `rails.env`, `demo-rails.oci.tar`). Customize them before deploying or restoring a custom stack.
+`scripts/stack-backup.{sh,service,timer}` and `scripts/stack-restore.sh` target the demo Rails stack (`postgres`, `rails`, `caddy`, PostgreSQL user `app`, database `app_production`, volume `storage`, `postgres.env`, `rails.env`, `demo-rails.oci.tar`). Customize them before deploying or restoring a custom stack.
