@@ -310,6 +310,56 @@ for map_file in /etc/subuid /etc/subgid; do
   fi
 done
 
+check_rootless_netns() {
+  local netns_out="" netns_rc=0
+  local -a netns_env=("HOME=${TARGET_HOME}" "USER=${TARGET_USER}" "LOGNAME=${TARGET_USER}")
+  if [[ -d "/run/user/${TARGET_UID}" ]]; then
+    netns_env+=("XDG_RUNTIME_DIR=/run/user/${TARGET_UID}")
+  fi
+
+  if [[ "$(id -un)" == "$TARGET_USER" ]]; then
+    set +e
+    netns_out="$(podman unshare --rootless-netns true 2>&1)"
+    netns_rc=$?
+    set -e
+  elif [[ $EUID -eq 0 ]]; then
+    if command -v runuser >/dev/null 2>&1; then
+      set +e
+      netns_out="$(cd / && runuser -u "$TARGET_USER" -- env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
+      netns_rc=$?
+      set -e
+    elif command -v sudo >/dev/null 2>&1; then
+      set +e
+      netns_out="$(cd / && sudo -H -u "$TARGET_USER" env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
+      netns_rc=$?
+      set -e
+    else
+      warn "skipping rootless netns canary for ${TARGET_USER} (neither runuser nor sudo found)"
+      return
+    fi
+  else
+    warn "skipping rootless netns canary for ${TARGET_USER} (run as ${TARGET_USER} or root to test)"
+    return
+  fi
+
+  if (( netns_rc == 0 )); then
+    print_ok "netns: podman unshare --rootless-netns passed"
+  elif [[ "$netns_out" == *"kill network process: permission denied"* ]]; then
+    print_fail "netns: ${netns_out}"
+    print_fail "netns hint: /etc/apparmor.d/usr.bin.pasta is likely missing 'signal (receive) peer=podman,'."
+    print_fail "netns hint: add it inside the pasta profile block (Ubuntu 26.04.1 has no local/usr.bin.pasta include), then run: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"
+    print_fail "netns hint: see docs/quirks.md for details."
+    FAILED=true
+  else
+    print_fail "netns: ${netns_out:-podman unshare --rootless-netns true failed (exit ${netns_rc})} (check AppArmor userns profile or kernel support)"
+    FAILED=true
+  fi
+}
+
+if command -v podman >/dev/null 2>&1 && command -v pasta >/dev/null 2>&1; then
+  check_rootless_netns
+fi
+
 if [[ -r /proc/sys/net/ipv4/ip_unprivileged_port_start ]]; then
   port_start="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
   if (( port_start <= 80 )); then
@@ -332,10 +382,18 @@ if [[ "$FAILED" == true ]]; then
   exit 1
 fi
 
-if [[ -x ./scripts/install.sh ]]; then
-  NEXT_CMD="./scripts/install.sh && makeshack check"
+if [[ -n "${MAKESHACK_INSTALL_DIR:-}" ]]; then
+  printf -v CHECK_BIN '%q' "${MAKESHACK_INSTALL_DIR%/}/makeshack"
 else
-  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash && makeshack check"
+  # Printed literally as a copy-paste hint (do not expand ~ when run via sudo).
+  # shellcheck disable=SC2088
+  CHECK_BIN="~/.local/bin/makeshack"
+fi
+
+if [[ -x ./scripts/install.sh ]]; then
+  NEXT_CMD="./scripts/install.sh && ${CHECK_BIN} check"
+else
+  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash && ${CHECK_BIN} check"
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then

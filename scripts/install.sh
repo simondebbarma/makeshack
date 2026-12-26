@@ -8,7 +8,7 @@
 #
 # Usage:
 #   ./scripts/install.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.8 ./scripts/install.sh
+#   MAKESHACK_VERSION=v0.1.10 ./scripts/install.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -22,7 +22,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>    Release tag to install (e.g. v0.1.8; default: latest)
+  --version <tag>    Release tag to install (e.g. v0.1.10; default: latest)
   -h, --help         Show this help
 
 Environment variables:
@@ -165,8 +165,9 @@ case ":${PATH}:" in
     ;;
   *)
     warn "${INSTALL_DIR} is not on your PATH."
-    printf '  Add it with: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
-    printf '  Then run:    makeshack check && makeshack init\n'
+    printf '  Add it for this shell: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
+    printf '  To persist, add that line to ~/.bashrc (or log out and back in on Ubuntu/Debian once ~/.local/bin exists).\n'
+    printf '  Then run:              makeshack check && makeshack init\n'
     ;;
 esac
 printf '  Optional: configure offsite backups with scripts/setup-backup.sh (see GitHub Releases).\n'

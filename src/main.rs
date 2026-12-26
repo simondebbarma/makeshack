@@ -429,6 +429,17 @@ fn format_check_summary(failed_count: usize, warn_count: usize) -> String {
     }
 }
 
+fn format_netns_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.contains("kill network process: permission denied") {
+        format!(
+            "{trimmed}\n  hint: AppArmor profile /etc/apparmor.d/usr.bin.pasta is likely missing `signal (receive) peer=podman,`.\n  Add it inside the pasta profile block, then run: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta\n  See docs/quirks.md (note: Ubuntu 26.04.1 has no local/usr.bin.pasta include)."
+        )
+    } else {
+        format!("{trimmed} (check AppArmor userns profile or kernel support)")
+    }
+}
+
 fn cmd_check() -> ExitCode {
     let style = Style::stdout();
     let mut failed_count = 0usize;
@@ -490,14 +501,8 @@ fn cmd_check() -> ExitCode {
             );
         }
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            println!(
-                "{}",
-                style.fail(
-                    "netns:",
-                    &format!("{err} (check AppArmor userns profile or kernel support)")
-                )
-            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            println!("{}", style.fail("netns:", &format_netns_error(&err)));
             failed_count += 1;
         }
         Err(e) => {
@@ -1003,34 +1008,44 @@ fn format_status_hint(
     unit_map: &std::collections::BTreeMap<String, String>,
     style: &Style,
 ) -> Option<String> {
-    let first = containers
-        .iter()
-        .find_map(|c| {
-            let name = c.name.trim_start_matches('/');
-            let status_raw = if c.state.status.is_empty() {
-                "unknown"
-            } else {
-                c.state.status.as_str()
-            };
-            let health_raw = c
-                .state
-                .health
-                .as_ref()
-                .map(|h| h.status.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("none");
-            if status_raw != "running" || health_raw == "unhealthy" {
-                Some(name)
-            } else {
-                None
-            }
-        })
-        .or_else(|| missing.first().map(String::as_str))?;
-    let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
-    Some(format!(
-        "{} inspect logs with journalctl --user -u {unit}.service -n 50 --no-pager",
-        style.dim("Hint:")
-    ))
+    let failing = containers.iter().find_map(|c| {
+        let name = c.name.trim_start_matches('/');
+        let status_raw = if c.state.status.is_empty() {
+            "unknown"
+        } else {
+            c.state.status.as_str()
+        };
+        let health_raw = c
+            .state
+            .health
+            .as_ref()
+            .map(|h| h.status.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        if status_raw != "running" || health_raw == "unhealthy" {
+            Some(name)
+        } else {
+            None
+        }
+    });
+
+    if let Some(first) = failing {
+        let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
+        return Some(format!(
+            "{} inspect logs with journalctl --user -u {unit}.service -n 50 --no-pager",
+            style.dim("Hint:")
+        ));
+    }
+
+    if let Some(first) = missing.first().map(String::as_str) {
+        let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
+        return Some(format!(
+            "{} start the service with systemctl --user start {unit}.service (if it fails, check journalctl --user -u {unit}.service -n 50 --no-pager)",
+            style.dim("Hint:")
+        ));
+    }
+
+    None
 }
 
 fn print_status_table(
@@ -1516,6 +1531,24 @@ mod tests {
     }
 
     #[test]
+    fn formats_netns_error_with_targeted_pasta_hint_and_fallback() {
+        let pasta_err = "Error: rootless netns: cleanup: 1 error occurred: * rootless netns: kill network process: permission denied\n";
+        let formatted = format_netns_error(pasta_err);
+        assert!(formatted.contains("kill network process: permission denied"));
+        assert!(formatted.contains("/etc/apparmor.d/usr.bin.pasta"));
+        assert!(formatted.contains("signal (receive) peer=podman,"));
+        assert!(formatted.contains("sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"));
+        assert!(formatted.contains("docs/quirks.md"));
+
+        let generic_err = "Error: cannot clone: Operation not permitted\n";
+        let fallback = format_netns_error(generic_err);
+        assert_eq!(
+            fallback,
+            "Error: cannot clone: Operation not permitted (check AppArmor userns profile or kernel support)"
+        );
+    }
+
+    #[test]
     fn checks_backup_readiness_files_ok_and_warn() {
         let dir = env::temp_dir().join(format!("makeshack-backup-check-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1817,8 +1850,41 @@ mod tests {
             .expect("missing container should produce hint");
         assert_eq!(
             missing_hint,
+            "Hint: start the service with systemctl --user start api.service (if it fails, check journalctl --user -u api.service -n 50 --no-pager)"
+        );
+
+        let unhealthy = vec![PodmanContainer {
+            id: "cafebabe5678".to_string(),
+            name: "/my-backend".to_string(),
+            image_name: "docker.io/library/alpine:latest".to_string(),
+            state: PodmanState {
+                status: "running".to_string(),
+                running: true,
+                health: Some(PodmanHealth {
+                    status: "unhealthy".to_string(),
+                }),
+            },
+        }];
+        let unhealthy_hint = format_status_hint(&unhealthy, &[], &unit_map, &plain)
+            .expect("unhealthy container should produce hint");
+        assert_eq!(
+            unhealthy_hint,
             "Hint: inspect logs with journalctl --user -u api.service -n 50 --no-pager"
         );
+
+        let healthy = vec![PodmanContainer {
+            id: "0123456789ab".to_string(),
+            name: "/my-backend".to_string(),
+            image_name: "docker.io/library/alpine:latest".to_string(),
+            state: PodmanState {
+                status: "running".to_string(),
+                running: true,
+                health: Some(PodmanHealth {
+                    status: "healthy".to_string(),
+                }),
+            },
+        }];
+        assert_eq!(format_status_hint(&healthy, &[], &unit_map, &plain), None);
     }
 
     #[test]

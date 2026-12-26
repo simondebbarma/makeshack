@@ -41,7 +41,7 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it before running:
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.8 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.10 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -58,7 +58,7 @@ Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` rep
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash
 ```
 
 <details>
@@ -95,7 +95,7 @@ Open `https://localhost:8443` (or check with `curl -kfsS https://localhost:8443`
 * **Offsite backups:** `setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.8 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.10 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -229,7 +229,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 | :--- | :--- | :--- | :--- |
 | Ubuntu 26.04 (WSL2) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, `eject`, `backup`, `install.sh`) |
 | Raspberry Pi 4 (Debian 13 / Trixie) | `aarch64` | `5.4.2` | Verified (`check`, `apply`, `eject`, `install.sh`) |
-| Ubuntu 26.04 VPS (HTTPS + AppArmor) | `x86_64` | `5.x` | Pending final field check |
+| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, multi-container reverse proxy, internal TLS, zero-restart `eject`, post-eject `restart` & reboot auto-start via `linger`; requires `usr.bin.pasta` AppArmor fix — see [quirks](docs/quirks.md#apparmor--rootless-user-namespaces)); public `:80`/`:443` ACME pending; offsite backups/restore deferred to `v0.2.0` |
 
 <details>
 <summary>Repository layout</summary>
