@@ -326,7 +326,7 @@ fi
 if [[ -x ./scripts/install.sh ]]; then
   NEXT_CMD="./scripts/install.sh && makeshack check"
 else
-  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.7/scripts/install.sh | MAKESHACK_VERSION=v0.1.7 bash && makeshack check"
+  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash && makeshack check"
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then
