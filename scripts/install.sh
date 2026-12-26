@@ -165,8 +165,9 @@ case ":${PATH}:" in
     ;;
   *)
     warn "${INSTALL_DIR} is not on your PATH."
-    printf '  Add it with: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
-    printf '  Then run:    makeshack check && makeshack init\n'
+    printf '  Add it for this shell: export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
+    printf '  To persist, add that line to ~/.bashrc (or log out and back in on Ubuntu/Debian once ~/.local/bin exists).\n'
+    printf '  Then run:              makeshack check && makeshack init\n'
     ;;
 esac
 printf '  Optional: configure offsite backups with scripts/setup-backup.sh (see GitHub Releases).\n'
