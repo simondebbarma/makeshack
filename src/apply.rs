@@ -38,14 +38,18 @@ pub struct VolumeConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedDependency {
+    pub service: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum DependencySpec {
     Simple(String),
-    Detailed {
-        service: String,
-        #[serde(default = "default_true")]
-        required: bool,
-    },
+    Detailed(DetailedDependency),
 }
 
 fn default_true() -> bool {
@@ -56,14 +60,14 @@ impl DependencySpec {
     fn service(&self) -> &str {
         match self {
             DependencySpec::Simple(s) => s,
-            DependencySpec::Detailed { service, .. } => service,
+            DependencySpec::Detailed(d) => &d.service,
         }
     }
 
     fn required(&self) -> bool {
         match self {
             DependencySpec::Simple(_) => true,
-            DependencySpec::Detailed { required, .. } => *required,
+            DependencySpec::Detailed(d) => d.required,
         }
     }
 }
@@ -839,7 +843,10 @@ fn format_systemd_env(key: &str, value: &str) -> String {
 
 fn render_service(svc: &ServiceIr) -> String {
     let mut out = String::new();
-    out.push_str(&format!("[Unit]\nDescription={}\n", svc.description));
+    out.push_str(&format!(
+        "[Unit]\nDescription={}\n",
+        svc.description.replace('%', "%%")
+    ));
     for dep in &svc.depends_on {
         out.push_str(&format!("After={}.service\n", dep.service));
         if dep.required {
@@ -886,10 +893,10 @@ fn render_service(svc: &ServiceIr) -> String {
         out.push_str(&format!("AddDevice={dev}\n"));
     }
     if let Some(args) = &svc.podman_args {
-        out.push_str(&format!("PodmanArgs={args}\n"));
+        out.push_str(&format!("PodmanArgs={}\n", args.replace('%', "%%")));
     }
     if let Some(hc) = &svc.healthcheck {
-        out.push_str(&format!("HealthCmd={}\n", hc.cmd));
+        out.push_str(&format!("HealthCmd={}\n", hc.cmd.replace('%', "%%")));
         if let Some(interval) = &hc.interval {
             out.push_str(&format!("HealthInterval={interval}\n"));
         }
@@ -2219,6 +2226,45 @@ SPACED = "hello world"
             .content
             .contains("Environment=\"SPACED=hello world\"\n"));
         assert!(unit.content.contains("Exec=printf '%%s' ok\n"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_detailed_depends_on() {
+        let raw = r#"
+[services.db]
+image = "docker.io/library/postgres:17-alpine"
+
+[services.app]
+image = "alpine"
+depends_on = [{ service = "db", requried = true }]
+"#;
+        let err = parse_stack(raw).unwrap_err();
+        assert!(err.contains("depends_on"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn escapes_systemd_percent_in_description_podman_args_and_healthcmd() {
+        let raw = r#"
+[services.app]
+description = "App 100% ready"
+image = "alpine"
+podman_args = "--log-opt tag={{.Name}}-100%s"
+
+[services.app.healthcheck]
+cmd = "date +%s"
+"#;
+        let ir = parse_stack(raw).expect("service with % in unit fields should parse");
+        let rendered = render_all(&ir);
+        let unit = rendered
+            .iter()
+            .find(|f| f.filename == "app.container")
+            .expect("app.container should be rendered");
+
+        assert!(unit.content.contains("Description=App 100%% ready\n"));
+        assert!(unit
+            .content
+            .contains("PodmanArgs=--log-opt tag={{.Name}}-100%%s\n"));
+        assert!(unit.content.contains("HealthCmd=date +%%s\n"));
     }
 
     #[test]
