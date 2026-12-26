@@ -276,13 +276,20 @@ step_restore_db_and_volume() {
   gzip -dc "$WORK/storage.tar.gz" | podman volume import storage - && \
   systemctl --user start postgres.service || return $?
 
+  local ready=false
   for _ in $(seq 1 30); do
-    if podman exec postgres pg_isready -U app -d app_production >/dev/null 2>&1; then
+    if podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null 2>&1 \
+      && podman exec postgres psql -h 127.0.0.1 -U app -d app_production -c 'SELECT 1' >/dev/null 2>&1; then
+      ready=true
       break
     fi
     sleep 1
   done
-  podman exec postgres pg_isready -U app -d app_production >/dev/null || return $?
+  if [[ "$ready" != true ]]; then
+    podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null || return $?
+    podman exec postgres psql -h 127.0.0.1 -U app -d app_production -c 'SELECT 1' >/dev/null || return $?
+    return 1
+  fi
 
   gunzip -c "$WORK/db.sql.gz" \
     | podman exec -i postgres psql -v ON_ERROR_STOP=1 -U app -d app_production >/dev/null
