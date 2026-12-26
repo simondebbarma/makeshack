@@ -2,6 +2,7 @@ use crate::ui::Style;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -226,6 +227,35 @@ impl StackIr {
         }
         names
     }
+
+    pub fn container_to_service_map(&self) -> BTreeMap<String, String> {
+        let mut map: BTreeMap<String, String> = self
+            .services
+            .iter()
+            .map(|(key, svc)| (svc.container_name.clone(), key.clone()))
+            .collect();
+        if self.caddy.is_some() {
+            map.insert("caddy".to_string(), "caddy".to_string());
+        }
+        map
+    }
+}
+
+pub fn has_managed_header(path: &Path) -> Result<bool, String> {
+    let header = MANAGED_HEADER.as_bytes();
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut buf = [0u8; MANAGED_HEADER.len()];
+    let mut read = 0;
+    while read < header.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        }
+    }
+    Ok(buf == header)
 }
 
 fn validate_single_line(field: &str, value: &str) -> Result<(), String> {
@@ -1048,10 +1078,8 @@ pub fn find_stale_managed_units(
         if expected.contains(name) || is_temp_file_name(name) {
             continue;
         }
-        if let Ok(bytes) = fs::read(&path) {
-            if bytes.starts_with(MANAGED_HEADER.as_bytes()) {
-                stale.push(path);
-            }
+        if has_managed_header(&path).unwrap_or(false) {
+            stale.push(path);
         }
     }
 
@@ -1098,9 +1126,13 @@ pub fn run_apply(
                     }
                     continue;
                 }
-                let existing = fs::read(&dest)
-                    .map_err(|e| format!("failed to read existing {}: {e}", dest.display()))?;
-                if !existing.starts_with(MANAGED_HEADER.as_bytes()) && !force {
+                if !meta.file_type().is_file() {
+                    return Err(format!(
+                        "refusing to overwrite non-regular file {}",
+                        dest.display()
+                    ));
+                }
+                if !has_managed_header(&dest)? && !force {
                     return Err(format!(
                         "refusing to overwrite unmanaged file {} (pass --force to adopt it)",
                         dest.display()
@@ -1869,5 +1901,44 @@ upstream = "app:8080"
         assert!(caddy_unit.content.contains("Network=api.network"));
         assert!(caddy_unit.content.contains("After=api.service"));
         assert!(caddy_unit.content.contains("After=blog.service"));
+    }
+
+    #[test]
+    fn has_managed_header_checks_prefix_on_managed_and_unmanaged_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "makeshack-header-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let managed = dir.join("managed.container");
+        fs::write(
+            &managed,
+            format!("{MANAGED_HEADER}[Container]\nImage=alpine\n"),
+        )
+        .unwrap();
+        assert!(has_managed_header(&managed).unwrap());
+
+        let short = dir.join("short.txt");
+        fs::write(&short, "short").unwrap();
+        assert!(!has_managed_header(&short).unwrap());
+
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, "").unwrap();
+        assert!(!has_managed_header(&empty).unwrap());
+
+        let no_newline = dir.join("no_newline.txt");
+        fs::write(&no_newline, "# managed-by: makeshack ").unwrap();
+        assert!(!has_managed_header(&no_newline).unwrap());
+
+        let unmanaged_large = dir.join("unmanaged_large.bin");
+        fs::write(&unmanaged_large, vec![b'x'; 65 * 1024]).unwrap();
+        assert!(!has_managed_header(&unmanaged_large).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

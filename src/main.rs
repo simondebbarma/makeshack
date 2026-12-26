@@ -478,9 +478,11 @@ fn cmd_check() -> ExitCode {
     }
 
     let enabled_out = Command::new("systemctl")
+        .env("LC_ALL", "C")
         .args(["--user", "is-enabled", "stack-backup.timer"])
         .output();
     let active_out = Command::new("systemctl")
+        .env("LC_ALL", "C")
         .args(["--user", "is-active", "stack-backup.timer"])
         .output();
     let enabled_str = enabled_out
@@ -549,7 +551,11 @@ fn is_unit_not_found(stderr: &str) -> bool {
 }
 
 fn format_backup_failure(stderr: &str) -> String {
-    let hint = "run: journalctl --user -u stack-backup.service -n 50 --no-pager";
+    let hint = if is_unit_not_found(stderr) {
+        "stack-backup.service is not installed; set up backup units or install ~/.local/bin/stack-backup.sh (see README backup setup)"
+    } else {
+        "run: journalctl --user -u stack-backup.service -n 50 --no-pager"
+    };
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
         format!("stack-backup.service failed ({hint})")
@@ -654,6 +660,7 @@ fn cmd_backup(verbose: bool) -> ExitCode {
     };
 
     let mut child = match Command::new("systemctl")
+        .env("LC_ALL", "C")
         .args(["--user", "start", "stack-backup.service"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -822,12 +829,19 @@ fn format_status_lines(containers: &[PodmanContainer], missing: &[String]) -> Ve
     lines
 }
 
-fn load_container_names_from_config(path: &std::path::Path) -> Result<Vec<String>, String> {
+type StatusConfig = (Vec<String>, std::collections::BTreeMap<String, String>);
+
+fn load_status_config(path: &std::path::Path) -> Result<StatusConfig, String> {
     let raw =
         fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let ir =
         apply::parse_stack(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-    Ok(ir.container_names())
+    Ok((ir.container_names(), ir.container_to_service_map()))
+}
+
+#[cfg(test)]
+fn load_container_names_from_config(path: &std::path::Path) -> Result<Vec<String>, String> {
+    load_status_config(path).map(|(names, _)| names)
 }
 
 fn filter_containers_by_name(
@@ -843,10 +857,54 @@ fn filter_containers_by_name(
         .collect()
 }
 
-fn print_status_table(containers: &[PodmanContainer], missing: &[String], style: &Style) {
+fn format_status_hint(
+    containers: &[PodmanContainer],
+    missing: &[String],
+    unit_map: &std::collections::BTreeMap<String, String>,
+    style: &Style,
+) -> Option<String> {
+    let first = containers
+        .iter()
+        .find_map(|c| {
+            let name = c.name.trim_start_matches('/');
+            let status_raw = if c.state.status.is_empty() {
+                "unknown"
+            } else {
+                c.state.status.as_str()
+            };
+            let health_raw = c
+                .state
+                .health
+                .as_ref()
+                .map(|h| h.status.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            if status_raw != "running" || health_raw == "unhealthy" {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .or_else(|| missing.first().map(String::as_str))?;
+    let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
+    Some(format!(
+        "{} inspect logs with journalctl --user -u {unit}.service -n 50 --no-pager",
+        style.dim("Hint:")
+    ))
+}
+
+fn print_status_table(
+    containers: &[PodmanContainer],
+    missing: &[String],
+    unit_map: &std::collections::BTreeMap<String, String>,
+    style: &Style,
+) {
     if !style.is_fancy() {
         for line in format_status_lines(containers, missing) {
             println!("{line}");
+        }
+        if let Some(hint) = format_status_hint(containers, missing, unit_map, style) {
+            println!("\n{hint}");
         }
         return;
     }
@@ -892,7 +950,6 @@ fn print_status_table(containers: &[PodmanContainer], missing: &[String], style:
     );
     println!("{}", style.dim(&header));
 
-    let mut problem_units: Vec<String> = Vec::new();
     for c in containers {
         let name = c.name.trim_start_matches('/');
         let status_raw = if c.state.status.is_empty() {
@@ -923,10 +980,6 @@ fn print_status_table(containers: &[PodmanContainer], missing: &[String], style:
             _ => style.red(&health_padded),
         };
 
-        if status_raw != "running" || health_raw == "unhealthy" {
-            problem_units.push(name.to_string());
-        }
-
         println!(
             "{name:<svc_w$}  {status_styled}  {health_styled}  {:<image_w$}  {}",
             c.image_name,
@@ -935,7 +988,6 @@ fn print_status_table(containers: &[PodmanContainer], missing: &[String], style:
     }
 
     for name in missing {
-        problem_units.push(name.clone());
         let status_styled = style.red(&format!("{:<status_w$}", "missing"));
         let health_styled = style.dim(&format!("{:<health_w$}", "-"));
         println!(
@@ -944,19 +996,16 @@ fn print_status_table(containers: &[PodmanContainer], missing: &[String], style:
         );
     }
 
-    if let Some(first) = problem_units.first() {
-        println!(
-            "\n{} inspect logs with journalctl --user -u {first}.service -n 50 --no-pager",
-            style.dim("Hint:")
-        );
+    if let Some(hint) = format_status_hint(containers, missing, unit_map, style) {
+        println!("\n{hint}");
     }
 }
 
 fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
     let style = Style::stdout();
-    let configured_names = match &config {
-        Some(path) => match load_container_names_from_config(path) {
-            Ok(names) => Some(names),
+    let (configured_names, unit_map) = match &config {
+        Some(path) => match load_status_config(path) {
+            Ok((names, map)) => (Some(names), map),
             Err(e) => {
                 eprintln!("error: {e}");
                 return ExitCode::from(2);
@@ -965,15 +1014,15 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
         None => {
             let default_cfg = PathBuf::from("makeshack.toml");
             if fixture.is_none() && default_cfg.exists() {
-                match load_container_names_from_config(&default_cfg) {
-                    Ok(names) => Some(names),
+                match load_status_config(&default_cfg) {
+                    Ok((names, map)) => (Some(names), map),
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::from(2);
                     }
                 }
             } else {
-                None
+                (None, std::collections::BTreeMap::new())
             }
         }
     };
@@ -1039,7 +1088,7 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
                 if missing_names.is_empty() {
                     println!("No containers found");
                 } else {
-                    print_status_table(&[], &missing_names, &style);
+                    print_status_table(&[], &missing_names, &unit_map, &style);
                 }
                 return ExitCode::SUCCESS;
             }
@@ -1086,7 +1135,7 @@ fn cmd_status(config: Option<PathBuf>, fixture: Option<PathBuf>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    print_status_table(&containers, &missing_names, &style);
+    print_status_table(&containers, &missing_names, &unit_map, &style);
 
     ExitCode::SUCCESS
 }
@@ -1551,6 +1600,70 @@ mod tests {
         assert_eq!(
             format_backup_progress(72),
             "Running stack-backup.service... 1m 12s"
+        );
+    }
+
+    #[test]
+    fn status_hint_resolves_custom_container_name_and_emits_plain() {
+        let mut unit_map = std::collections::BTreeMap::new();
+        unit_map.insert("my-backend".to_string(), "api".to_string());
+
+        let containers = vec![PodmanContainer {
+            id: "deadbeef1234".to_string(),
+            name: "/my-backend".to_string(),
+            image_name: "docker.io/library/alpine:latest".to_string(),
+            state: PodmanState {
+                status: "exited".to_string(),
+                running: false,
+                health: None,
+            },
+        }];
+
+        let plain = Style::plain();
+        let hint = format_status_hint(&containers, &[], &unit_map, &plain)
+            .expect("unhealthy/exited container should produce hint");
+        assert_eq!(
+            hint,
+            "Hint: inspect logs with journalctl --user -u api.service -n 50 --no-pager"
+        );
+
+        let fallback_hint =
+            format_status_hint(&containers, &[], &std::collections::BTreeMap::new(), &plain)
+                .expect("fallback hint should be produced");
+        assert_eq!(
+            fallback_hint,
+            "Hint: inspect logs with journalctl --user -u my-backend.service -n 50 --no-pager"
+        );
+
+        let missing_hint = format_status_hint(&[], &["my-backend".to_string()], &unit_map, &plain)
+            .expect("missing container should produce hint");
+        assert_eq!(
+            missing_hint,
+            "Hint: inspect logs with journalctl --user -u api.service -n 50 --no-pager"
+        );
+    }
+
+    #[test]
+    fn backup_failure_missing_unit_does_not_suggest_journalctl() {
+        let msg = format_backup_failure(
+            "Failed to start stack-backup.service: Unit stack-backup.service not found.",
+        );
+        assert!(
+            !msg.contains("journalctl"),
+            "unexpected journalctl hint: {msg}"
+        );
+        assert!(
+            msg.contains("stack-backup.sh"),
+            "expected fallback script hint: {msg}"
+        );
+        assert!(msg.contains("not installed"), "expected setup hint: {msg}");
+
+        let not_loaded = format_backup_failure(
+            "Failed to start stack-backup.service: Unit stack-backup.service not loaded.",
+        );
+        assert!(
+            !not_loaded.contains("journalctl"),
+            "unexpected journalctl hint: {not_loaded}"
         );
     }
 }

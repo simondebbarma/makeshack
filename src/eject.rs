@@ -1,4 +1,4 @@
-use crate::apply::{is_temp_file_name, write_atomic, MANAGED_HEADER};
+use crate::apply::{has_managed_header, is_temp_file_name, write_atomic, MANAGED_HEADER};
 use crate::ui::Style;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,9 @@ pub fn eject_dir(dir: &Path, dry_run: bool) -> Result<usize, String> {
             .and_then(|n| n.to_str())
             .is_some_and(is_temp_file_name)
         {
+            continue;
+        }
+        if !has_managed_header(&path)? {
             continue;
         }
         let bytes =
