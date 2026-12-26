@@ -429,6 +429,17 @@ fn format_check_summary(failed_count: usize, warn_count: usize) -> String {
     }
 }
 
+fn format_netns_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.contains("kill network process: permission denied") {
+        format!(
+            "{trimmed}\n  hint: AppArmor profile /etc/apparmor.d/usr.bin.pasta is likely missing `signal (receive) peer=podman,`.\n  Add it inside the pasta profile block, then run: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta\n  See docs/quirks.md (note: Ubuntu 26.04.1 has no local/usr.bin.pasta include)."
+        )
+    } else {
+        format!("{trimmed} (check AppArmor userns profile or kernel support)")
+    }
+}
+
 fn cmd_check() -> ExitCode {
     let style = Style::stdout();
     let mut failed_count = 0usize;
@@ -490,14 +501,8 @@ fn cmd_check() -> ExitCode {
             );
         }
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            println!(
-                "{}",
-                style.fail(
-                    "netns:",
-                    &format!("{err} (check AppArmor userns profile or kernel support)")
-                )
-            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            println!("{}", style.fail("netns:", &format_netns_error(&err)));
             failed_count += 1;
         }
         Err(e) => {
@@ -1513,6 +1518,24 @@ mod tests {
     fn parses_podman_semver() {
         assert_eq!(parse_semver("podman version 5.4.2"), Some((5, 4, 2)));
         assert_eq!(parse_semver("podman version 5.8.1-dev"), Some((5, 8, 1)));
+    }
+
+    #[test]
+    fn formats_netns_error_with_targeted_pasta_hint_and_fallback() {
+        let pasta_err = "Error: rootless netns: cleanup: 1 error occurred: * rootless netns: kill network process: permission denied\n";
+        let formatted = format_netns_error(pasta_err);
+        assert!(formatted.contains("kill network process: permission denied"));
+        assert!(formatted.contains("/etc/apparmor.d/usr.bin.pasta"));
+        assert!(formatted.contains("signal (receive) peer=podman,"));
+        assert!(formatted.contains("sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"));
+        assert!(formatted.contains("docs/quirks.md"));
+
+        let generic_err = "Error: cannot clone: Operation not permitted\n";
+        let fallback = format_netns_error(generic_err);
+        assert_eq!(
+            fallback,
+            "Error: cannot clone: Operation not permitted (check AppArmor userns profile or kernel support)"
+        );
     }
 
     #[test]

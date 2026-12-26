@@ -14,7 +14,41 @@ On newer Ubuntu hosts, AppArmor restrictions on unprivileged user namespaces can
 podman unshare --rootless-netns true
 ```
 
-If that fails, adjust or install the AppArmor userns profile for your host before expecting containers to start.
+On Ubuntu 26.04.1 LTS (`podman 5.7.0`, `pasta 0.0~git20260120.386b5f5-1ubuntu0.1`, kernel `7.0.0-48-generic x86_64`), this can fail during cleanup with:
+
+```text
+Error: rootless netns: cleanup: 1 error occurred: * rootless netns: kill network process: permission denied
+```
+
+Cause: the shipped `/etc/apparmor.d/usr.bin.pasta` profile lacks the rule allowing `podman` to signal `pasta`:
+
+```text
+signal (receive) peer=podman,
+```
+
+> **Important (Ubuntu 26.04.1):** The shipped `/etc/apparmor.d/usr.bin.pasta` only includes:
+>
+> ```text
+> #include <tunables/global>
+> #include <abstractions/pasta>
+> ```
+>
+> There is **no** `local/usr.bin.pasta` include, so creating `/etc/apparmor.d/local/usr.bin.pasta` alone silently does nothing.
+
+To fix:
+1. Inspect `/etc/apparmor.d/usr.bin.pasta` to locate the `pasta` profile block (avoid blind `sed -i` edits that assume a single column-0 closing brace).
+2. Add `signal (receive) peer=podman,` inside that profile block.
+3. Reload the profile:
+
+```bash
+sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta
+```
+
+4. Re-run `makeshack check` to verify `podman unshare --rootless-netns true` passes.
+
+This fix survives reboots, but a future `passt` package upgrade can overwrite `/etc/apparmor.d/usr.bin.pasta`—re-run `makeshack check` after upgrades.
+
+If `podman unshare --rootless-netns true` fails with a different error, adjust or install the AppArmor userns profile for your host before expecting containers to start.
 
 ### Rootless low ports (`:80` / `:443`)
 By default, Linux restricts unprivileged users from binding ports below `1024` (`net.ipv4.ip_unprivileged_port_start=1024`).
