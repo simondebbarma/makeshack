@@ -312,17 +312,31 @@ fn validate_caddy_tls(field: &str, value: &str) -> Result<(), String> {
 }
 
 fn validate_ir(ir: &StackIr) -> Result<(), String> {
+    let mut seen_network_names: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, net) in &ir.networks {
         validate_unit_key(&format!("[networks.{key}]"), key)?;
         validate_unit_key(&format!("[networks.{key}].name"), &net.name)?;
+        if let Some(prev) = seen_network_names.insert(net.name.as_str(), key.as_str()) {
+            return Err(format!(
+                "[networks.{key}]: duplicate NetworkName '{}' (already used by [networks.{prev}])",
+                net.name
+            ));
+        }
         if let Some(driver) = &net.driver {
             validate_single_line(&format!("[networks.{key}].driver"), driver)?;
         }
     }
 
+    let mut seen_volume_names: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, vol) in &ir.volumes {
         validate_unit_key(&format!("[volumes.{key}]"), key)?;
         validate_unit_key(&format!("[volumes.{key}].name"), &vol.name)?;
+        if let Some(prev) = seen_volume_names.insert(vol.name.as_str(), key.as_str()) {
+            return Err(format!(
+                "[volumes.{key}]: duplicate VolumeName '{}' (already used by [volumes.{prev}])",
+                vol.name
+            ));
+        }
     }
 
     let mut seen_container_names: BTreeMap<&str, &str> = BTreeMap::new();
@@ -414,6 +428,7 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
         for svc in &c.after {
             validate_single_line("[caddy].after", svc)?;
         }
+        let mut seen_host_paths: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
         for route in &c.routes {
             validate_caddy_token("[[caddy.routes]].host", &route.host)?;
             if let Some(tls) = &route.tls {
@@ -427,6 +442,23 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
             }
             if let Some(root) = &route.root {
                 validate_caddy_token("[[caddy.routes]].root", root)?;
+            }
+            let paths = seen_host_paths.entry(route.host.as_str()).or_default();
+            if !paths.insert(route.path.as_deref()) {
+                match &route.path {
+                    Some(path) => {
+                        return Err(format!(
+                            "[[caddy.routes]]: duplicate path '{path}' for host '{}'",
+                            route.host
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "[[caddy.routes]]: multiple pathless routes for host '{}'",
+                            route.host
+                        ));
+                    }
+                }
             }
         }
     }
@@ -461,6 +493,11 @@ fn validate_volume_spec(
     if src.is_empty() || dest.is_empty() {
         return Err(format!(
             "{owner}: volume spec '{spec}' must be '<source>:<dest>[:opts]'"
+        ));
+    }
+    if src.starts_with('.') {
+        return Err(format!(
+            "{owner}: relative volume source '{src}' is not supported; Quadlet requires absolute host paths (or %h/...) or named volumes"
         ));
     }
     if !is_path_mount(src) && !volumes.contains_key(src) {
@@ -784,6 +821,22 @@ fn render_network(net: &NetworkIr) -> String {
     with_header(out)
 }
 
+fn format_systemd_env(key: &str, value: &str) -> String {
+    let escaped_key = key.replace('%', "%%");
+    let escaped_val = value.replace('%', "%%");
+    let needs_quote = escaped_key
+        .chars()
+        .chain(escaped_val.chars())
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if needs_quote {
+        let quoted_key = escaped_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let quoted_val = escaped_val.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("Environment=\"{quoted_key}={quoted_val}\"\n")
+    } else {
+        format!("Environment={escaped_key}={escaped_val}\n")
+    }
+}
+
 fn render_service(svc: &ServiceIr) -> String {
     let mut out = String::new();
     out.push_str(&format!("[Unit]\nDescription={}\n", svc.description));
@@ -815,13 +868,13 @@ fn render_service(svc: &ServiceIr) -> String {
         out.push_str(&format!("Volume={}\n", format_volume_mount(vol)));
     }
     for (k, v) in &svc.env {
-        out.push_str(&format!("Environment={k}={v}\n"));
+        out.push_str(&format_systemd_env(k, v));
     }
     for ef in &svc.env_files {
         out.push_str(&format!("EnvironmentFile={ef}\n"));
     }
     if let Some(exec) = &svc.exec {
-        out.push_str(&format!("Exec={exec}\n"));
+        out.push_str(&format!("Exec={}\n", exec.replace('%', "%%")));
     }
     if let Some(user) = &svc.user {
         out.push_str(&format!("User={user}\n"));
@@ -908,19 +961,38 @@ fn render_caddyfile(c: &CaddyIr) -> String {
         if let Some(tls_val) = tls {
             out.push_str(&format!("\ttls {tls_val}\n"));
         }
-        for route in routes {
-            if let Some(path) = &route.path {
-                out.push_str(&format!("\thandle {path} {{\n"));
+        let has_path_routes = routes.iter().any(|r| r.path.is_some());
+        if has_path_routes {
+            let mut fallback = None;
+            for route in routes {
+                if let Some(path) = &route.path {
+                    out.push_str(&format!("\thandle {path} {{\n"));
+                    if let Some(upstream) = &route.upstream {
+                        out.push_str(&format!("\t\treverse_proxy {upstream}\n"));
+                    } else if let Some(root) = &route.root {
+                        out.push_str(&format!("\t\troot * {root}\n\t\tfile_server\n"));
+                    }
+                    out.push_str("\t}\n");
+                } else {
+                    fallback = Some(route);
+                }
+            }
+            if let Some(route) = fallback {
+                out.push_str("\thandle {\n");
                 if let Some(upstream) = &route.upstream {
                     out.push_str(&format!("\t\treverse_proxy {upstream}\n"));
                 } else if let Some(root) = &route.root {
                     out.push_str(&format!("\t\troot * {root}\n\t\tfile_server\n"));
                 }
                 out.push_str("\t}\n");
-            } else if let Some(upstream) = &route.upstream {
-                out.push_str(&format!("\treverse_proxy {upstream}\n"));
-            } else if let Some(root) = &route.root {
-                out.push_str(&format!("\troot * {root}\n\tfile_server\n"));
+            }
+        } else {
+            for route in routes {
+                if let Some(upstream) = &route.upstream {
+                    out.push_str(&format!("\treverse_proxy {upstream}\n"));
+                } else if let Some(root) = &route.root {
+                    out.push_str(&format!("\troot * {root}\n\tfile_server\n"));
+                }
             }
         }
         out.push_str("}\n");
@@ -1165,6 +1237,7 @@ pub fn run_apply(
     }
 
     let mut systemd_changed = false;
+    let mut updated_existing = false;
     let mut written = 0usize;
     let mut unchanged_count = 0usize;
     for file in &files {
@@ -1173,9 +1246,9 @@ pub fn run_apply(
             TargetKind::Stack => stack_dir,
         };
         let dest = dir.join(&file.filename);
-        let is_regular = fs::symlink_metadata(&dest)
-            .map(|m| m.is_file())
-            .unwrap_or(false);
+        let meta = fs::symlink_metadata(&dest).ok();
+        let is_regular = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+        let existed = meta.is_some();
         let unchanged =
             is_regular && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
 
@@ -1197,6 +1270,9 @@ pub fn run_apply(
             write_atomic(&dest, file.content.as_bytes())?;
             println!("{} {}", style.green("WROTE"), dest.display());
             written += 1;
+            if existed {
+                updated_existing = true;
+            }
             if file.kind == TargetKind::Systemd {
                 systemd_changed = true;
             }
@@ -1230,12 +1306,23 @@ pub fn run_apply(
     }
 
     if !dry_run && reload {
-        if let Some(units) = format_start_units_hint(&ir) {
-            println!("{} systemctl --user start {units}", style.dim("Next:"));
+        if let Some(hint) = format_next_hint(&ir, updated_existing) {
+            println!("{} {hint}", style.dim("Next:"));
         }
     }
 
     Ok(())
+}
+
+pub fn format_next_hint(ir: &StackIr, updated_existing: bool) -> Option<String> {
+    let units = format_start_units_hint(ir)?;
+    if updated_existing {
+        Some(format!(
+            "systemctl --user restart {units} (or start if not running; Caddy uses admin off)"
+        ))
+    } else {
+        Some(format!("systemctl --user start {units}"))
+    }
 }
 
 pub fn format_start_units_hint(ir: &StackIr) -> Option<String> {
@@ -1940,5 +2027,213 @@ upstream = "app:8080"
         assert!(!has_managed_header(&unmanaged_large).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_mixed_caddy_path_and_fallback_routes_with_handle() {
+        let raw = r#"
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+
+[[caddy.routes]]
+host = "app.example.com"
+upstream = "web:8080"
+
+[[caddy.routes]]
+host = "app.example.com"
+path = "/api/*"
+upstream = "api:3000"
+
+[[caddy.routes]]
+host = "app.example.com"
+path = "/static/*"
+root = "/srv/static"
+"#;
+        let ir = parse_stack(raw).expect("mixed routes should parse");
+        let rendered = render_all(&ir);
+        let caddyfile = rendered
+            .iter()
+            .find(|f| f.filename == "Caddyfile")
+            .expect("Caddyfile should be rendered");
+        let body = caddyfile.content.strip_prefix(MANAGED_HEADER).unwrap();
+        assert_eq!(
+            body,
+            "{\n\tadmin off\n}\n\napp.example.com {\n\thandle /api/* {\n\t\treverse_proxy api:3000\n\t}\n\thandle /static/* {\n\t\troot * /srv/static\n\t\tfile_server\n\t}\n\thandle {\n\t\treverse_proxy web:8080\n\t}\n}\n"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_caddy_paths_and_multiple_pathless_routes() {
+        let dup_path = r#"
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+
+[[caddy.routes]]
+host = "app.example.com"
+path = "/api/*"
+upstream = "api1:3000"
+
+[[caddy.routes]]
+host = "app.example.com"
+path = "/api/*"
+upstream = "api2:3000"
+"#;
+        let err = parse_stack(dup_path).unwrap_err();
+        assert!(err.contains("duplicate path '/api/*'"), "{err}");
+
+        let dup_pathless = r#"
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+
+[[caddy.routes]]
+host = "app.example.com"
+upstream = "web1:8080"
+
+[[caddy.routes]]
+host = "app.example.com"
+upstream = "web2:8080"
+"#;
+        let err = parse_stack(dup_pathless).unwrap_err();
+        assert!(err.contains("multiple pathless routes"), "{err}");
+
+        // Same path on different hosts is allowed
+        let diff_hosts = r#"
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+
+[[caddy.routes]]
+host = "a.example.com"
+upstream = "a:8080"
+
+[[caddy.routes]]
+host = "b.example.com"
+upstream = "b:8080"
+"#;
+        assert!(parse_stack(diff_hosts).is_ok());
+    }
+
+    #[test]
+    fn rejects_relative_host_volume_mounts() {
+        for spec in ["./data:/data", "../shared:/shared:ro", ".:/app"] {
+            let svc_raw = format!("[services.app]\nimage = \"alpine\"\nvolumes = [\"{spec}\"]\n");
+            let err = parse_stack(&svc_raw).unwrap_err();
+            assert!(
+                err.contains("relative volume source") && err.contains("absolute"),
+                "unexpected error for {spec}: {err}"
+            );
+
+            let caddy_raw = format!(
+                "[caddy]\nimage = \"docker.io/library/caddy:2-alpine\"\nvolumes = [\"{spec}\"]\n"
+            );
+            let err = parse_stack(&caddy_raw).unwrap_err();
+            assert!(
+                err.contains("relative volume source") && err.contains("absolute"),
+                "unexpected error for caddy {spec}: {err}"
+            );
+        }
+
+        // Absolute paths, %h, and declared named volumes remain valid
+        let valid = r#"
+[volumes.data]
+
+[services.app]
+image = "alpine"
+volumes = [
+  "data:/data",
+  "/srv/app:/srv/app:ro",
+  "%h/.config/app:/config:ro",
+]
+"#;
+        assert!(parse_stack(valid).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_network_and_volume_names() {
+        let dup_net = r#"
+[networks.net_a]
+name = "shared-net"
+
+[networks.net_b]
+name = "shared-net"
+"#;
+        let err = parse_stack(dup_net).unwrap_err();
+        assert!(err.contains("duplicate NetworkName 'shared-net'"), "{err}");
+
+        let dup_net_implicit = r#"
+[networks.appnet]
+
+[networks.other]
+name = "appnet"
+"#;
+        let err = parse_stack(dup_net_implicit).unwrap_err();
+        assert!(err.contains("duplicate NetworkName 'appnet'"), "{err}");
+
+        let dup_vol = r#"
+[volumes.vol_a]
+name = "shared-vol"
+
+[volumes.vol_b]
+name = "shared-vol"
+"#;
+        let err = parse_stack(dup_vol).unwrap_err();
+        assert!(err.contains("duplicate VolumeName 'shared-vol'"), "{err}");
+
+        let dup_vol_implicit = r#"
+[volumes.pgdata]
+
+[volumes.other]
+name = "pgdata"
+"#;
+        let err = parse_stack(dup_vol_implicit).unwrap_err();
+        assert!(err.contains("duplicate VolumeName 'pgdata'"), "{err}");
+    }
+
+    #[test]
+    fn escapes_systemd_env_and_exec() {
+        let raw = r#"
+[services.app]
+image = "alpine"
+exec = "printf '%s' ok"
+
+[services.app.env]
+BACKSLASH = 'a\b'
+PERCENT = "100%"
+PLAIN = "value"
+QUOTED = 'say "hi" 50%'
+SPACED = "hello world"
+"#;
+        let ir = parse_stack(raw).expect("service with special env/exec should parse");
+        let rendered = render_all(&ir);
+        let unit = rendered
+            .iter()
+            .find(|f| f.filename == "app.container")
+            .expect("app.container should be rendered");
+
+        assert!(unit.content.contains("Environment=\"BACKSLASH=a\\\\b\"\n"));
+        assert!(unit.content.contains("Environment=PERCENT=100%%\n"));
+        assert!(unit.content.contains("Environment=PLAIN=value\n"));
+        assert!(unit
+            .content
+            .contains("Environment=\"QUOTED=say \\\"hi\\\" 50%%\"\n"));
+        assert!(unit
+            .content
+            .contains("Environment=\"SPACED=hello world\"\n"));
+        assert!(unit.content.contains("Exec=printf '%%s' ok\n"));
+    }
+
+    #[test]
+    fn formats_next_hint_for_initial_deploy_and_updates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let demo_raw = fs::read_to_string(root.join("makeshack.toml")).unwrap();
+        let demo_ir = parse_stack(&demo_raw).unwrap();
+
+        assert_eq!(
+            format_next_hint(&demo_ir, false).as_deref(),
+            Some("systemctl --user start postgres.service rails.service caddy.service")
+        );
+        assert_eq!(
+            format_next_hint(&demo_ir, true).as_deref(),
+            Some("systemctl --user restart postgres.service rails.service caddy.service (or start if not running; Caddy uses admin off)")
+        );
     }
 }
