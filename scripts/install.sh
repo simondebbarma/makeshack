@@ -8,7 +8,7 @@
 #
 # Usage:
 #   ./scripts/install.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.7 ./scripts/install.sh
+#   MAKESHACK_VERSION=v0.1.8 ./scripts/install.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -22,7 +22,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>    Release tag to install (e.g. v0.1.7; default: latest)
+  --version <tag>    Release tag to install (e.g. v0.1.8; default: latest)
   -h, --help         Show this help
 
 Environment variables:
@@ -130,7 +130,14 @@ else
 fi
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+TMP_BIN=""
+cleanup() {
+  rm -rf "$WORK_DIR"
+  if [[ -n "$TMP_BIN" ]]; then
+    rm -f "$TMP_BIN"
+  fi
+}
+trap cleanup EXIT
 
 log "Detected architecture: ${ARCH}"
 log "Fetching ${ASSET} (${VERSION}) from ${REPO}..."
@@ -145,7 +152,11 @@ log "Checksum OK."
 
 mkdir -p "$INSTALL_DIR"
 INSTALL_PATH="${INSTALL_DIR}/makeshack"
-install -m 0755 "${WORK_DIR}/${ASSET}" "$INSTALL_PATH"
+TMP_BIN="$(mktemp "${INSTALL_DIR}/.makeshack.tmp.XXXXXX")"
+cp "${WORK_DIR}/${ASSET}" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_PATH"
+TMP_BIN=""
 log "Installed ${INSTALL_PATH} (0755)."
 
 case ":${PATH}:" in

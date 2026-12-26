@@ -41,7 +41,7 @@ Most self-hosting tools wrap your server in a control-plane daemon, database, or
 Install `podman` (`>= 5.4.0`), `passt`, `uidmap`, `age`, and `rclone`, and enable systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it before running:
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.7 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.8 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -58,7 +58,7 @@ Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` rep
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.7 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash
 ```
 
 <details>
@@ -95,7 +95,7 @@ Open `https://localhost:8443` (or check with `curl -kfsS https://localhost:8443`
 * **Offsite backups:** `setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`). The demo backup script and daily timer remain opt-in (default `N`).
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.1.7 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.1.8 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -113,10 +113,10 @@ Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>
 | :--- | :--- | :--- |
 | `makeshack check` | Read-only host & runtime probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) plus backup readiness (`OK`/`WARN`, never `FAIL`). | — |
 | `makeshack init` | Scaffolds user-owned `makeshack.toml` (and `~/.config/stack/site/index.html` for `static-site`) with zero repo clone. Fails closed on existing files/symlinks (including dangling ones) unless `--force`; always refuses directories. | `--template static-site\|app\|app-db\|multi-app`, `--dir <path>`, `--site-dir <path>`, `--force` |
-| `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. | `--config <path>`, `--fixture <path>` |
+| `makeshack status` | Inspects configured containers from `--config` / `./makeshack.toml` (reporting `status=missing` for uncreated ones), or falls back to `podman ps -aq`. Returns exit code `0` like `ps` even when containers are exited or missing (inspect output or systemd state for health checks). | `--config <path>`, `--fixture <path>` |
 | `makeshack apply` | Atomically renders Quadlets & `Caddyfile` (`admin off`) with `# managed-by: makeshack` headers. Refuses to overwrite unmanaged files or symlinks without `--force` and warns on stale units. | `--config <path>`, `--systemd-dir <path>` + `--stack-dir <path>` (must be paired; disables reload), `--dry-run`, `--force`, `--no-reload` |
 | `makeshack eject` | Atomically strips `# managed-by: makeshack` headers from regular managed files without touching `.env` secrets, symlinks, or restarting containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--dry-run` |
-| `makeshack backup` | Triggers `systemctl --user start stack-backup.service` with live elapsed progress and inline journal tail on error (falls back to `~/.local/bin/stack-backup.sh` with `MAKESHACK_VERBOSE=1` when `--verbose`). | `--verbose`, `-v` |
+| `makeshack backup` | Triggers `systemctl --user start stack-backup.service` with live elapsed progress and inline journal tail on error. With `--verbose`, streams step summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager` while raw command logs remain in `~/.cache/stack/stack-backup.log` (falls back to `~/.local/bin/stack-backup.sh` with `MAKESHACK_VERBOSE=1` when the unit is not installed). | `--verbose`, `-v` |
 
 > **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`).
 
@@ -255,5 +255,3 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 [**MPL-2.0**](LICENSE)
 
 > Licensed under the Mozilla Public License 2.0. You can use, modify, and distribute this project commercially and combine it with proprietary code — just keep changes to MPL-covered files under MPL-2.0, preserve notices, and share modified sources when distributing. Includes an explicit patent grant and no warranty.
-
-<img src="https://media3.giphy.com/media/v1.Y2lkPTc5MGI3NjExanNvaXNyZW9lNG05NWwyYWVheHNwbHY3Mmx6bXBiOGNleTU3Z2cxdSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/137EaR4vAOCn1S/giphy.gif" alt="Makeshack Banner" width="100%" />

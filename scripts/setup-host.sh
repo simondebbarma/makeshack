@@ -12,15 +12,16 @@
 
 set -Eeuo pipefail
 
-TARGET_USER="${USER:-$(id -un)}"
+TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+USER_FLAG_SET=false
 SET_LOW_PORTS=false
 CHECK_ONLY=false
 VERBOSE=false
 [[ "${MAKESHACK_VERBOSE:-0}" == "1" ]] && VERBOSE=true
 
 RUN_STARTED=$SECONDS
-LOG_DIR="${HOME}/.cache/stack"
-LOG_FILE="${LOG_DIR}/setup-host.log"
+LOG_DIR=""
+LOG_FILE=""
 
 USE_FANCY=false
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
@@ -62,12 +63,39 @@ print_fail() {
   fi
 }
 
+resolve_user_home() {
+  local user="$1"
+  local home=""
+  if command -v getent >/dev/null 2>&1; then
+    home="$(getent passwd "$user" | cut -d: -f6 || true)"
+  fi
+  if [[ -z "$home" && -r /etc/passwd ]]; then
+    home="$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd || true)"
+  fi
+  if [[ -z "$home" ]]; then
+    die "could not resolve home directory for user: $user"
+  fi
+  printf '%s' "$home"
+}
+
 init_log() {
   umask 077
+  local parent_dir parent_existed=false
+  parent_dir="$(dirname "$LOG_DIR")"
+  [[ -d "$parent_dir" ]] && parent_existed=true
   mkdir -p "$LOG_DIR"
   chmod 700 "$LOG_DIR"
   printf '=== setup-host.sh started at %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOG_FILE"
   chmod 600 "$LOG_FILE"
+  if [[ $EUID -eq 0 && "$TARGET_USER" != "root" ]]; then
+    local target_uid target_gid
+    target_uid="$(id -u "$TARGET_USER")"
+    target_gid="$(id -g "$TARGET_USER")"
+    if [[ "$parent_existed" != true ]]; then
+      chown "${target_uid}:${target_gid}" "$parent_dir" || true
+    fi
+    chown "${target_uid}:${target_gid}" "$LOG_DIR" "$LOG_FILE" || true
+  fi
 }
 
 run_step() {
@@ -115,7 +143,7 @@ usage() {
 Usage: setup-host.sh [options]
 
 Options:
-  --user <name>      Target Linux user for lingering & subuid/subgid (default: current user)
+  --user <name>      Target Linux user for lingering & subuid/subgid (default: $SUDO_USER or current user)
   --set-low-ports    Configure net.ipv4.ip_unprivileged_port_start=80 via sudo sysctl.d
   --check-only       Report readiness without installing packages or mutating sysctl
   -v, --verbose      Stream full command output instead of capturing to log
@@ -128,6 +156,7 @@ while [[ $# -gt 0 ]]; do
     --user)
       [[ $# -ge 2 ]] || { echo "error: --user requires a value" >&2; exit 1; }
       TARGET_USER="$2"
+      USER_FLAG_SET=true
       shift 2
       ;;
     --set-low-ports)
@@ -157,7 +186,15 @@ done
 warn() { print_warn "$*"; }
 die()  { print_fail "$*"; exit 1; }
 
+if [[ "$USER_FLAG_SET" != true ]] && { [[ $EUID -eq 0 && -z "${SUDO_USER:-}" ]] || [[ "$TARGET_USER" == "root" ]]; }; then
+  die "do not run setup-host.sh as root directly; run as your regular user (or via sudo), or pass --user <name> explicitly"
+fi
+
 id -u "$TARGET_USER" >/dev/null 2>&1 || die "user does not exist: $TARGET_USER"
+
+TARGET_HOME="$(resolve_user_home "$TARGET_USER")"
+LOG_DIR="${TARGET_HOME}/.cache/stack"
+LOG_FILE="${LOG_DIR}/setup-host.log"
 
 if [[ ! -d /run/systemd/system ]]; then
   warn "systemd not detected under /run/systemd/system; Quadlets require systemd"
@@ -295,8 +332,14 @@ if [[ "$FAILED" == true ]]; then
   exit 1
 fi
 
-if [[ "$CHECK_ONLY" != true ]]; then
-  printf '\nHost ready (%s). Next: ./scripts/install.sh && makeshack check\n' "$(human_dur "$((SECONDS - RUN_STARTED))")"
+if [[ -x ./scripts/install.sh ]]; then
+  NEXT_CMD="./scripts/install.sh && makeshack check"
 else
-  printf '\nNext: ./scripts/install.sh && makeshack check\n'
+  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash && makeshack check"
+fi
+
+if [[ "$CHECK_ONLY" != true ]]; then
+  printf '\nHost ready (%s). Next: %s\n' "$(human_dur "$((SECONDS - RUN_STARTED))")" "$NEXT_CMD"
+else
+  printf '\nNext: %s\n' "$NEXT_CMD"
 fi

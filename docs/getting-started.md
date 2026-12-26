@@ -38,10 +38,10 @@ What `setup-host.sh` does:
 
 ```bash
 # Latest stable release
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | bash
 
 # Or pin a specific tag / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | MAKESHACK_VERSION=v0.1.7 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash
 ```
 
 If `~/.local/bin` isn't on your `PATH`, add it as printed at the end of the script.
