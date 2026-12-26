@@ -66,6 +66,8 @@ pub struct InitOutcome {
     pub written: Vec<PathBuf>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
+    pub manifest_path: Option<PathBuf>,
+    pub skipped_index_html: bool,
 }
 
 enum Conflict {
@@ -83,6 +85,7 @@ struct SiteDirPlan {
     target: Option<PathBuf>,
     notes: Vec<String>,
     warnings: Vec<String>,
+    skipped_index_html: bool,
 }
 
 fn resolve_site_dir_target(
@@ -105,6 +108,7 @@ fn resolve_site_dir_target(
             target: None,
             notes,
             warnings,
+            skipped_index_html: false,
         });
     }
 
@@ -123,6 +127,7 @@ fn resolve_site_dir_target(
             target: Some(custom.to_path_buf()),
             notes,
             warnings,
+            skipped_index_html: false,
         });
     }
 
@@ -135,6 +140,7 @@ fn resolve_site_dir_target(
             target: None,
             notes,
             warnings,
+            skipped_index_html: true,
         });
     }
 
@@ -143,6 +149,7 @@ fn resolve_site_dir_target(
             target: Some(path),
             notes,
             warnings,
+            skipped_index_html: false,
         }),
         None => Err(
             "HOME is not set or empty (set HOME or pass --site-dir <path> / --dir <path>)"
@@ -226,6 +233,7 @@ pub fn run_init(args: &InitArgs, home: Option<&str>) -> Result<InitOutcome, Init
     .map_err(InitError::Usage)?;
 
     let target_dir = args.dir.as_deref().unwrap_or_else(|| Path::new("."));
+    let manifest_path = args.dir.as_ref().map(|d| d.join("makeshack.toml"));
     let mut targets = vec![PlannedWrite {
         path: target_dir.join("makeshack.toml"),
         content: args.template.manifest().as_bytes(),
@@ -257,16 +265,35 @@ pub fn run_init(args: &InitArgs, home: Option<&str>) -> Result<InitOutcome, Init
         written,
         notes: plan.notes,
         warnings: plan.warnings,
+        manifest_path,
+        skipped_index_html: plan.skipped_index_html,
     })
 }
 
-pub fn format_next_steps(template: Template, style: &Style) -> Vec<String> {
+pub fn format_next_steps(
+    template: Template,
+    manifest_path: Option<&Path>,
+    skipped_index_html: bool,
+    style: &Style,
+) -> Vec<String> {
+    let apply_cmd = match manifest_path {
+        Some(path) => format!("makeshack apply --config {}", path.display()),
+        None => "makeshack apply".to_string(),
+    };
+    let dry_run_cmd = format!("{apply_cmd} --dry-run");
     let mut lines = Vec::new();
     match template {
         Template::StaticSite => {
             lines.push(style.dim("Next:").to_string());
-            lines.push("  makeshack apply --dry-run".to_string());
-            lines.push("  makeshack apply".to_string());
+            lines.push(format!("  {dry_run_cmd}"));
+            lines.push(format!("  {apply_cmd}"));
+            if skipped_index_html {
+                lines.push(
+                    style
+                        .dim("  # Create ~/.config/stack/site/index.html (or re-run with --site-dir) first")
+                        .to_string(),
+                );
+            }
             lines.push("  systemctl --user start caddy.service".to_string());
             lines.push(
                 style
@@ -279,8 +306,8 @@ pub fn format_next_steps(template: Template, style: &Style) -> Vec<String> {
                 "Edit image, host, and (optional) env_files in makeshack.toml first.".to_string(),
             );
             lines.push(style.dim("Next:").to_string());
-            lines.push("  makeshack apply --dry-run".to_string());
-            lines.push("  makeshack apply".to_string());
+            lines.push(format!("  {dry_run_cmd}"));
+            lines.push(format!("  {apply_cmd}"));
         }
         Template::AppDb => {
             lines.push(
@@ -288,8 +315,8 @@ pub fn format_next_steps(template: Template, style: &Style) -> Vec<String> {
                     .to_string(),
             );
             lines.push(style.dim("Next:").to_string());
-            lines.push("  makeshack apply --dry-run".to_string());
-            lines.push("  makeshack apply".to_string());
+            lines.push(format!("  {dry_run_cmd}"));
+            lines.push(format!("  {apply_cmd}"));
         }
         Template::MultiApp => {
             lines.push(
@@ -297,8 +324,8 @@ pub fn format_next_steps(template: Template, style: &Style) -> Vec<String> {
                     .to_string(),
             );
             lines.push(style.dim("Next:").to_string());
-            lines.push("  makeshack apply --dry-run".to_string());
-            lines.push("  makeshack apply".to_string());
+            lines.push(format!("  {dry_run_cmd}"));
+            lines.push(format!("  {apply_cmd}"));
         }
     }
     lines
@@ -315,7 +342,12 @@ pub fn print_outcome(template: Template, outcome: &InitOutcome, style: &Style) {
         println!("{} {note}", style.dim("Note:"));
     }
     println!();
-    for line in format_next_steps(template, style) {
+    for line in format_next_steps(
+        template,
+        outcome.manifest_path.as_deref(),
+        outcome.skipped_index_html,
+        style,
+    ) {
         println!("{line}");
     }
 }
@@ -554,15 +586,46 @@ mod tests {
     #[test]
     fn next_steps_mention_expected_env_files() {
         let style = Style::plain();
-        let app_db = format_next_steps(Template::AppDb, &style).join("\n");
+        let app_db = format_next_steps(Template::AppDb, None, false, &style).join("\n");
         assert!(app_db.contains("~/.config/stack/db.env"));
+        assert!(app_db.contains("  makeshack apply --dry-run"));
+        assert!(!app_db.contains("--config"));
 
-        let multi = format_next_steps(Template::MultiApp, &style).join("\n");
+        let multi = format_next_steps(Template::MultiApp, None, false, &style).join("\n");
         assert!(multi.contains("~/.config/stack/db.env"));
         assert!(multi.contains("~/.config/stack/api.env"));
 
-        let site = format_next_steps(Template::StaticSite, &style).join("\n");
+        let site = format_next_steps(Template::StaticSite, None, false, &style).join("\n");
+        assert!(site.contains("  makeshack apply --dry-run"));
+        assert!(site.contains("  makeshack apply"));
+        assert!(!site.contains("--config"));
+        assert!(!site.contains("Create ~/.config/stack/site/index.html"));
         assert!(site.contains("systemctl --user start caddy.service"));
         assert!(site.contains("https://localhost:8443"));
+    }
+
+    #[test]
+    fn next_steps_include_config_flag_and_skipped_index_reminder() {
+        let style = Style::plain();
+        let cfg = Path::new("/tmp/test-site/makeshack.toml");
+
+        let site_skipped = format_next_steps(Template::StaticSite, Some(cfg), true, &style);
+        let joined = site_skipped.join("\n");
+        assert!(joined.contains("makeshack apply --config /tmp/test-site/makeshack.toml --dry-run"));
+        assert!(joined.contains("makeshack apply --config /tmp/test-site/makeshack.toml\n"));
+        let reminder_idx = site_skipped
+            .iter()
+            .position(|l| l.contains("~/.config/stack/site/index.html") && l.contains("--site-dir"))
+            .expect("expected index.html reminder before start command");
+        let start_idx = site_skipped
+            .iter()
+            .position(|l| l.contains("systemctl --user start caddy.service"))
+            .expect("expected caddy start command");
+        assert!(reminder_idx < start_idx);
+
+        let app = format_next_steps(Template::App, Some(cfg), false, &style).join("\n");
+        assert!(app.contains("makeshack apply --config /tmp/test-site/makeshack.toml --dry-run"));
+        assert!(app.contains("makeshack apply --config /tmp/test-site/makeshack.toml"));
+        assert!(!app.contains("index.html"));
     }
 }

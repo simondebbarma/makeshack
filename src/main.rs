@@ -1008,34 +1008,44 @@ fn format_status_hint(
     unit_map: &std::collections::BTreeMap<String, String>,
     style: &Style,
 ) -> Option<String> {
-    let first = containers
-        .iter()
-        .find_map(|c| {
-            let name = c.name.trim_start_matches('/');
-            let status_raw = if c.state.status.is_empty() {
-                "unknown"
-            } else {
-                c.state.status.as_str()
-            };
-            let health_raw = c
-                .state
-                .health
-                .as_ref()
-                .map(|h| h.status.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("none");
-            if status_raw != "running" || health_raw == "unhealthy" {
-                Some(name)
-            } else {
-                None
-            }
-        })
-        .or_else(|| missing.first().map(String::as_str))?;
-    let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
-    Some(format!(
-        "{} inspect logs with journalctl --user -u {unit}.service -n 50 --no-pager",
-        style.dim("Hint:")
-    ))
+    let failing = containers.iter().find_map(|c| {
+        let name = c.name.trim_start_matches('/');
+        let status_raw = if c.state.status.is_empty() {
+            "unknown"
+        } else {
+            c.state.status.as_str()
+        };
+        let health_raw = c
+            .state
+            .health
+            .as_ref()
+            .map(|h| h.status.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        if status_raw != "running" || health_raw == "unhealthy" {
+            Some(name)
+        } else {
+            None
+        }
+    });
+
+    if let Some(first) = failing {
+        let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
+        return Some(format!(
+            "{} inspect logs with journalctl --user -u {unit}.service -n 50 --no-pager",
+            style.dim("Hint:")
+        ));
+    }
+
+    if let Some(first) = missing.first().map(String::as_str) {
+        let unit = unit_map.get(first).map(String::as_str).unwrap_or(first);
+        return Some(format!(
+            "{} start the service with systemctl --user start {unit}.service (if it fails, check journalctl --user -u {unit}.service -n 50 --no-pager)",
+            style.dim("Hint:")
+        ));
+    }
+
+    None
 }
 
 fn print_status_table(
@@ -1840,8 +1850,41 @@ mod tests {
             .expect("missing container should produce hint");
         assert_eq!(
             missing_hint,
+            "Hint: start the service with systemctl --user start api.service (if it fails, check journalctl --user -u api.service -n 50 --no-pager)"
+        );
+
+        let unhealthy = vec![PodmanContainer {
+            id: "cafebabe5678".to_string(),
+            name: "/my-backend".to_string(),
+            image_name: "docker.io/library/alpine:latest".to_string(),
+            state: PodmanState {
+                status: "running".to_string(),
+                running: true,
+                health: Some(PodmanHealth {
+                    status: "unhealthy".to_string(),
+                }),
+            },
+        }];
+        let unhealthy_hint = format_status_hint(&unhealthy, &[], &unit_map, &plain)
+            .expect("unhealthy container should produce hint");
+        assert_eq!(
+            unhealthy_hint,
             "Hint: inspect logs with journalctl --user -u api.service -n 50 --no-pager"
         );
+
+        let healthy = vec![PodmanContainer {
+            id: "0123456789ab".to_string(),
+            name: "/my-backend".to_string(),
+            image_name: "docker.io/library/alpine:latest".to_string(),
+            state: PodmanState {
+                status: "running".to_string(),
+                running: true,
+                health: Some(PodmanHealth {
+                    status: "healthy".to_string(),
+                }),
+            },
+        }];
+        assert_eq!(format_status_hint(&healthy, &[], &unit_map, &plain), None);
     }
 
     #[test]
