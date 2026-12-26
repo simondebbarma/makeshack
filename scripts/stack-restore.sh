@@ -279,7 +279,7 @@ step_restore_db_and_volume() {
   local ready=false
   for _ in $(seq 1 30); do
     if podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null 2>&1 \
-      && podman exec postgres psql -h 127.0.0.1 -U app -d app_production -c 'SELECT 1' >/dev/null 2>&1; then
+      && podman exec postgres sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -w -h 127.0.0.1 -U app -d app_production -c "SELECT 1"' >/dev/null 2>&1; then
       ready=true
       break
     fi
@@ -287,7 +287,7 @@ step_restore_db_and_volume() {
   done
   if [[ "$ready" != true ]]; then
     podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null || return $?
-    podman exec postgres psql -h 127.0.0.1 -U app -d app_production -c 'SELECT 1' >/dev/null || return $?
+    podman exec postgres sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -w -h 127.0.0.1 -U app -d app_production -c "SELECT 1"' >/dev/null || return $?
     return 1
   fi
 

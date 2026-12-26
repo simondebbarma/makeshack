@@ -69,14 +69,20 @@ resolve_user_home() {
   if command -v getent >/dev/null 2>&1; then
     home="$(getent passwd "$user" | cut -d: -f6 || true)"
   fi
+  if [[ -z "$home" && -r /etc/passwd ]]; then
+    home="$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd || true)"
+  fi
   if [[ -z "$home" ]]; then
-    home="${HOME}"
+    die "could not resolve home directory for user: $user"
   fi
   printf '%s' "$home"
 }
 
 init_log() {
   umask 077
+  local parent_dir parent_existed=false
+  parent_dir="$(dirname "$LOG_DIR")"
+  [[ -d "$parent_dir" ]] && parent_existed=true
   mkdir -p "$LOG_DIR"
   chmod 700 "$LOG_DIR"
   printf '=== setup-host.sh started at %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOG_FILE"
@@ -85,6 +91,9 @@ init_log() {
     local target_uid target_gid
     target_uid="$(id -u "$TARGET_USER")"
     target_gid="$(id -g "$TARGET_USER")"
+    if [[ "$parent_existed" != true ]]; then
+      chown "${target_uid}:${target_gid}" "$parent_dir" || true
+    fi
     chown "${target_uid}:${target_gid}" "$LOG_DIR" "$LOG_FILE" || true
   fi
 }
@@ -134,7 +143,7 @@ usage() {
 Usage: setup-host.sh [options]
 
 Options:
-  --user <name>      Target Linux user for lingering & subuid/subgid (default: current user)
+  --user <name>      Target Linux user for lingering & subuid/subgid (default: $SUDO_USER or current user)
   --set-low-ports    Configure net.ipv4.ip_unprivileged_port_start=80 via sudo sysctl.d
   --check-only       Report readiness without installing packages or mutating sysctl
   -v, --verbose      Stream full command output instead of capturing to log

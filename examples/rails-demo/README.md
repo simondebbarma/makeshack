@@ -38,6 +38,6 @@ From the repository root:
 
 ```bash
 makeshack apply
-systemctl --user start caddy.service
+systemctl --user start postgres.service rails.service caddy.service
 curl -kfsS https://localhost:8443/up
 ```

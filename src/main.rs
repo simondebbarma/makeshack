@@ -95,8 +95,8 @@ Render Quadlets and Caddyfile from makeshack.toml.
 
 options:
       --config <path>       Path to makeshack.toml (default: makeshack.toml)
-      --systemd-dir <path>  Output directory for Quadlet units (disables reload)
-      --stack-dir <path>    Output directory for stack config files
+      --systemd-dir <path>  Output directory for Quadlet units (requires --stack-dir; disables reload)
+      --stack-dir <path>    Output directory for stack config files (requires --systemd-dir)
       --dry-run             Show planned changes without writing files
       --force               Overwrite unmanaged files
       --no-reload           Do not run systemctl --user daemon-reload
