@@ -4,6 +4,12 @@ Makeshack uses `schema_version = "0.1.1"` (`"1"` is also accepted, and omitting 
 
 String fields cannot contain newlines (`\n`, `\r`) or NUL bytes (`\0`).
 
+### Validation & escaping rules
+
+- **Unit keys and names:** `[networks.<name>]`, `[volumes.<name>]`, and `[services.<name>]` keys—plus `name` and `container_name`—must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` and cannot contain `..`. Duplicate `NetworkName` and `VolumeName` values are rejected.
+- **Caddy route tokens:** `[[caddy.routes]]` fields `host`, `path`, `upstream`, and `root` cannot contain `{`, `}`, or whitespace. `tls` cannot contain `{`, `}`, or control characters. Duplicate `path` entries or multiple pathless routes for the same `host` are rejected.
+- **Systemd escaping:** `%` is escaped to `%%` in `description`, `exec`, `podman_args`, `healthcheck.cmd`, and `env` keys/values. `env` entries containing whitespace, `"`, `'`, or `\` are quoted (with `\` and `"` escaped).
+
 ## Top-level structure
 
 ```toml
@@ -110,4 +116,4 @@ Multiple apps and static sites live in a single `makeshack.toml` per node, with 
 - [`examples/makeshack.static-site.toml`](../examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
 - [`examples/makeshack.generalized.toml`](../examples/makeshack.generalized.toml) — PostgreSQL + API + Caddy reverse proxy
 - [`examples/makeshack.multi-app.toml`](../examples/makeshack.multi-app.toml) — single Caddy bridging isolated `blog` and `api` networks plus static site
-- [`makeshack.toml`](../makeshack.toml) — legacy `v0.1.0` Rails + PostgreSQL + Caddy demo reference
+- [`makeshack.toml`](../makeshack.toml) — legacy Rails + PostgreSQL + Caddy demo reference (from `v0.1.0`; updated to `schema_version = "0.1.1"`)

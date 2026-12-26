@@ -27,7 +27,7 @@ rclone --config /tmp/rclone.conf copyto \
 ~~~
 
 ## 2. Decrypt and restore
-`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` via `/tmp/rclone.conf` (or an optional 3rd `[rclone-conf]` argument), decrypts and verifies its SHA-256 checksum in a temporary directory, moves it into `~/.local/share/stack/images/`, and calls `podman load`.
+`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` using the explicit 3rd `[rclone-conf]` argument (passed as `/tmp/rclone.conf` in the command below) or falling back to `$HOME/.config/stack/rclone.conf` restored from inside the backup archive (there is no implicit `/tmp/rclone.conf` fallback), decrypts and verifies its SHA-256 checksum in a temporary directory, moves it into `~/.local/share/stack/images/`, and calls `podman load`. It also handles optional pinned `postgres_image` / `caddy_image` digests (re-tagging them to the expected Quadlet tags), polls `https://localhost:8443/up` for up to 30s, writes logs to `~/.cache/stack/stack-restore.log` (`0600`), and supports `-v` / `--verbose`.
 ~~~bash
 chmod 600 /tmp/recovery.key
 /tmp/stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key /tmp/rclone.conf

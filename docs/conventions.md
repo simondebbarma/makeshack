@@ -29,7 +29,7 @@ All `scripts/*.sh` files are checked by `shellcheck` in CI.
 
 ## Download-verify-inspect-run
 
-Scripts that touch `sudo`, secrets, or systemd units (`setup-host.sh`, `setup-backup.sh`) are attached to GitHub Releases alongside `SHA256SUMS.txt`. Documentation recommends downloading, verifying with `sha256sum --ignore-missing -c SHA256SUMS.txt`, inspecting with `less`, and then running—never blind `curl | sudo bash`.
+Scripts that touch `sudo`, secrets, or systemd units (`setup-host.sh`, `setup-backup.sh`, `stack-backup.*`, `stack-restore.sh`) are attached to GitHub Releases alongside `SHA256SUMS.txt`. Documentation recommends downloading, verifying with `sha256sum --ignore-missing -c SHA256SUMS.txt`, inspecting with `less`, and then running—never blind `curl | sudo bash`.
 
 ## Safety and file ownership
 
