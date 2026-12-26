@@ -38,9 +38,9 @@ What `setup-host.sh` does:
 
 ```bash
 # Latest stable release
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
-# Or pin a specific tag / pre-release (GitHub /latest skips pre-releases)
+# Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.8/scripts/install.sh | MAKESHACK_VERSION=v0.1.8 bash
 ```
 
