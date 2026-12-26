@@ -53,7 +53,7 @@ Generates `<name>.container` in `~/.config/containers/systemd/`.
 | `network` | string | omitted | Single network mode (e.g. `"host"`) or declared network name. Cannot be combined with `networks`. |
 | `networks` | array of strings | `[]` | Each entry must match a declared `[networks.<id>]`. |
 | `ports` | array of strings | `[]` | Published port specs (e.g. `"127.0.0.1:3000:3000"`). Cannot be combined with `network = "host"`. |
-| `volumes` | array of strings | `[]` | Must be `<source>:<dest>[:opts]`. Named sources must match a declared `[volumes.<id>]`; path mounts start with `/`, `.`, or `%`. |
+| `volumes` | array of strings | `[]` | Must be `<source>:<dest>[:opts]`. Named sources must match a declared `[volumes.<id>]`; path mounts start with `/` or `%` (e.g., `%h/...`). Relative `.`-prefixed host paths are rejected because Quadlet requires absolute paths or named volumes. |
 | `env` | map of strings | `{}` | Inline environment variables (keys cannot contain `=`). Sorted deterministically. |
 | `env_files` | array of strings | `[]` | Paths to secret/config env files (e.g. `"%h/.config/stack/db.env"`). |
 | `depends_on` | array | `[]` | Each entry is either a service name string (`"db"`) or `{ service = "db", required = true/false }`. Self-dependencies, undeclared targets, and cycles are rejected. |
@@ -101,7 +101,7 @@ Generates `caddy.container` and `~/.config/stack/Caddyfile` with `admin off` enf
 | `upstream` | string | omitted | Reverse-proxy target (e.g. `"api:3000"`). Mutually exclusive with `root`. |
 | `root` | string | omitted | Static file root (e.g. `"/srv/static"`). Mutually exclusive with `upstream`. |
 
-Every route must specify **either** `upstream` or `root`—never both, never neither.
+Every route must specify **either** `upstream` or `root`—never both, never neither. Combining `path` and `root` emits `handle <path> { root * ...; file_server }`, which preserves the path prefix in filesystem lookups (unlike `handle_path`).
 
 ## Example manifests
 
