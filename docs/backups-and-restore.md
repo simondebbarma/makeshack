@@ -79,4 +79,4 @@ When you need to restore onto a blank host, follow the standalone runbook at the
 - `~/.cache/stack/stack-backup.log`
 - `~/.cache/stack/stack-restore.log`
 
-On failure, each script automatically prints the last 25 lines of its log and the full log path. Pass `-v` / `--verbose` (or set `MAKESHACK_VERBOSE=1`) to stream output directly instead. `makeshack backup --verbose` streams `journalctl --user -u stack-backup.service -f` while the unit runs.
+On failure, each script automatically prints the last 25 lines of its log and the full log path. Pass `-v` / `--verbose` (or set `MAKESHACK_VERBOSE=1`) to stream output directly instead. `makeshack backup --verbose` streams step summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager` while raw command logs remain in `~/.cache/stack/stack-backup.log` (falling back to running `~/.local/bin/stack-backup.sh` with `MAKESHACK_VERBOSE=1` when the unit is not installed).
