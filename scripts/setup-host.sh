@@ -325,12 +325,12 @@ check_rootless_netns() {
   elif [[ $EUID -eq 0 ]]; then
     if command -v runuser >/dev/null 2>&1; then
       set +e
-      netns_out="$(runuser -u "$TARGET_USER" -- env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
+      netns_out="$(cd / && runuser -u "$TARGET_USER" -- env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
       netns_rc=$?
       set -e
     elif command -v sudo >/dev/null 2>&1; then
       set +e
-      netns_out="$(sudo -H -u "$TARGET_USER" env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
+      netns_out="$(cd / && sudo -H -u "$TARGET_USER" env "${netns_env[@]}" podman unshare --rootless-netns true 2>&1)"
       netns_rc=$?
       set -e
     else
@@ -382,10 +382,16 @@ if [[ "$FAILED" == true ]]; then
   exit 1
 fi
 
-if [[ -x ./scripts/install.sh ]]; then
-  NEXT_CMD="./scripts/install.sh && ~/.local/bin/makeshack check"
+if [[ -n "${MAKESHACK_INSTALL_DIR:-}" ]]; then
+  printf -v CHECK_BIN '%q' "${MAKESHACK_INSTALL_DIR%/}/makeshack"
 else
-  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash && ~/.local/bin/makeshack check"
+  CHECK_BIN="~/.local/bin/makeshack"
+fi
+
+if [[ -x ./scripts/install.sh ]]; then
+  NEXT_CMD="./scripts/install.sh && ${CHECK_BIN} check"
+else
+  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash && ${CHECK_BIN} check"
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then

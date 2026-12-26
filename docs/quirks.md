@@ -29,8 +29,8 @@ signal (receive) peer=podman,
 > **Important (Ubuntu 26.04.1):** The shipped `/etc/apparmor.d/usr.bin.pasta` only includes:
 >
 > ```text
-> #include <tunables/global>
-> #include <abstractions/pasta>
+> include <tunables/global>
+> include <abstractions/pasta>
 > ```
 >
 > There is **no** `local/usr.bin.pasta` include, so creating `/etc/apparmor.d/local/usr.bin.pasta` alone silently does nothing.

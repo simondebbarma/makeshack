@@ -270,6 +270,19 @@ pub fn run_init(args: &InitArgs, home: Option<&str>) -> Result<InitOutcome, Init
     })
 }
 
+fn format_shell_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let is_safe = !raw.is_empty()
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | ':')
+        });
+    if is_safe {
+        raw
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
 pub fn format_next_steps(
     template: Template,
     manifest_path: Option<&Path>,
@@ -277,9 +290,12 @@ pub fn format_next_steps(
     style: &Style,
 ) -> Vec<String> {
     let apply_cmd = match manifest_path {
-        Some(path) => format!("makeshack apply --config {}", path.display()),
+        Some(path) => format!("makeshack apply --config {}", format_shell_path(path)),
         None => "makeshack apply".to_string(),
     };
+    let manifest_label = manifest_path
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "makeshack.toml".to_string());
     let dry_run_cmd = format!("{apply_cmd} --dry-run");
     let mut lines = Vec::new();
     match template {
@@ -302,27 +318,25 @@ pub fn format_next_steps(
             );
         }
         Template::App => {
-            lines.push(
-                "Edit image, host, and (optional) env_files in makeshack.toml first.".to_string(),
-            );
+            lines.push(format!(
+                "Edit image, host, and (optional) env_files in {manifest_label} first."
+            ));
             lines.push(style.dim("Next:").to_string());
             lines.push(format!("  {dry_run_cmd}"));
             lines.push(format!("  {apply_cmd}"));
         }
         Template::AppDb => {
-            lines.push(
-                "Edit image, host, and env_files in makeshack.toml first (create ~/.config/stack/db.env with mode 0600)."
-                    .to_string(),
-            );
+            lines.push(format!(
+                "Edit image, host, and env_files in {manifest_label} first (create ~/.config/stack/db.env with mode 0600)."
+            ));
             lines.push(style.dim("Next:").to_string());
             lines.push(format!("  {dry_run_cmd}"));
             lines.push(format!("  {apply_cmd}"));
         }
         Template::MultiApp => {
-            lines.push(
-                "Edit image, host, and env_files in makeshack.toml first (create ~/.config/stack/db.env and ~/.config/stack/api.env with mode 0600)."
-                    .to_string(),
-            );
+            lines.push(format!(
+                "Edit image, host, and env_files in {manifest_label} first (create ~/.config/stack/db.env and ~/.config/stack/api.env with mode 0600)."
+            ));
             lines.push(style.dim("Next:").to_string());
             lines.push(format!("  {dry_run_cmd}"));
             lines.push(format!("  {apply_cmd}"));
@@ -624,8 +638,24 @@ mod tests {
         assert!(reminder_idx < start_idx);
 
         let app = format_next_steps(Template::App, Some(cfg), false, &style).join("\n");
+        assert!(app.contains("in /tmp/test-site/makeshack.toml first."));
         assert!(app.contains("makeshack apply --config /tmp/test-site/makeshack.toml --dry-run"));
         assert!(app.contains("makeshack apply --config /tmp/test-site/makeshack.toml"));
         assert!(!app.contains("index.html"));
+
+        let app_db = format_next_steps(Template::AppDb, Some(cfg), false, &style).join("\n");
+        assert!(app_db.contains("in /tmp/test-site/makeshack.toml first"));
+        let multi = format_next_steps(Template::MultiApp, Some(cfg), false, &style).join("\n");
+        assert!(multi.contains("in /tmp/test-site/makeshack.toml first"));
+
+        let spaced = Path::new("/tmp/my site/makeshack.toml");
+        let spaced_out = format_next_steps(Template::App, Some(spaced), false, &style).join("\n");
+        assert!(spaced_out.contains("makeshack apply --config '/tmp/my site/makeshack.toml'"));
+
+        let quoted = Path::new("/tmp/bob's site/makeshack.toml");
+        let quoted_out = format_next_steps(Template::App, Some(quoted), false, &style).join("\n");
+        assert!(
+            quoted_out.contains("makeshack apply --config '/tmp/bob'\\''s site/makeshack.toml'")
+        );
     }
 }
