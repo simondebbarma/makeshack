@@ -229,7 +229,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 | :--- | :--- | :--- | :--- |
 | Ubuntu 26.04 (WSL2) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, `eject`, `backup`, `install.sh`) |
 | Raspberry Pi 4 (Debian 13 / Trixie) | `aarch64` | `5.4.2` | Verified (`check`, `apply`, `eject`, `install.sh`) |
-| Ubuntu 26.04 VPS (HTTPS + AppArmor) | `x86_64` | `5.x` | Pending final field check |
+| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, multi-container reverse proxy, internal TLS, zero-restart `eject`, post-eject `restart` & reboot auto-start via `linger`; requires `usr.bin.pasta` AppArmor fix — see [quirks](docs/quirks.md#apparmor--rootless-user-namespaces)); public `:80`/`:443` ACME pending; offsite backups/restore deferred to `v0.2.0` |
 
 <details>
 <summary>Repository layout</summary>
