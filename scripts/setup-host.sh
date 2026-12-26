@@ -385,6 +385,8 @@ fi
 if [[ -n "${MAKESHACK_INSTALL_DIR:-}" ]]; then
   printf -v CHECK_BIN '%q' "${MAKESHACK_INSTALL_DIR%/}/makeshack"
 else
+  # Printed literally as a copy-paste hint (do not expand ~ when run via sudo).
+  # shellcheck disable=SC2088
   CHECK_BIN="~/.local/bin/makeshack"
 fi
 
