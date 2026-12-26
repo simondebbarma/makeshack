@@ -120,12 +120,12 @@ Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>
 
 > **Options & exit codes:** Top-level `-h`/`--help` and `-V`/`--version` are supported. `init`, `status`, `apply`, and `eject` accept inline `--flag=value` syntax. Unlike `apply`, `eject` accepts `--systemd-dir` or `--stack-dir` independently. General exit codes: `0` success, `1` runtime/check failure, `2` usage/parse/status-probe error.
 >
-> **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`).
+> **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`). `setup-host.sh --check-only` (and `--verbose`) skips creating `~/.cache/stack/setup-host.log`.
 
 <details>
 <summary>Stale-unit warning behavior (safe by default)</summary>
 
-When you rename or remove a service, volume, or network from `makeshack.toml` and run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` for files starting with `# managed-by: makeshack` that are no longer in your manifest:
+When you rename or remove a service, volume, or network from `makeshack.toml` and run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` (or `--systemd-dir`) for files starting with `# managed-by: makeshack` that are no longer in your manifest:
 
 ```text
 WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/old-worker.container
@@ -194,7 +194,7 @@ upstream = "api:3000"
 * [`examples/makeshack.static-site.toml`](examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
 * [`examples/makeshack.generalized.toml`](examples/makeshack.generalized.toml) — Postgres + API + Caddy reverse proxy
 * [`examples/makeshack.multi-app.toml`](examples/makeshack.multi-app.toml) — single Caddy bridging isolated `blog` and `api` networks plus static site
-* [`makeshack.toml`](makeshack.toml) — legacy `v0.1.0` full-stack demo reference (Rails + Postgres + Caddy; kept alongside `examples/rails-demo/` until `v0.2.0` generalizes backups)
+* [`makeshack.toml`](makeshack.toml) — legacy Rails + PostgreSQL + Caddy demo reference (from `v0.1.0`; updated to `schema_version = "0.1.1"`; kept alongside `examples/rails-demo/` until `v0.2.0` generalizes backups)
 
 </details>
 
@@ -241,7 +241,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`scripts/setup-host.sh`](scripts/setup-host.sh) — optional pre-CLI host setup (checks `podman >= 5.4.0`, packages, linger, optional low-port sysctl)
 * [`scripts/install.sh`](scripts/install.sh) — cross-arch SHA-256-verified non-interactive binary installer
 * [`scripts/setup-backup.sh`](scripts/setup-backup.sh) — guided `age` public-key and S3-compatible `[backups]` setup (demo script/timer opt-in)
-* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`stack-backup.service`](scripts/stack-backup.service) / [`stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
+* [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) / [`scripts/stack-backup.service`](scripts/stack-backup.service) / [`scripts/stack-backup.timer`](scripts/stack-backup.timer) — demo/reference backup & clean-room restore templates
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`)
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` binary & helper-script release pipeline with `SHA256SUMS.txt` (gated on checks)
 * [`docs/`](docs/) — plain Markdown guides ([getting started](docs/getting-started.md), [schema](docs/schema.md), [backups & restore](docs/backups-and-restore.md), [quirks](docs/quirks.md), [conventions](docs/conventions.md))

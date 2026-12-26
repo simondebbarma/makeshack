@@ -39,7 +39,7 @@ By default, Linux restricts unprivileged users from binding ports below `1024` (
 Makeshack never enables Caddy's runtime admin API. Reloading Caddy config happens through standard unit restarts/reloads, keeping runtime state strictly equal to the file on disk.
 
 ### Stale managed units are warned, never auto-deleted
-If you rename or remove a network, volume, or service in `makeshack.toml` and re-run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` for files starting with `# managed-by: makeshack` that are no longer in your manifest and prints:
+If you rename or remove a network, volume, or service in `makeshack.toml` and re-run `makeshack apply`, Makeshack scans `~/.config/containers/systemd/` (or `--systemd-dir`) for files starting with `# managed-by: makeshack` that are no longer in your manifest and prints:
 
 ```text
 WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/old-worker.container
