@@ -27,6 +27,8 @@ rclone --config /tmp/rclone.conf copyto \
   "/tmp/<BACKUP_FILE>.tar.age"
 ~~~
 
+*(Replace `backups` with your configured `[backup].remote` name if customized.)*
+
 ## 2. Decrypt and restore
 
 ```text

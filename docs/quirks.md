@@ -82,7 +82,7 @@ WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/o
 It never deletes them automatically so running workloads and data stay safe. Disable, remove, and run `systemctl --user daemon-reload` yourself once verified.
 
 ### `--systemd-dir`, `--stack-dir`, and `--user-systemd-dir` pairing on `apply`
-`makeshack apply` refuses a partial override (passing only `--systemd-dir` or only `--stack-dir`) so a test or staging run cannot accidentally write half its output into live defaults under `$HOME`. When `[backup]` is enabled, `--user-systemd-dir` is also required alongside `--systemd-dir` and `--stack-dir` so staged runs never touch `$HOME/.config/systemd/user`. Passing `--systemd-dir` or `--user-systemd-dir` disables automatic `systemctl --user daemon-reload`.
+`makeshack apply` refuses partial overrides (passing only `--systemd-dir`, only `--stack-dir`, or `--user-systemd-dir` without `--systemd-dir` and `--stack-dir`) so a test or staging run cannot accidentally mix temporary output with live defaults under `$HOME`. When `[backup]` is enabled, `--user-systemd-dir` is also required alongside `--systemd-dir` and `--stack-dir` so staged runs never touch `$HOME/.config/systemd/user`. Passing `--systemd-dir` or `--user-systemd-dir` disables automatic `systemctl --user daemon-reload`, and staged runs skip probing `$HOME/.local/bin/stack-backup.sh`.
 
 Note that the generated `caddy.container` always mounts `%h/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro` regardless of `--stack-dir`, so staged units still point at the standard runtime path once installed.
 

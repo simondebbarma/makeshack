@@ -93,7 +93,7 @@ In `v0.2.0`, backups are manifest-driven:
 
 1. Bump `schema_version = "0.2.0"`, add a `[backup]` section to `makeshack.toml`, and run `makeshack apply` to generate `~/.config/stack/backup.spec` and `~/.config/systemd/user/stack-backup.{service,timer}`.
    - Opt-in examples: [`backup-static-site`](../examples/makeshack.backup-static-site.toml), [`backup-app-db`](../examples/makeshack.backup-app-db.toml), [`backup-multi-app`](../examples/makeshack.backup-multi-app.toml).
-2. Run `setup-backup.sh` to write `~/.config/stack/backup.pub` (public key only), `~/.config/stack/rclone.conf` (`0600`), and `~/.config/stack/backup.env` (`0600`), install the generic `stack-backup.sh` runner (`0700`), and enable the daily timer:
+2. Run `setup-backup.sh` to write `~/.config/stack/backup.pub` (public key only), `~/.config/stack/rclone.conf` (`0600`), and `~/.config/stack/backup.env` (`0600`), install the generic `stack-backup.sh` runner (`0700`), and offer to enable the backup timer:
 
 ```bash
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh

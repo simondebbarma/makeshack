@@ -84,7 +84,15 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ## SQLite in `v0.2.0`
 
-First-class `kind = "sqlite"` is planned for `v0.2.1` and is currently rejected during schema validation. In `v0.2.0`, use `kind = "command"` (for example, invoking `sqlite3 <path> ".backup '/dev/stdout'"` in `dump_cmd` and restoring to a clean target in `restore_cmd`).
+First-class `kind = "sqlite"` is planned for `v0.2.1` and is currently rejected during schema validation. In `v0.2.0`, use `kind = "command"` with a WAL-safe backup into a cleaned-up temp file (avoid `.backup '/dev/stdout'`, since SQLite's `.backup` expects a seekable file path on many builds) or use `.dump` for SQL text:
+
+```toml
+[backup.databases.app_sqlite]
+kind = "command"
+service = "app"
+dump_cmd = ["sh", "-c", "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT && sqlite3 /data/app.db \".backup '$tmp'\" && cat \"$tmp\""]
+restore_cmd = ["sh", "-c", "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT && cat > \"$tmp\" && rm -f /data/app.db-wal /data/app.db-shm && mv -f \"$tmp\" /data/app.db"]
+```
 
 > **WAL & volume ordering caveat:**
 > - Either stop the writer before dumping or use a WAL-safe online backup mechanism (`.backup`), so the dump is consistent with active `-wal`/`-shm` sidecar files.
@@ -111,7 +119,7 @@ databases/
   <id>.sql.gz           # postgres dumps
   <id>.dump.gz          # command hook dumps
 volumes/
-  <name>.tar.gz         # exported Podman named volumes (excluding excluded volumes)
+  <vol_key>.tar.gz      # exported Podman named volumes (excluding excluded volumes)
 files/
   stack/                # backup.spec, backup.pub, backup.env, Caddyfile, optional rclone.conf
   env/<index>-<name>    # service env_files
@@ -130,10 +138,11 @@ Follow the standalone runbook at the repository root when restoring onto a blank
 
 Before writing anything to `$HOME` or external paths, `stack-restore.sh` enforces:
 
-- **Checksum verification:** validates `meta/checksums.sha256` against every archived file before restoration starts.
-- **Outer and inner tarball checks:** rejects absolute paths (`/*`), `..` traversal components, unsafe symlink/hardlink targets, and forbidden special file types (block/char devices, FIFOs, sockets). Single-file `files/paths/*` archives must contain exactly one matching entry.
+- **Checksum verification:** validates `meta/checksums.sha256` against every archived file (and verifies required entries such as `meta/images.tsv`, `meta/paths.tsv`, `files/stack/backup.spec`, `files/stack/backup.pub`, `files/stack/backup.env`, `bin/stack-backup.sh`, and declared stack/volume/database files are listed) before restoration starts.
+- **Outer and inner tarball checks:** rejects absolute paths (`/*`), `..` traversal components, unsafe symlink/hardlink targets, and forbidden special file types (block/char devices, FIFOs, sockets). Single-file `files/paths/*` archives must contain exactly one matching regular file entry.
 - **Rootless writability pre-check:** verifies every target directory, file, and custom OCI destination (including absolute `paths` outside `$HOME`) is writable by the unprivileged user before modifying the filesystem.
-- **No silent overwrites:** refuses to overwrite existing non-empty Quadlets, stack files, env files, or `stack-backup.sh` without `--force`.
+- **No silent overwrites or symlink traversal:** refuses to overwrite existing non-empty Quadlets, stack files, env files, custom `oci_dest` targets, `stack-backup.sh`, or directory symlinks without `--force`. When `--force` is passed, files are replaced with `cp --remove-destination` and existing directory symlinks are unlinked before extraction so `--force` never writes through symlinks.
+- **Bounded HTTP healthchecks:** validates `http://`/`https://` URLs and clamps `curl`'s `--connect-timeout` (max 5s) and `--max-time` to the remaining `timeout_secs` budget. Set `service` on `[[backup.healthchecks]]` to get a targeted `journalctl` hint if an HTTP check fails while containers still appear `running`.
 
 ## Quiet output, logs, and troubleshooting
 

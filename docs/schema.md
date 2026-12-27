@@ -138,9 +138,9 @@ When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 
 - **Units:** all declared `.network`, `.volume`, and `.container` filenames (sorted).
 - **Stack file:** `Caddyfile` when `[caddy]` is present.
-- **`env_files`:** deduplicated and sorted across all `[services.*].env_files`.
+- **`env_files`:** deduplicated and sorted across all `[services.*].env_files`. Must be absolute or `%h/...` with no `..` segments.
 - **Named volumes:** all `[volumes.*]` except `exclude_volumes` and volumes auto-excluded by Postgres hooks.
-- **Bind mounts:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) are auto-included under `path`. External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`.
+- **Bind mounts:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) must be valid backup paths (no `..` segments) and are auto-included under `path`. Normalized-duplicate `paths` (e.g. with and without trailing `/`) are deduplicated. External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`.
 - **Local images:** `localhost/*` service images not covered by `[backup.images.*]` record a warning on `BackupIr`.
 - **TSV safety:** `\t`, `\n`, `\r`, and `\0` are rejected in all `backup.spec` fields. Optional sentinel-bearing fields (`healthcheck.service`, `archive`) reject literal `"-"` because `"-"` encodes absence in `backup.spec`. Literal `"-"` remains allowed in `db_cmd_*` argv elements (e.g., `psql -f -`).
 
@@ -150,8 +150,8 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 
 - **`kind = "postgres"`:**
   - `service` (required): declared service key.
-  - `user` (optional): inferred from `[services.<svc>].env.POSTGRES_USER` if omitted.
-  - `database` (optional): inferred from `[services.<svc>].env.POSTGRES_DB` if omitted.
+  - `user` (optional): inferred from `[services.<svc>].env.POSTGRES_USER` if omitted; must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no `..`).
+  - `database` (optional): inferred from `[services.<svc>].env.POSTGRES_DB` if omitted; must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no `..`).
   - `password_env` (default `"POSTGRES_PASSWORD"`): matches `^[A-Za-z_][A-Za-z0-9_]*$`.
   - `ready_timeout_secs` (default `30`): must be `>= 1`.
   - `env_files` are intentionally not inspected — if `user` or `database` is missing from both `[backup.databases.<id>]` and inline `[services.<svc>].env`, parsing fails with an explicit error.
@@ -167,7 +167,7 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 
 | Field | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
-| `service` | string | **required** | Declared service key. |
+| `service` | string | **required** | Declared service key. At most one `[backup.images.*]` entry is allowed per service. |
 | `strategy` | string | inferred | `"file"`, `"save"`, or `"skip"`. Inferred as `"file"` when `archive` is set; otherwise required. |
 | `archive` | string | omitted | Required for `"file"`, forbidden for `"save"`/`"skip"`. Absolute or `%h/...`, no `..` segments. |
 
@@ -179,7 +179,7 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 | `insecure` | bool | `false` | Allows self-signed TLS certs when checking. |
 | `expect_status` | integer | `200` | Must be in `100..=599`. |
 | `timeout_secs` | integer | `30` | Must be `>= 1`. |
-| `service` | string | omitted | Declared service key or `"caddy"` when `[caddy]` exists (literal `"-"` rejected). |
+| `service` | string | omitted | Declared service key or `"caddy"` when `[caddy]` exists (literal `"-"` rejected). When set, restore prints a `journalctl` hint if this HTTP check fails while containers still appear `running`. |
 
 ## Example manifests
 
