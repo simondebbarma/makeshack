@@ -128,8 +128,8 @@ When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 | `randomized_delay` | string | `"15m"` | Systemd `RandomizedDelaySec=`; same validation as `schedule`. |
 | `persistent` | bool | `true` | Systemd `Persistent=`. |
 | `exclude_volumes` | array of strings | `[]` | Each entry must match a declared `[volumes.<id>]`. |
-| `paths` | array of strings | `[]` | Extra host paths (absolute or `%h/...`, no `..` segments, no `\t`/`\r`/`\n`/`\0`). |
-| `exclude_paths` | array of strings | `[]` | Excludes bind mounts from `%h/.config/stack/` auto-discovery or suppresses external-mount warnings. |
+| `paths` | array of strings | `[]` | Extra host paths (absolute or `%h/...`, no `..` segments, no `\`, no `\t`/`\r`/`\n`/`\0`). Unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). |
+| `exclude_paths` | array of strings | `[]` | Excludes bind mounts from `%h/.config/stack/` auto-discovery or suppresses external-mount warnings (no `\` or `..` segments). |
 | `databases` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
 | `images` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
 | `healthchecks` | array of tables | `[]` | See `[[backup.healthchecks]]`. |
@@ -138,9 +138,9 @@ When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 
 - **Units:** all declared `.network`, `.volume`, and `.container` filenames (sorted).
 - **Stack file:** `Caddyfile` when `[caddy]` is present.
-- **`env_files`:** deduplicated and sorted across all `[services.*].env_files`. Must be absolute or `%h/...` with no `..` segments.
+- **`env_files`:** deduplicated and sorted across all `[services.*].env_files`. Must be absolute or `%h/...` with no `..` segments and no `\`.
 - **Named volumes:** all `[volumes.*]` except `exclude_volumes` and volumes auto-excluded by Postgres hooks.
-- **Bind mounts:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) must be valid backup paths (no `..` segments) and are auto-included under `path`. Normalized-duplicate `paths` (e.g. with and without trailing `/`) are deduplicated. External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`.
+- **Bind mounts & backup paths:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) must be valid backup paths (no `..` segments, no `\`) and are auto-included under `path`. Normalized-duplicate `paths` (e.g. with and without trailing `/`) are deduplicated. Bind-mounting `%h/.config/stack` (with or without trailing `/`) skips auto-discovery with a warning (suppressible by adding `%h/.config/stack` to `exclude_paths`). `[backup].paths` unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`. `\` is rejected in all backup paths (`[backup].paths`, `[backup].exclude_paths`, `env_files`, `archive`, and auto-discovered bind mounts under `%h/.config/stack/`).
 - **Local images:** `localhost/*` service images not covered by `[backup.images.*]` record a warning on `BackupIr`.
 - **TSV safety:** `\t`, `\n`, `\r`, and `\0` are rejected in all `backup.spec` fields. Optional sentinel-bearing fields (`healthcheck.service`, `archive`) reject literal `"-"` because `"-"` encodes absence in `backup.spec`. Literal `"-"` remains allowed in `db_cmd_*` argv elements (e.g., `psql -f -`).
 
@@ -169,7 +169,9 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 | :--- | :--- | :--- | :--- |
 | `service` | string | **required** | Declared service key. At most one `[backup.images.*]` entry is allowed per service. |
 | `strategy` | string | inferred | `"file"`, `"save"`, or `"skip"`. Inferred as `"file"` when `archive` is set; otherwise required. |
-| `archive` | string | omitted | Required for `"file"`, forbidden for `"save"`/`"skip"`. Absolute or `%h/...`, no `..` segments. |
+| `archive` | string | omitted | Required for `"file"`, forbidden for `"save"`/`"skip"`. Absolute or `%h/...`, no `..` segments, no `\`. |
+
+> **`strategy = "skip"` behavior:** Records `none` in `meta/images.tsv` and causes `stack-restore.sh` to run `podman pull <expected_tag>` (with a warning). On a blank host, this fails for `localhost/*` images unless they are pre-loaded before running restore.
 
 ### `[[backup.healthchecks]]`
 

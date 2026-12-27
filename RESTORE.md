@@ -43,10 +43,12 @@ chmod 600 /tmp/recovery.key
 What `stack-restore.sh` does:
 - Verifies `meta/format.txt` (`format_version=2`, `spec_version=1`), `meta/checksums.sha256`, and outer/inner tarball safety (rejects `/*`, `..` traversal, unsafe links, and special device files) before writing any file.
 - Checks rootless writability for every restore target before proceeding. If your backup includes absolute external `paths` outside `$HOME` (for example `/etc/...`), they must already be writable by the unprivileged restore user (or adjusted before running restore).
-- Restores Quadlets, `~/.config/stack/*`, env files, paths, `~/.config/systemd/user/stack-backup.{service,timer}`, and `~/.local/bin/stack-backup.sh` (refuses to overwrite existing non-empty target files unless `--force` is passed).
+- Restores Quadlets, `~/.config/stack/*`, env files, paths, `~/.config/systemd/user/stack-backup.{service,timer}`, and `~/.local/bin/stack-backup.sh`. Without `--force`, Quadlets refuse any existing file or symlink (`-e` / `-L`, including 0-byte files); stack files, env files, file-kind `paths`, systemd-user units, custom `oci_dest` targets, and `stack-backup.sh` refuse non-empty files or symlinks (`-s` / `-L`); and directory targets refuse symlinks (`-L`).
 - Pulls pinned image digests (re-tagging to the expected service tags) or downloads, decrypts, checksum-verifies, and loads `oci` archives from object storage.
   - The 3rd `[rclone-conf]` argument is **optional** when the backup contains zero `oci` archives, or when `files/stack/rclone.conf` was embedded in the archive (`include_rclone_conf = true`). There is no implicit `/tmp/rclone.conf` fallback.
 - Imports volumes, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
+  - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first.
+  - `stack-restore.sh` **exits `0`** (with warnings and targeted `journalctl` hints) when post-start HTTP healthchecks fail or containers appear unhealthy/not running after restore, so automated callers should inspect output/logs or run their own readiness check.
 - Writes logs to `~/.cache/stack/stack-restore.log` (`0600`); pass `-v` / `--verbose` to stream output directly.
 
 > **Retention note:** Keep the R2 **Default Multipart Abort Rule** enabled, and scope any age-based expiry rule (e.g., 30–90 days) strictly to the `backups/` prefix so content-addressed archives under `images/` never expire out from under older backups.
