@@ -1540,7 +1540,11 @@ fn format_backup_next_hint(stack_dir: &Path, backup_runner: Option<&Path>) -> St
     });
     let creds_missing = ["backup.pub", "rclone.conf", "backup.env"]
         .into_iter()
-        .any(|name| !stack_dir.join(name).is_file());
+        .any(|name| {
+            !fs::symlink_metadata(stack_dir.join(name))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        });
 
     if runner_missing || creds_missing {
         "run 'scripts/setup-backup.sh' to install stack-backup.sh and configure credentials, then run 'makeshack backup' (or 'systemctl --user enable --now stack-backup.timer' to schedule).".to_string()
@@ -2864,6 +2868,20 @@ cmd = "date +%s"
             assert!(
                 hint_symlink.contains("scripts/setup-backup.sh"),
                 "got: {hint_symlink}"
+            );
+
+            // Regular runner + symlinked credential -> setup-backup.sh
+            fs::remove_file(&runner).unwrap();
+            fs::write(&runner, "#!/bin/sh\necho 1\n").unwrap();
+            let cred_target = base.join("real-backup.pub");
+            let cred_path = stack_dir.join("backup.pub");
+            fs::write(&cred_target, "age1test\n").unwrap();
+            fs::remove_file(&cred_path).unwrap();
+            symlink(&cred_target, &cred_path).unwrap();
+            let hint_cred_symlink = format_backup_next_hint(&stack_dir, Some(&runner));
+            assert!(
+                hint_cred_symlink.contains("scripts/setup-backup.sh"),
+                "got: {hint_cred_symlink}"
             );
         }
 

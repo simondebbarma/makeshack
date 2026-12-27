@@ -2048,4 +2048,28 @@ for n33_spec in \
 done
 rpass "remaining checksums.sha256 omission cases rejected before any \$HOME write"
 
+# -----------------------------------------------------------------------------
+# Restore Negative Test 34: default OCI destination writability pre-check
+# -----------------------------------------------------------------------------
+n34_dir="${TEST_ROOT}/n34-extract"
+mkdir -p "$n34_dir"
+tar -xf "$r3_archive" -C "$n34_dir"
+awk -F'\t' 'BEGIN{OFS="\t"} $3=="oci"{$6="-"} {print}' "${n34_dir}/meta/images.tsv" > "${n34_dir}/meta/images.tsv.new"
+mv "${n34_dir}/meta/images.tsv.new" "${n34_dir}/meta/images.tsv"
+rebuild_checksums "$n34_dir"
+n34_archive="${TEST_ROOT}/n34-default-oci.tar.age"
+tar -cf "$n34_archive" -C "$n34_dir" .
+
+n34_home="${TEST_ROOT}/n34-home"
+n34_bin="${TEST_ROOT}/n34-bin"
+n34_state="${TEST_ROOT}/n34-state"
+mkdir -p "${n34_home}/.local/share/stack/images/web.oci.tar"
+create_restore_mocks "$n34_bin" "$n34_state"
+if n34_out="$(HOME="$n34_home" PATH="${n34_bin}:${PATH}" MOCK_STATE_DIR="$n34_state" "$RESTORE_SCRIPT" --force "$n34_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected unwritable/conflicting default OCI destination to fail in Step 3"
+fi
+assert_contains "$n34_out" "OCI image destination (web)" "error names OCI image destination"
+assert_file_missing "${n34_home}/.config" "default OCI writability failure must not write to ~/.config"
+rpass "default OCI destination writability pre-checked before any \$HOME write"
+
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

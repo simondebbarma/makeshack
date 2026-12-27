@@ -1328,10 +1328,14 @@ step_restore_files() {
 
   check_file_writability "${HOME}/.local/bin/stack-backup.sh" "bin/stack-backup.sh"
 
-  # Pre-check custom OCI destination writability if any
+  # Pre-check OCI destination writability (custom or default)
   for i in "${!IMG_IDS[@]}"; do
-    if [[ "${IMG_KINDS[$i]}" == "oci" && "${IMG_DESTS[$i]}" != "-" ]]; then
-      oci_dest_resolved="$(resolve_path_spec "${IMG_DESTS[$i]}" "meta/images.tsv:${IMG_IDS[$i]}")"
+    if [[ "${IMG_KINDS[$i]}" == "oci" ]]; then
+      if [[ "${IMG_DESTS[$i]}" != "-" ]]; then
+        oci_dest_resolved="$(resolve_path_spec "${IMG_DESTS[$i]}" "meta/images.tsv:${IMG_IDS[$i]}")"
+      else
+        oci_dest_resolved="${HOME}/.local/share/stack/images/${IMG_IDS[$i]}.oci.tar"
+      fi
       check_file_writability "$oci_dest_resolved" "OCI image destination (${IMG_IDS[$i]})"
     fi
   done

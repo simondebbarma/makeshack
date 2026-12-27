@@ -313,23 +313,25 @@ fn validate_cmd_argv(field: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn normalize_path_for_match(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut prev_slash = false;
-    for ch in path.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
-            }
-        } else {
-            out.push(ch);
-            prev_slash = false;
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        parts.push(seg);
     }
-    if out.len() > 1 && out.ends_with('/') {
-        out.pop();
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
     }
-    out
 }
 
 fn resolve_postgres_field(
@@ -404,8 +406,8 @@ pub(crate) fn lower_backup(
             }
             _ => {}
         }
-        if explicit_path_norms.insert(norm) {
-            explicit_paths.insert(path.clone());
+        if explicit_path_norms.insert(norm.clone()) {
+            explicit_paths.insert(norm);
         }
     }
 
@@ -674,8 +676,8 @@ pub(crate) fn lower_backup(
         }
         if norm.starts_with("%h/.config/stack/") {
             validate_backup_path(&format!("{owner}.volumes"), src)?;
-            if included_path_norms.insert(norm) {
-                paths_set.insert(src.to_string());
+            if included_path_norms.insert(norm.clone()) {
+                paths_set.insert(norm);
             }
         } else if !explicit_path_norms.contains(&norm) {
             warnings.push(format!(
@@ -1578,19 +1580,20 @@ image = "alpine"
 volumes = [
   "%h/.config/stack/site/:/srv/static:ro",
   "%h/.config/stack//site:/srv/static2:ro",
+  "%h/.config/stack/./site/.:/srv/static3:ro",
   "%h/.config/stack//extra:/srv/extra:ro",
-  "%h/.config/stack/extra/:/srv/extra2:ro",
+  "%h/.config/stack/./extra/:/srv/extra2:ro",
 ]
 
 [backup]
-paths = ["%h/.config/stack/site", "%h/.config/stack/site/", "%h/.config/stack//site"]
+paths = ["%h/.config/stack/site", "%h/.config/stack/site/", "%h/.config/stack//site", "%h/.config/stack/./site"]
 "#;
         let ir = parse_stack(raw).unwrap();
         let b = ir.backup.as_ref().unwrap();
         assert_eq!(
             b.paths,
             vec![
-                "%h/.config/stack//extra".to_string(),
+                "%h/.config/stack/extra".to_string(),
                 "%h/.config/stack/site".to_string(),
             ]
         );
@@ -1602,11 +1605,20 @@ paths = ["%h/.config/stack/site", "%h/.config/stack/site/", "%h/.config/stack//s
             "%h/.config/stack",
             "%h/.config/stack/",
             "%h/.config/stack//",
+            "%h/.config/stack/.",
+            "%h/.config/stack/./",
+            "%h/./.config/stack",
+            "%h/./.config/./stack/.",
             "%h/.config",
             "%h/.config/",
+            "%h/.config/.",
+            "%h/.",
+            "%h/./",
             "%h//",
             "/",
             "//",
+            "/.",
+            "/./",
         ] {
             let raw = format!(
                 r#"
@@ -1635,6 +1647,8 @@ image = "alpine"
 volumes = [
   "%h/.config/stack:/stack:ro",
   "%h/.config/stack/:/stack2:ro",
+  "%h/.config/stack/.:/stack3:ro",
+  "%h/./.config/stack:/stack4:ro",
   "%h/.config:/cfg:ro",
   "%h/.config/stack//Caddyfile:/etc/caddy/Caddyfile:ro",
 ]
@@ -1648,13 +1662,13 @@ volumes = [
             "stack root, ancestor, and Caddyfile must not be auto-discovered: {:?}",
             b.paths
         );
-        assert_eq!(b.warnings.len(), 3, "unexpected warnings: {:?}", b.warnings);
+        assert_eq!(b.warnings.len(), 5, "unexpected warnings: {:?}", b.warnings);
         assert!(
             b.warnings
                 .iter()
                 .filter(|w| w.contains("skipping auto-discovery") && w.contains("%h/.config/stack"))
                 .count()
-                == 2
+                == 4
         );
         assert!(b
             .warnings
@@ -1669,6 +1683,8 @@ image = "alpine"
 volumes = [
   "%h/.config/stack:/stack:ro",
   "%h/.config/stack/:/stack2:ro",
+  "%h/.config/stack/.:/stack3:ro",
+  "%h/./.config/stack:/stack4:ro",
   "%h/.config:/cfg:ro",
 ]
 
