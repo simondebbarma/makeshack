@@ -1,0 +1,11 @@
+# managed-by: makeshack
+[Unit]
+Description=Makeshack encrypted offsite backup timer
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

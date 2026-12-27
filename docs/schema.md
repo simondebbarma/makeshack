@@ -1,6 +1,6 @@
 # `makeshack.toml` Schema Reference
 
-Makeshack uses `schema_version = "0.1.1"` (`"1"` is also accepted, and omitting it is allowed). All tables use strict parsing (`deny_unknown_fields`), so typos and legacy v0.1 keys fail immediately with line and field errors.
+Makeshack accepts `schema_version = "0.2.0"`, `"0.1.1"`, `"1"`, or omitted. All tables use strict parsing (`deny_unknown_fields`), so typos and legacy v0.1 keys fail immediately with line and field errors.
 
 String fields cannot contain newlines (`\n`, `\r`) or NUL bytes (`\0`).
 
@@ -108,6 +108,80 @@ Generates `caddy.container` and `~/.config/stack/Caddyfile` with `admin off` enf
 | `root` | string | omitted | Static file root (e.g. `"/srv/static"`). Mutually exclusive with `upstream`. |
 
 Every route must specify **either** `upstream` or `root`—never both, never neither. Combining `path` and `root` emits `handle <path> { root * ...; file_server }`, which preserves the path prefix in filesystem lookups (unlike `handle_path`).
+
+## `[backup]` (`schema_version = "0.2.0"`)
+
+Optional manifest-driven backup & restore configuration. Omitting `[backup]` or setting `enabled = false` renders zero backup files.
+
+When enabled, `src/backup.rs` models three generated files (all prefixed with `# managed-by: makeshack`):
+
+- `~/.config/stack/backup.spec` — deterministic TSV manifest (`schema\t1`)
+- `~/.config/systemd/user/stack-backup.service` — `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh`
+- `~/.config/systemd/user/stack-backup.timer` — systemd timer unit driven by `schedule`, `persistent`, and `randomized_delay`
+
+> **Note:** In Slice 1, `[backup]` is parsed, validated, auto-discovered, and rendered by `backup::render_backup_files(&ir)`. Wiring file writing into `makeshack apply` and updating shell scripts follows in later slices.
+
+| Field | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `enabled` | bool | `true` | Setting `false` renders zero backup files. |
+| `remote` | string | `"backups"` | Matches `^[A-Za-z0-9][A-Za-z0-9._-]*$`, no `..`. |
+| `include_rclone_conf` | bool | `true` | Controls whether `rclone.conf` is included in backups. |
+| `schedule` | string | `"daily"` | Systemd `OnCalendar=`; single-line, non-empty, no `%`, no `\t`/`\r`/`\n`/`\0`. |
+| `randomized_delay` | string | `"15m"` | Systemd `RandomizedDelaySec=`; same validation as `schedule`. |
+| `persistent` | bool | `true` | Systemd `Persistent=`. |
+| `exclude_volumes` | array of strings | `[]` | Each entry must match a declared `[volumes.<id>]`. |
+| `paths` | array of strings | `[]` | Extra host paths (absolute or `%h/...`, no `..` segments, no `\t`/`\r`/`\n`/`\0`). |
+| `exclude_paths` | array of strings | `[]` | Excludes bind mounts from `%h/.config/stack/` auto-discovery or suppresses external-mount warnings. |
+| `databases` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
+| `images` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
+| `healthchecks` | array of tables | `[]` | See `[[backup.healthchecks]]`. |
+
+### Auto-discovery & validation
+
+- **Units:** all declared `.network`, `.volume`, and `.container` filenames (sorted).
+- **Stack file:** `Caddyfile` when `[caddy]` is present.
+- **`env_files`:** deduplicated and sorted across all `[services.*].env_files`.
+- **Named volumes:** all `[volumes.*]` except `exclude_volumes` and volumes auto-excluded by Postgres hooks.
+- **Bind mounts:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) are auto-included under `path`. External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`.
+- **Local images:** `localhost/*` service images not covered by `[backup.images.*]` record a warning on `BackupIr`.
+- **TSV safety:** `\t`, `\n`, `\r`, and `\0` are rejected in all `backup.spec` fields. Optional sentinel-bearing fields (`healthcheck.service`, `archive`) reject literal `"-"` because `"-"` encodes absence in `backup.spec`. Literal `"-"` remains allowed in `db_cmd_*` argv elements (e.g., `psql -f -`).
+
+### `[backup.databases.<id>]`
+
+Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1` and rejected cleanly).
+
+- **`kind = "postgres"`:**
+  - `service` (required): declared service key.
+  - `user` (optional): inferred from `[services.<svc>].env.POSTGRES_USER` if omitted.
+  - `database` (optional): inferred from `[services.<svc>].env.POSTGRES_DB` if omitted.
+  - `password_env` (default `"POSTGRES_PASSWORD"`): matches `^[A-Za-z_][A-Za-z0-9_]*$`.
+  - `ready_timeout_secs` (default `30`): must be `>= 1`.
+  - `env_files` are intentionally not inspected — if `user` or `database` is missing from both `[backup.databases.<id>]` and inline `[services.<svc>].env`, parsing fails with an explicit error.
+  - Any named volume mounted on `service` at `/var/lib/postgresql` or `/var/lib/postgresql/data` is auto-excluded with reason `database:<id>`.
+- **`kind = "command"`:**
+  - `service` (required): declared service key.
+  - `dump_cmd` (required): non-empty argv array.
+  - `restore_cmd` (required): non-empty argv array.
+  - `ready_cmd` (optional): non-empty argv array when set.
+  - `ready_timeout_secs` (default `30`): must be `>= 1`.
+
+### `[backup.images.<id>]`
+
+| Field | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `service` | string | **required** | Declared service key. |
+| `strategy` | string | inferred | `"file"`, `"save"`, or `"skip"`. Inferred as `"file"` when `archive` is set; otherwise required. |
+| `archive` | string | omitted | Required for `"file"`, forbidden for `"save"`/`"skip"`. Absolute or `%h/...`, no `..` segments. |
+
+### `[[backup.healthchecks]]`
+
+| Field | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `url` | string | **required** | Must start with `http://` or `https://`; no whitespace or control characters. |
+| `insecure` | bool | `false` | Allows self-signed TLS certs when checking. |
+| `expect_status` | integer | `200` | Must be in `100..=599`. |
+| `timeout_secs` | integer | `30` | Must be `>= 1`. |
+| `service` | string | omitted | Declared service key or `"caddy"` when `[caddy]` exists (literal `"-"` rejected). |
 
 ## Example manifests
 

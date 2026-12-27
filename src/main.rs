@@ -1,4 +1,5 @@
 mod apply;
+mod backup;
 mod eject;
 mod init;
 mod ui;

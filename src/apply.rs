@@ -1,3 +1,4 @@
+use crate::backup;
 use crate::ui::Style;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,8 @@ pub struct StackConfig {
     #[serde(default)]
     pub services: BTreeMap<String, ServiceConfig>,
     pub caddy: Option<CaddyConfig>,
+    #[serde(default)]
+    pub backup: Option<backup::BackupConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -142,15 +145,15 @@ pub struct CaddyConfig {
 }
 
 #[derive(Debug, Clone)]
-struct NetworkIr {
+pub(crate) struct NetworkIr {
     name: String,
     driver: Option<String>,
     internal: bool,
 }
 
 #[derive(Debug, Clone)]
-struct VolumeIr {
-    name: String,
+pub(crate) struct VolumeIr {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -169,16 +172,16 @@ struct HealthcheckIr {
 }
 
 #[derive(Debug, Clone)]
-struct ServiceIr {
+pub(crate) struct ServiceIr {
     description: String,
-    image: String,
-    container_name: String,
+    pub(crate) image: String,
+    pub(crate) container_name: String,
     network_mode: Option<String>,
     networks: Vec<String>,
     ports: Vec<String>,
-    volumes: Vec<String>,
-    env: Vec<(String, String)>,
-    env_files: Vec<String>,
+    pub(crate) volumes: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) env_files: Vec<String>,
     depends_on: Vec<DependencyIr>,
     healthcheck: Option<HealthcheckIr>,
     restart: String,
@@ -200,12 +203,12 @@ struct CaddyRouteIr {
 }
 
 #[derive(Debug, Clone)]
-struct CaddyIr {
-    image: String,
+pub(crate) struct CaddyIr {
+    pub(crate) image: String,
     networks: Vec<String>,
     ports: Vec<String>,
     volume: Option<String>,
-    volumes: Vec<String>,
+    pub(crate) volumes: Vec<String>,
     after: Vec<String>,
     disable_redirects: bool,
     routes: Vec<CaddyRouteIr>,
@@ -217,6 +220,7 @@ pub struct StackIr {
     volumes: BTreeMap<String, VolumeIr>,
     services: BTreeMap<String, ServiceIr>,
     caddy: Option<CaddyIr>,
+    pub backup: Option<backup::BackupIr>,
 }
 
 impl StackIr {
@@ -277,7 +281,7 @@ fn validate_non_empty(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_unit_key(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_unit_key(field: &str, value: &str) -> Result<(), String> {
     validate_non_empty(field, value)?;
     if value.contains("..") {
         return Err(format!("{field} '{value}': must not contain '..'"));
@@ -472,16 +476,16 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
 
 fn validate_schema_version(ver: Option<&str>) -> Result<(), String> {
     if let Some(v) = ver {
-        if !matches!(v, "0.1.1" | "1") {
+        if !matches!(v, "0.2.0" | "0.1.1" | "1") {
             return Err(format!(
-                "unsupported schema_version '{v}' (expected '0.1.1' or '1')"
+                "unsupported schema_version '{v}' (expected '0.2.0', '0.1.1', or '1')"
             ));
         }
     }
     Ok(())
 }
 
-fn is_path_mount(src: &str) -> bool {
+pub(crate) fn is_path_mount(src: &str) -> bool {
     src.starts_with('/') || src.starts_with('.') || src.starts_with('%')
 }
 
@@ -773,11 +777,17 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
         None
     };
 
+    let backup = match &cfg.backup {
+        Some(b) => backup::lower_backup(b, &networks, &volumes, &services, caddy.as_ref())?,
+        None => None,
+    };
+
     Ok(StackIr {
         networks,
         volumes,
         services,
         caddy,
+        backup,
     })
 }
 
@@ -794,7 +804,7 @@ pub struct RenderedFile {
     pub content: String,
 }
 
-fn with_header(body: String) -> String {
+pub(crate) fn with_header(body: String) -> String {
     format!("{MANAGED_HEADER}{body}")
 }
 

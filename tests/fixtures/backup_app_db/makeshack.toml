@@ -1,0 +1,46 @@
+schema_version = "0.2.0"
+
+[networks.appnet]
+
+[volumes.dbdata]
+[volumes.caddydata]
+
+[services.db]
+description = "App Database"
+image = "docker.io/library/postgres:17-alpine"
+networks = ["appnet"]
+volumes = ["dbdata:/var/lib/postgresql/data"]
+env = { POSTGRES_USER = "api", POSTGRES_DB = "api_prod" }
+env_files = ["%h/.config/stack/db.env"]
+restart = "always"
+
+[services.api]
+description = "API Service"
+image = "ghcr.io/example/api:1.0"
+networks = ["appnet"]
+ports = ["127.0.0.1:3000:3000"]
+depends_on = ["db"]
+restart = "on-failure"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["appnet"]
+ports = ["80:80", "443:443"]
+volume = "caddydata"
+
+[[caddy.routes]]
+host = "api.example.com"
+upstream = "api:3000"
+
+[backup]
+remote = "offsite"
+schedule = "03:30"
+randomized_delay = "10m"
+
+[backup.databases.main]
+kind = "postgres"
+service = "db"
+
+[[backup.healthchecks]]
+url = "https://api.example.com/healthz"
+service = "api"
