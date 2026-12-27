@@ -946,8 +946,31 @@ pub(crate) fn check_backup_spec(stack_dir: &Path) -> Option<String> {
 }
 
 pub(crate) fn check_backup_runner(runner: &Path) -> String {
-    if !runner.is_file() {
-        return format!("WARN stack-backup.sh: missing ({})", runner.display());
+    let meta = match fs::symlink_metadata(runner) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return format!("WARN stack-backup.sh: missing ({})", runner.display());
+        }
+        Err(e) => {
+            return format!(
+                "WARN stack-backup.sh: unreadable ({e}) ({})",
+                runner.display()
+            );
+        }
+        Ok(m) => m,
+    };
+
+    if !meta.file_type().is_file() {
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.file_type().is_dir() {
+            "directory"
+        } else {
+            "non-regular file"
+        };
+        return format!(
+            "WARN stack-backup.sh: refusing to execute {kind} ({})",
+            runner.display()
+        );
     }
 
     match Command::new(runner).arg("--spec-version").output() {
@@ -1712,6 +1735,37 @@ exclude_paths = ["%h/.config/stack", "%h/.config"]
         assert!(
             non_exec.starts_with("WARN stack-backup.sh: failed to execute"),
             "got: {non_exec}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backup_runner_rejects_symlink_without_executing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = temp_backup_test_dir("runner-symlink");
+        let marker = dir.join("executed");
+        let real_runner = dir.join("real-stack-backup.sh");
+        fs::write(
+            &real_runner,
+            format!("#!/bin/sh\ntouch '{}'\necho 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&real_runner, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = dir.join("stack-backup.sh");
+        symlink(&real_runner, &runner).unwrap();
+
+        let linked = check_backup_runner(&runner);
+        assert!(
+            linked.starts_with("WARN stack-backup.sh: refusing to execute symlink"),
+            "got: {linked}"
+        );
+        assert!(
+            !marker.exists(),
+            "symlinked stack-backup.sh must never be executed"
         );
 
         let _ = fs::remove_dir_all(&dir);

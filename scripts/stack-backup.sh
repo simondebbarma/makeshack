@@ -351,6 +351,9 @@ load_backup_spec() {
   local spec_file="$1"
   local line lineno=0 tag i db_id svc_key container
 
+  if [[ -L "$spec_file" ]]; then
+    die "backup.spec must not be a symlink: ${spec_file}"
+  fi
   if [[ ! -f "$spec_file" ]]; then
     die "Missing ${spec_file} — run 'makeshack apply' with [backup] configured (or create ${spec_file}) before running stack-backup.sh"
   fi

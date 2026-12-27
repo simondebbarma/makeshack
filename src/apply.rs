@@ -1522,16 +1522,31 @@ pub(crate) fn apply_stack(
 
     if !opts.dry_run && opts.reload {
         if backup_changed && !app_changed {
-            println!(
-                "{} run 'makeshack backup' to verify (or 'systemctl --user enable --now stack-backup.timer' to schedule).",
-                style.dim("Next:")
-            );
+            let hint = format_backup_next_hint(stack_dir, opts.backup_runner);
+            println!("{} {hint}", style.dim("Next:"));
         } else if let Some(hint) = format_next_hint(ir, app_updated_existing) {
             println!("{} {hint}", style.dim("Next:"));
         }
     }
 
     Ok(())
+}
+
+fn format_backup_next_hint(stack_dir: &Path, backup_runner: Option<&Path>) -> String {
+    let runner_missing = backup_runner.is_some_and(|runner| {
+        !fs::symlink_metadata(runner)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+    });
+    let creds_missing = ["backup.pub", "rclone.conf", "backup.env"]
+        .into_iter()
+        .any(|name| !stack_dir.join(name).is_file());
+
+    if runner_missing || creds_missing {
+        "run 'scripts/setup-backup.sh' to install stack-backup.sh and configure credentials, then run 'makeshack backup' (or 'systemctl --user enable --now stack-backup.timer' to schedule).".to_string()
+    } else {
+        "run 'makeshack backup' to verify (or 'systemctl --user enable --now stack-backup.timer' to schedule).".to_string()
+    }
 }
 
 pub fn format_next_hint(ir: &StackIr, updated_existing: bool) -> Option<String> {
@@ -2789,6 +2804,68 @@ cmd = "date +%s"
             fs::metadata(&spec).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_backup_next_hint_based_on_runner_and_credentials() {
+        let base = temp_test_dir("backup-next-hint");
+        let stack_dir = base.join("stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let runner = base.join("stack-backup.sh");
+
+        // Both missing -> setup-backup.sh before makeshack backup
+        let hint_both_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        let setup_idx = hint_both_missing.find("scripts/setup-backup.sh").unwrap();
+        let backup_idx = hint_both_missing.find("makeshack backup").unwrap();
+        assert!(setup_idx < backup_idx, "got: {hint_both_missing}");
+
+        // Runner present, credentials missing -> setup-backup.sh
+        fs::write(&runner, "#!/bin/sh\necho 1\n").unwrap();
+        let hint_creds_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_creds_missing.contains("scripts/setup-backup.sh"),
+            "got: {hint_creds_missing}"
+        );
+
+        // Partial credentials -> setup-backup.sh
+        fs::write(stack_dir.join("backup.pub"), "age1test\n").unwrap();
+        fs::write(stack_dir.join("rclone.conf"), "[backups]\n").unwrap();
+        let hint_partial = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_partial.contains("scripts/setup-backup.sh"),
+            "got: {hint_partial}"
+        );
+
+        // Runner and all credentials present -> direct makeshack backup hint
+        fs::write(stack_dir.join("backup.env"), "BACKUP_BUCKET=b\n").unwrap();
+        let hint_ready = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            !hint_ready.contains("setup-backup.sh") && hint_ready.contains("makeshack backup"),
+            "got: {hint_ready}"
+        );
+
+        // Runner missing with all credentials present -> setup-backup.sh
+        fs::remove_file(&runner).unwrap();
+        let hint_runner_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_runner_missing.contains("scripts/setup-backup.sh"),
+            "got: {hint_runner_missing}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = base.join("real-runner.sh");
+            fs::write(&target, "#!/bin/sh\necho 1\n").unwrap();
+            symlink(&target, &runner).unwrap();
+            let hint_symlink = format_backup_next_hint(&stack_dir, Some(&runner));
+            assert!(
+                hint_symlink.contains("scripts/setup-backup.sh"),
+                "got: {hint_symlink}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

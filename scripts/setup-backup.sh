@@ -649,6 +649,9 @@ setup_backup_runner() {
   printf '\n'
   log "Step 3/3: Manifest-driven backup runner"
 
+  if [[ -L "$BACKUP_SPEC" ]]; then
+    die "${BACKUP_SPEC} must not be a symlink"
+  fi
   if [[ ! -f "$BACKUP_SPEC" ]]; then
     warn "No ${BACKUP_SPEC} found."
     cat <<EOF
@@ -682,8 +685,7 @@ EOF
   RUNNER_INSTALLED=true
   log "Installed generic backup runner at ${BIN_DIR}/stack-backup.sh (0700)."
 
-  if [[ -f "$BACKUP_SERVICE" && -f "$BACKUP_TIMER" ]]; then
-    UNITS_PRESENT=true
+  if [[ ( -e "$BACKUP_SERVICE" || -L "$BACKUP_SERVICE" ) && ( -e "$BACKUP_TIMER" || -L "$BACKUP_TIMER" ) ]]; then
     local unmanaged_service=false unmanaged_timer=false
     if ! is_managed_unit "$BACKUP_SERVICE"; then
       unmanaged_service=true
@@ -692,33 +694,42 @@ EOF
       unmanaged_timer=true
     fi
     if [[ "$unmanaged_service" == true || "$unmanaged_timer" == true ]]; then
-      warn "Existing systemd backup unit(s) lack '# managed-by: makeshack' (keeping them unchanged):"
+      warn "Existing systemd backup unit(s) are unmanaged (missing '# managed-by: makeshack' or symlink; keeping them unchanged):"
       [[ "$unmanaged_service" == true ]] && printf '    - %s\n' "$BACKUP_SERVICE" >&2
       [[ "$unmanaged_timer" == true ]] && printf '    - %s\n' "$BACKUP_TIMER" >&2
       printf '  To adopt manifest-driven units, inspect/remove them and run %s apply.\n' "$MAKESHACK_HINT" >&2
+      printf '  Skipped automatic daemon-reload/enable of stack-backup.timer.\n' >&2
+      printf '  To enable the existing units manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n' >&2
     else
+      UNITS_PRESENT=true
       log "Keeping existing ${BACKUP_SERVICE} and ${BACKUP_TIMER}."
-    fi
 
-    if command -v systemctl >/dev/null 2>&1; then
-      if prompt_yes_no "Reload systemd and enable stack-backup.timer? [Y/n]: " "y"; then
-        if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
-          log "Enabled and started stack-backup.timer."
+      if command -v systemctl >/dev/null 2>&1; then
+        if prompt_yes_no "Reload systemd and enable stack-backup.timer? [Y/n]: " "y"; then
+          if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
+            log "Enabled and started stack-backup.timer."
+          else
+            warn "could not enable stack-backup.timer automatically (is systemd user session running?)"
+            printf '  Run manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+          fi
         else
-          warn "could not enable stack-backup.timer automatically (is systemd user session running?)"
-          printf '  Run manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+          log "Skipped enabling stack-backup.timer."
+          printf '  Enable later: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
         fi
       else
-        log "Skipped enabling stack-backup.timer."
-        printf '  Enable later: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+        warn "systemctl not found; enable stack-backup.timer manually on a systemd host."
       fi
-    else
-      warn "systemctl not found; enable stack-backup.timer manually on a systemd host."
     fi
   else
     warn "Missing systemd backup unit file(s) in ${USER_SYSTEMD_DIR}:"
-    [[ -f "$BACKUP_SERVICE" ]] || printf '    - %s\n' "$BACKUP_SERVICE" >&2
-    [[ -f "$BACKUP_TIMER" ]] || printf '    - %s\n' "$BACKUP_TIMER" >&2
+    [[ -e "$BACKUP_SERVICE" || -L "$BACKUP_SERVICE" ]] || printf '    - %s\n' "$BACKUP_SERVICE" >&2
+    [[ -e "$BACKUP_TIMER" || -L "$BACKUP_TIMER" ]] || printf '    - %s\n' "$BACKUP_TIMER" >&2
+    if [[ -e "$BACKUP_SERVICE" || -L "$BACKUP_SERVICE" ]] && ! is_managed_unit "$BACKUP_SERVICE"; then
+      warn "Unmanaged systemd backup unit (missing '# managed-by: makeshack' or symlink): ${BACKUP_SERVICE}"
+    fi
+    if [[ -e "$BACKUP_TIMER" || -L "$BACKUP_TIMER" ]] && ! is_managed_unit "$BACKUP_TIMER"; then
+      warn "Unmanaged systemd backup unit (missing '# managed-by: makeshack' or symlink): ${BACKUP_TIMER}"
+    fi
     printf '  Run %s apply first to generate stack-backup.{service,timer}, then re-run setup-backup.sh (or enable the timer manually).\n' "$MAKESHACK_HINT" >&2
   fi
 }
