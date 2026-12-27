@@ -113,13 +113,11 @@ Every route must specify **either** `upstream` or `root`—never both, never nei
 
 Optional manifest-driven backup & restore configuration. Omitting `[backup]` or setting `enabled = false` renders zero backup files.
 
-When enabled, `src/backup.rs` models three generated files (all prefixed with `# managed-by: makeshack`):
+When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 
 - `~/.config/stack/backup.spec` — deterministic TSV manifest (`schema\t1`)
 - `~/.config/systemd/user/stack-backup.service` — `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh`
 - `~/.config/systemd/user/stack-backup.timer` — systemd timer unit driven by `schedule`, `persistent`, and `randomized_delay`
-
-> **Note:** In Slice 1, `[backup]` is parsed, validated, auto-discovered, and rendered by `backup::render_backup_files(&ir)`. Wiring file writing into `makeshack apply` and updating shell scripts follows in later slices.
 
 | Field | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
@@ -190,4 +188,7 @@ Multiple apps and static sites live in a single `makeshack.toml` per node, with 
 - [`examples/makeshack.static-site.toml`](../examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
 - [`examples/makeshack.generalized.toml`](../examples/makeshack.generalized.toml) — PostgreSQL + API + Caddy reverse proxy
 - [`examples/makeshack.multi-app.toml`](../examples/makeshack.multi-app.toml) — single Caddy bridging isolated `blog` and `api` networks plus static site
+- [`examples/makeshack.backup-static-site.toml`](../examples/makeshack.backup-static-site.toml) — opt-in `v0.2.0` backup manifest for a static site
+- [`examples/makeshack.backup-app-db.toml`](../examples/makeshack.backup-app-db.toml) — opt-in `v0.2.0` backup manifest for PostgreSQL + API + Caddy
+- [`examples/makeshack.backup-multi-app.toml`](../examples/makeshack.backup-multi-app.toml) — opt-in `v0.2.0` backup manifest with `postgres` + `command` hooks, OCI strategies, and custom paths
 - [`makeshack.toml`](../makeshack.toml) — legacy Rails + PostgreSQL + Caddy demo reference (from `v0.1.0`; updated to `schema_version = "0.1.1"`)
