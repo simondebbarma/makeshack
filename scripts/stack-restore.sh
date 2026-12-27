@@ -1129,7 +1129,7 @@ step_decrypt_validate_outer() {
   age -d -i "$KEY_FILE" "$ARCHIVE" > "$PAYLOAD_TAR" || return $?
   validate_tar_archive "$PAYLOAD_TAR" plain "outer backup archive"
   mkdir -p "$EXTRACT" || return $?
-  tar --no-same-owner -xf "$PAYLOAD_TAR" -C "$EXTRACT" || return $?
+  tar --no-same-owner -xpf "$PAYLOAD_TAR" -C "$EXTRACT" || return $?
   rm -f -- "$PAYLOAD_TAR"
 
   if [[ -f "${EXTRACT}/manifest.txt" && ! -f "${EXTRACT}/files/stack/backup.spec" ]]; then
@@ -1349,7 +1349,7 @@ step_restore_files() {
     shopt -s nullglob
     for f in "${EXTRACT}/files/quadlets/"*; do
       [[ -f "$f" && ! -L "$f" ]] || continue
-      cp --remove-destination -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
+      cp --remove-destination -p -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
     done
     shopt -u nullglob
   fi
@@ -1358,7 +1358,7 @@ step_restore_files() {
   shopt -s nullglob
   for f in "${EXTRACT}/files/stack/"*; do
     [[ -f "$f" && ! -L "$f" ]] || continue
-    cp --remove-destination -- "$f" "${HOME}/.config/stack/$(basename -- "$f")" || return $?
+    cp --remove-destination -p -- "$f" "${HOME}/.config/stack/$(basename -- "$f")" || return $?
   done
   shopt -u nullglob
 
@@ -1396,7 +1396,7 @@ step_restore_files() {
     shopt -s nullglob
     for f in "${EXTRACT}/files/systemd-user/"*; do
       [[ -f "$f" && ! -L "$f" ]] || continue
-      cp --remove-destination -- "$f" "${HOME}/.config/systemd/user/$(basename -- "$f")" || return $?
+      cp --remove-destination -p -- "$f" "${HOME}/.config/systemd/user/$(basename -- "$f")" || return $?
     done
     shopt -u nullglob
   fi

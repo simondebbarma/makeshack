@@ -84,6 +84,27 @@ init_log() {
   chmod 600 "$LOG_FILE"
 }
 
+STEP_ACTIVE=false
+STEP_LABEL=""
+STAGE=""
+
+on_exit() {
+  local rc=$?
+  if (( rc != 0 )) && [[ "$STEP_ACTIVE" == true && "$VERBOSE" != true ]]; then
+    exec 1>&3 2>&4
+    if [[ "$USE_FANCY" == true ]]; then
+      printf '\r\033[K'
+    fi
+    print_fail "${STEP_LABEL} (exit ${rc})"
+    printf -- '--- last 25 lines of %s ---\n' "$LOG_FILE" >&2
+    tail -n 25 "$LOG_FILE" >&2 || true
+    printf 'Full log: %s\n' "$LOG_FILE" >&2
+  fi
+  if [[ -n "$STAGE" ]]; then
+    rm -rf "$STAGE"
+  fi
+}
+
 run_step() {
   local label="$1"
   shift
@@ -100,10 +121,15 @@ run_step() {
     printf '%s... ' "$label"
   fi
 
+  exec 3>&1 4>&2
+  STEP_ACTIVE=true
+  STEP_LABEL="$label"
   set +e
   "$@" >> "$LOG_FILE" 2>&1
   rc=$?
   set -e
+  STEP_ACTIVE=false
+  exec 3>&- 4>&-
 
   dur="$(human_dur "$((SECONDS - start))")"
   if (( rc == 0 )); then
@@ -746,7 +772,7 @@ if [[ "$VERBOSE" != true ]]; then
 fi
 
 STAGE="$(mktemp -d "${HOME}/.cache/stack-backup.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+trap on_exit EXIT
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 PAYLOAD="${STAGE}/payload"
@@ -881,7 +907,7 @@ step_export_volumes_and_configs() {
       printf 'ERROR: Missing stack_file: %s/%s\n' "$STACK_CFG" "$sf" >&2
       return 1
     }
-    cp -- "${STACK_CFG}/${sf}" "${PAYLOAD}/files/stack/${sf}" || return $?
+    cp -p -- "${STACK_CFG}/${sf}" "${PAYLOAD}/files/stack/${sf}" || return $?
   done
   if [[ "$INCLUDE_RCLONE_CONF" == "true" ]]; then
     cp -- "$RCLONE_CONF" "${PAYLOAD}/files/stack/rclone.conf" || return $?
@@ -934,16 +960,16 @@ step_export_volumes_and_configs() {
   # files/quadlets/
   for unit in "${UNITS[@]}"; do
     if [[ -f "${QUADLET_DIR}/${unit}" ]]; then
-      cp -- "${QUADLET_DIR}/${unit}" "${PAYLOAD}/files/quadlets/${unit}" || return $?
+      cp -p -- "${QUADLET_DIR}/${unit}" "${PAYLOAD}/files/quadlets/${unit}" || return $?
     fi
   done
 
   # files/systemd-user/
   if [[ -f "${USER_SYSTEMD_DIR}/stack-backup.service" ]]; then
-    cp -- "${USER_SYSTEMD_DIR}/stack-backup.service" "${PAYLOAD}/files/systemd-user/stack-backup.service" || return $?
+    cp -p -- "${USER_SYSTEMD_DIR}/stack-backup.service" "${PAYLOAD}/files/systemd-user/stack-backup.service" || return $?
   fi
   if [[ -f "${USER_SYSTEMD_DIR}/stack-backup.timer" ]]; then
-    cp -- "${USER_SYSTEMD_DIR}/stack-backup.timer" "${PAYLOAD}/files/systemd-user/stack-backup.timer" || return $?
+    cp -p -- "${USER_SYSTEMD_DIR}/stack-backup.timer" "${PAYLOAD}/files/systemd-user/stack-backup.timer" || return $?
   fi
 
   # bin/stack-backup.sh (copy of running script)

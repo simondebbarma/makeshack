@@ -1720,4 +1720,59 @@ assert_restore_spec_rejected "cmd_empty_restore_arg" "service\tapp\tapp\talpine\
 assert_restore_spec_rejected "cmd_empty_ready_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\ndb_cmd_ready\thook\t\n" "must not be empty"
 rpass "restore rejects backslash paths, 0 timeouts, out-of-range expect_status, and empty db_cmd_* argv"
 
+# -----------------------------------------------------------------------------
+# Restore Test 26: mode preservation under umask 077 across backup & restore
+# -----------------------------------------------------------------------------
+r26_src_home="${TEST_ROOT}/r26-src-home"
+r26_b_bin="${TEST_ROOT}/r26-b-bin"
+r26_b_state="${TEST_ROOT}/r26-b-state"
+setup_base_home "$r26_src_home"
+create_mocks "$r26_b_bin" "$r26_b_state"
+printf 'APP_SECRET=value\n' > "${r26_src_home}/.config/stack/app.env"
+printf '# unit app.container\n' > "${r26_src_home}/.config/containers/systemd/app.container"
+cat > "${r26_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	app	app	ghcr.io/example/api:1
+stack_file	Caddyfile
+env_file	%h/.config/stack/app.env
+unit	app.container
+EOF
+chmod 644 \
+  "${r26_src_home}/.config/stack/Caddyfile" \
+  "${r26_src_home}/.config/containers/systemd/app.container" \
+  "${r26_src_home}/.config/systemd/user/stack-backup.service" \
+  "${r26_src_home}/.config/systemd/user/stack-backup.timer" \
+  "${r26_src_home}/.config/stack/backup.spec" \
+  "${r26_src_home}/.config/stack/backup.pub" \
+  "${r26_src_home}/.config/stack/backup.env" \
+  "${r26_src_home}/.config/stack/rclone.conf" \
+  "${r26_src_home}/.config/stack/app.env"
+
+HOME="$r26_src_home" PATH="${r26_b_bin}:${PATH}" MOCK_STATE_DIR="$r26_b_state" "$BACKUP_SCRIPT" >/dev/null
+r26_archive="$(find "${r26_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r26_home="${TEST_ROOT}/r26-home"
+r26_bin="${TEST_ROOT}/r26-bin"
+r26_state="${TEST_ROOT}/r26-state"
+mkdir -p "$r26_home"
+create_restore_mocks "$r26_bin" "$r26_state"
+
+HOME="$r26_home" PATH="${r26_bin}:${PATH}" MOCK_STATE_DIR="$r26_state" \
+  "$RESTORE_SCRIPT" "$r26_archive" "$r1_key" >/dev/null
+
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/stack/Caddyfile")" "Caddyfile retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/containers/systemd/app.container")" "Quadlet unit retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/systemd/user/stack-backup.service")" "stack-backup.service retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/systemd/user/stack-backup.timer")" "stack-backup.timer retains 0644"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.spec")" "backup.spec enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.pub")" "backup.pub enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.env")" "backup.env enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/rclone.conf")" "rclone.conf enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/app.env")" "env_file enforced 0600"
+assert_eq "700" "$(stat -c '%a' "${r26_home}/.local/bin/stack-backup.sh")" "stack-backup.sh enforced 0700"
+rpass "mode preservation roundtrip under umask 077 (0644 configs/units, 0600 secrets/spec/env, 0700 runner)"
+
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
