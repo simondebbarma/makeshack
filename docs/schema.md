@@ -1,6 +1,6 @@
 # `makeshack.toml` Schema Reference
 
-Makeshack accepts `schema_version = "0.2.0"`, `"0.1.1"`, `"1"`, or omitted. All tables use strict parsing (`deny_unknown_fields`), so typos and legacy v0.1 keys fail immediately with line and field errors.
+Makeshack accepts `schema_version = "0.2.0"`, `"0.1.1"`, `"1"`, or omitted (`"0.2.0"` is the documented convention when using `[backup]`; the parser accepts `[backup]` under any supported version or when omitted). All tables use strict parsing (`deny_unknown_fields`), so typos and legacy v0.1 keys fail immediately with line and field errors.
 
 String fields cannot contain newlines (`\n`, `\r`) or NUL bytes (`\0`).
 
@@ -13,7 +13,7 @@ String fields cannot contain newlines (`\n`, `\r`) or NUL bytes (`\0`).
 ## Top-level structure
 
 ```toml
-schema_version = "0.1.1"
+schema_version = "0.1.1" # Use "0.2.0" when adding [backup]
 
 [networks.app]
 [volumes.dbdata]
@@ -128,8 +128,8 @@ When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 | `randomized_delay` | string | `"15m"` | Systemd `RandomizedDelaySec=`; same validation as `schedule`. |
 | `persistent` | bool | `true` | Systemd `Persistent=`. |
 | `exclude_volumes` | array of strings | `[]` | Each entry must match a declared `[volumes.<id>]`. |
-| `paths` | array of strings | `[]` | Extra host paths (absolute or `%h/...`, no `..` segments, no `\`, no `\t`/`\r`/`\n`/`\0`). Unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). |
-| `exclude_paths` | array of strings | `[]` | Excludes bind mounts from `%h/.config/stack/` auto-discovery or suppresses external-mount warnings (no `\` or `..` segments). |
+| `paths` | array of strings | `[]` | Extra host paths (absolute or `%h/...`, no `..` segments, no `\`, no `\t`/`\r`/`\n`/`\0`). Normalized by collapsing trailing `/`, `//`, and `.` segments; unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). |
+| `exclude_paths` | array of strings | `[]` | Excludes bind mounts from `%h/.config/stack/` auto-discovery or suppresses external-mount warnings (absolute or `%h/...` and non-empty after `%h/`, no `\`, no `..` segments, no `\t`/`\r`/`\n`/`\0`). |
 | `databases` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
 | `images` | map of tables | `{}` | Keyed by `<id>` (`^[A-Za-z0-9][A-Za-z0-9._-]*$`). See below. |
 | `healthchecks` | array of tables | `[]` | See `[[backup.healthchecks]]`. |
@@ -140,9 +140,37 @@ When enabled, `makeshack apply` renders three `# managed-by: makeshack` files:
 - **Stack file:** `Caddyfile` when `[caddy]` is present.
 - **`env_files`:** deduplicated and sorted across all `[services.*].env_files`. Must be absolute or `%h/...` with no `..` segments and no `\`.
 - **Named volumes:** all `[volumes.*]` except `exclude_volumes` and volumes auto-excluded by Postgres hooks.
-- **Bind mounts & backup paths:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) must be valid backup paths (no `..` segments, no `\`) and are auto-included under `path`. Normalized-duplicate `paths` (e.g. with and without trailing `/`) are deduplicated. Bind-mounting `%h/.config/stack` (with or without trailing `/`) skips auto-discovery with a warning (suppressible by adding `%h/.config/stack` to `exclude_paths`). `[backup].paths` unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`. `\` is rejected in all backup paths (`[backup].paths`, `[backup].exclude_paths`, `env_files`, `archive`, and auto-discovered bind mounts under `%h/.config/stack/`).
+- **Bind mounts & backup paths:** host bind mounts under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) must be valid backup paths (no `..` segments, no `\`) and are auto-included under `path`. Normalization collapses trailing `/`, repeated `//`, and `.` segments (e.g. `%h/./.config/stack/.`), and normalized-duplicate `paths` are deduplicated. Bind-mounting `%h/.config/stack` skips auto-discovery with a warning (already backed up via `files/stack/*`), while bind-mounting strict ancestors (`%h/.config`, `%h`, `/`) emits the external-bind-mount warning; adding the path to `exclude_paths` suppresses either warning. `[backup].paths` unconditionally rejects `%h/.config/stack` and strict ancestors (`%h`, `%h/.config`, `/`). External bind mounts not covered by `paths` or `exclude_paths` record a warning on `BackupIr`. `\` is rejected in all backup paths (`[backup].paths`, `[backup].exclude_paths`, `env_files`, `archive`, and auto-discovered bind mounts under `%h/.config/stack/`).
 - **Local images:** `localhost/*` service images not covered by `[backup.images.*]` record a warning on `BackupIr`.
 - **TSV safety:** `\t`, `\n`, `\r`, and `\0` are rejected in all `backup.spec` fields. Optional sentinel-bearing fields (`healthcheck.service`, `archive`) reject literal `"-"` because `"-"` encodes absence in `backup.spec`. Literal `"-"` remains allowed in `db_cmd_*` argv elements (e.g., `psql -f -`).
+
+### `backup.spec` (`schema\t1`) record format
+
+Generated at `~/.config/stack/backup.spec` (`0600`, prefixed with `# managed-by: makeshack`). Each non-comment line is tab-separated:
+
+| Record tag | Columns (after tag) |
+| :--- | :--- |
+| `schema` | `1` |
+| `remote` | `<remote>` |
+| `include_rclone_conf` | `<true\|false>` |
+| `schedule` | `<on_calendar>` |
+| `randomized_delay` | `<duration>` |
+| `persistent` | `<true\|false>` |
+| `service` | `<svc_key>` `<container_name>` `<image>` |
+| `caddy_image` | `<image>` |
+| `volume` | `<vol_key>` `<vol_name>` |
+| `exclude_volume` | `<vol_key>` `<reason>` (`explicit` or `database:<db_id>`) |
+| `env_file` | `<path>` |
+| `stack_file` | `<filename>` (`Caddyfile`) |
+| `path` | `<normalized_path>` |
+| `unit` | `<filename>` (`.network`, `.volume`, `.container`) |
+| `image_local` | `<img_key>` `<svc_key>` `<image>` `<file\|save\|skip>` `<archive_or_->` |
+| `db_postgres` | `<db_id>` `<container_name>` `<user>` `<database>` `<password_env>` `<ready_timeout_secs>` |
+| `db_cmd_meta` | `<db_id>` `<container_name>` `<ready_timeout_secs>` |
+| `db_cmd_dump` | `<db_id>` `<argv_element>` (one row per arg) |
+| `db_cmd_restore` | `<db_id>` `<argv_element>` (one row per arg) |
+| `db_cmd_ready` | `<db_id>` `<argv_element>` (one row per arg; optional) |
+| `healthcheck` | `<url>` `<insecure>` `<expect_status>` `<timeout_secs>` `<service_or_->` |
 
 ### `[backup.databases.<id>]`
 
@@ -172,6 +200,8 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 | `archive` | string | omitted | Required for `"file"`, forbidden for `"save"`/`"skip"`. Absolute or `%h/...`, no `..` segments, no `\`. |
 
 > **`strategy = "skip"` behavior:** Records `none` in `meta/images.tsv` and causes `stack-restore.sh` to run `podman pull <expected_tag>` (with a warning). On a blank host, this fails for `localhost/*` images unless they are pre-loaded before running restore.
+>
+> **Restore destination:** `strategy = "file"` restores the decrypted `.oci.tar` to its configured `archive` path (refusing non-empty files or symlinks without `--force`). `strategy = "save"` restores to `~/.local/share/stack/images/<service_key>.oci.tar` (checked for writability, replaced via `mv -f` even without `--force`).
 
 ### `[[backup.healthchecks]]`
 

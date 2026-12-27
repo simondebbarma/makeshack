@@ -46,7 +46,7 @@ curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 less setup-host.sh
-bash setup-host.sh                    # Add --set-low-ports to allow rootless :80/:443
+bash setup-host.sh                    # Add --set-low-ports for :80/:443 or --fix-pasta-apparmor on Ubuntu 26.04.1
 ```
 
 Or run `./scripts/setup-host.sh` directly from a local clone (`--check-only` reports readiness without making changes).
@@ -120,7 +120,7 @@ Or run `./scripts/setup-backup.sh` directly from a local clone (`--version <tag>
 
 > **Options & exit codes:** Top-level `-h`/`--help` and `-V`/`--version` are supported. `init`, `status`, `apply`, and `eject` accept inline `--flag=value` syntax. Unlike `apply` (which rejects partial overrides, including `--user-systemd-dir` alone, so staged runs never mix with `$HOME`), `eject` accepts `--systemd-dir`, `--stack-dir`, and `--user-systemd-dir` independently. General exit codes: `0` success, `1` runtime/check failure, `2` usage/parse/status-probe error.
 >
-> **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`). `setup-host.sh --check-only` (and `--verbose`) skips creating `~/.cache/stack/setup-host.log`.
+> **Terminal output:** Interactive TTYs render compact symbols and colors (`✓` / `!` / `✗`). Set `NO_COLOR=1`, use `TERM=dumb`, or pipe output to emit plain ASCII lines with no ANSI escapes. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) are quiet by default, accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`), and write detailed logs to `~/.cache/stack/*.log` (`0600`). Passing `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`)—or `--check-only` on `setup-host.sh`—skips creating or overwriting the log file.
 
 <details>
 <summary>Stale-unit warning behavior (safe by default)</summary>
@@ -147,6 +147,7 @@ schema_version = "0.2.0"
 [networks.app]
 
 [volumes.dbdata]
+[volumes.caddydata]
 
 [services.db]
 description = "PostgreSQL"
@@ -263,11 +264,11 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 * [`scripts/setup-backup.sh`](scripts/setup-backup.sh) — guided `age` public-key, S3-compatible `[backups]` setup, and generic `stack-backup.sh` installer
 * [`scripts/stack-backup.sh`](scripts/stack-backup.sh) / [`scripts/stack-restore.sh`](scripts/stack-restore.sh) — generic manifest-driven backup & clean-room restore runners (zero dependency on `makeshack`)
 * [`scripts/stack-backup.service`](scripts/stack-backup.service) / [`scripts/stack-backup.timer`](scripts/stack-backup.timer) — static reference unit examples (superseded by `makeshack apply` in `v0.2.0`)
-* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`, `tests/backup_restore_test.sh`)
+* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — push/PR checks (`fmt`, `clippy`, `test`, `shellcheck`, `tests/backup_restore_test.sh`, `tests/setup_backup_test.sh`)
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) — tag-triggered (`v*`) static `musl` binary & helper-script release pipeline with `SHA256SUMS.txt` (gated on checks)
 * [`docs/`](docs/) — plain Markdown guides ([getting started](docs/getting-started.md), [schema](docs/schema.md), [backups & restore](docs/backups-and-restore.md), [quirks](docs/quirks.md), [conventions](docs/conventions.md))
 * [`RESTORE.md`](RESTORE.md) — clean-room disaster recovery runbook
-* [`tests/`](tests/) — CLI integration tests (`cli_args.rs`), mock-binary backup/restore tests (`backup_restore_test.sh`), and byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `backup_*`, `podman_inspect_5x.json`)
+* [`tests/`](tests/) — CLI integration tests (`cli_args.rs`), mock-binary backup/restore and setup-backup tests (`backup_restore_test.sh`, `setup_backup_test.sh`), and byte-for-byte fixtures (`demo`, `generalized`, `static_site`, `backup_*`, `podman_inspect_5x.json`)
 
 </details>
 
