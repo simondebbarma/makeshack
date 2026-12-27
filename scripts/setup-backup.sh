@@ -673,7 +673,7 @@ EOF
       warn "Detected existing unmanaged systemd backup unit(s) (possibly legacy v0.1.10):"
       [[ "$legacy_service" == true ]] && printf '    - %s\n' "$BACKUP_SERVICE" >&2
       [[ "$legacy_timer" == true ]] && printf '    - %s\n' "$BACKUP_TIMER" >&2
-      printf '  Inspect and remove the listed file(s) before running `%s apply`.\n' "$MAKESHACK_HINT" >&2
+      printf '  Inspect and remove the listed file(s) before running %s apply.\n' "$MAKESHACK_HINT" >&2
     fi
     return 0
   fi
@@ -705,7 +705,7 @@ EOF
     warn "Missing systemd backup unit file(s) in ${USER_SYSTEMD_DIR}:"
     [[ -f "$BACKUP_SERVICE" ]] || printf '    - %s\n' "$BACKUP_SERVICE" >&2
     [[ -f "$BACKUP_TIMER" ]] || printf '    - %s\n' "$BACKUP_TIMER" >&2
-    printf '  Run `%s apply` first to generate stack-backup.{service,timer}, then re-run setup-backup.sh (or enable the timer manually).\n' "$MAKESHACK_HINT" >&2
+    printf '  Run %s apply first to generate stack-backup.{service,timer}, then re-run setup-backup.sh (or enable the timer manually).\n' "$MAKESHACK_HINT" >&2
   fi
 }
 
