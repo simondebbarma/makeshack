@@ -7,7 +7,7 @@
 # Does NOT install Makeshack, write Quadlets, or manage secrets/backups.
 #
 # Usage:
-#   ./scripts/setup-host.sh [--user <name>] [--set-low-ports] [--check-only] [-v|--verbose]
+#   ./scripts/setup-host.sh [--user <name>] [--set-low-ports] [--fix-pasta-apparmor] [--check-only] [-v|--verbose]
 # =============================================================================
 
 set -Eeuo pipefail
@@ -15,6 +15,7 @@ set -Eeuo pipefail
 TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 USER_FLAG_SET=false
 SET_LOW_PORTS=false
+FIX_PASTA_APPARMOR=false
 CHECK_ONLY=false
 VERBOSE=false
 [[ "${MAKESHACK_VERBOSE:-0}" == "1" ]] && VERBOSE=true
@@ -143,11 +144,12 @@ usage() {
 Usage: setup-host.sh [options]
 
 Options:
-  --user <name>      Target Linux user for lingering & subuid/subgid (default: $SUDO_USER or current user)
-  --set-low-ports    Configure net.ipv4.ip_unprivileged_port_start=80 via sudo sysctl.d
-  --check-only       Report readiness without installing packages or mutating sysctl
-  -v, --verbose      Stream full command output instead of capturing to log
-  -h, --help         Show this help
+  --user <name>         Target Linux user for lingering & subuid/subgid (default: $SUDO_USER or current user)
+  --set-low-ports       Configure net.ipv4.ip_unprivileged_port_start=80 via sudo sysctl.d
+  --fix-pasta-apparmor  Add 'signal (receive) peer=podman,' to /etc/apparmor.d/usr.bin.pasta and reload it
+  --check-only          Report readiness without installing packages or mutating sysctl
+  -v, --verbose         Stream full command output instead of capturing to log
+  -h, --help            Show this help
 EOF
 }
 
@@ -161,6 +163,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --set-low-ports)
       SET_LOW_PORTS=true
+      shift
+      ;;
+    --fix-pasta-apparmor)
+      FIX_PASTA_APPARMOR=true
       shift
       ;;
     --check-only)
@@ -185,6 +191,10 @@ done
 
 warn() { print_warn "$*"; }
 die()  { print_fail "$*"; exit 1; }
+
+if [[ "$CHECK_ONLY" == true && "$FIX_PASTA_APPARMOR" == true ]]; then
+  die "--fix-pasta-apparmor cannot be used with --check-only"
+fi
 
 if [[ "$USER_FLAG_SET" != true ]] && { [[ $EUID -eq 0 && -z "${SUDO_USER:-}" ]] || [[ "$TARGET_USER" == "root" ]]; }; then
   die "do not run setup-host.sh as root directly; run as your regular user (or via sudo), or pass --user <name> explicitly"
@@ -347,7 +357,13 @@ check_rootless_netns() {
   elif [[ "$netns_out" == *"kill network process: permission denied"* ]]; then
     print_fail "netns: ${netns_out}"
     print_fail "netns hint: /etc/apparmor.d/usr.bin.pasta is likely missing 'signal (receive) peer=podman,'."
-    print_fail "netns hint: add it inside the pasta profile block (Ubuntu 26.04.1 has no local/usr.bin.pasta include), then run: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"
+    print_fail "netns hint: Ubuntu 26.04.1 has no local/usr.bin.pasta include, so edit the profile directly:"
+    print_fail "netns hint:   1. Inspect: tail -n 10 /etc/apparmor.d/usr.bin.pasta"
+    print_fail "netns hint:   2. Add '  signal (receive) peer=podman,' inside the pasta profile block just above its closing '}'."
+    print_fail "netns hint:   3. Reload:  sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"
+    print_fail "netns hint:   4. Verify:  podman unshare --rootless-netns true"
+    print_fail "netns hint: Or re-run this script with --fix-pasta-apparmor to apply and verify it automatically."
+    print_fail "netns hint: Note: future 'passt' package upgrades can overwrite /etc/apparmor.d/usr.bin.pasta."
     print_fail "netns hint: see docs/quirks.md for details."
     FAILED=true
   else
@@ -356,7 +372,137 @@ check_rootless_netns() {
   fi
 }
 
-if command -v podman >/dev/null 2>&1 && command -v pasta >/dev/null 2>&1; then
+fix_pasta_apparmor() {
+  local profile="/etc/apparmor.d/usr.bin.pasta"
+  local current close_line tmp_file backup_file parser="apparmor_parser"
+
+  if ! "${SUDO[@]}" test -f "$profile"; then
+    die "cannot fix pasta AppArmor: ${profile} does not exist"
+  fi
+  if ! "${SUDO[@]}" test -r "$profile" || ! "${SUDO[@]}" test -w "$profile"; then
+    die "cannot fix pasta AppArmor: ${profile} is not readable and writable"
+  fi
+
+  current="$("${SUDO[@]}" cat "$profile")"
+  if grep -E '^[[:space:]]*signal[[:space:]]+\(receive\)[[:space:]]+peer=podman,[[:space:]]*(#.*)?$' <<< "$current" >/dev/null; then
+    print_ok "apparmor: ${profile} already contains 'signal (receive) peer=podman,' (skipped edit)"
+    return 0
+  fi
+
+  if ! close_line="$(printf '%s\n' "$current" | awk '
+    BEGIN { depth = 0; pasta_count = 0; in_pasta = 0; close_line = 0; bad = 0 }
+    {
+      code = $0
+      sub(/#.*/, "", code)
+      sub(/^[ \t\r]+/, "", code)
+      sub(/[ \t\r]+$/, "", code)
+
+      if (close_line > 0) {
+        if (code != "") {
+          bad = 1
+          bad_msg = "unexpected content after closing brace at line " NR
+          exit 1
+        }
+        next
+      }
+
+      prev_depth = depth
+      n = length(code)
+      for (i = 1; i <= n; i++) {
+        ch = substr(code, i, 1)
+        if (ch == "{") {
+          depth++
+        } else if (ch == "}") {
+          depth--
+          if (depth < 0) {
+            bad = 1
+            bad_msg = "unmatched closing brace at line " NR
+            exit 1
+          }
+          if (in_pasta && depth == 0) {
+            if (code == "}") {
+              close_line = NR
+              in_pasta = 0
+            } else {
+              bad = 1
+              bad_msg = "closing brace is not on its own line at line " NR
+              exit 1
+            }
+          }
+        }
+      }
+
+      if (prev_depth == 0 && depth == 1 && !in_pasta && close_line == 0) {
+        if (code ~ /(^|[ \t])profile[ \t]+pasta([ \t{]|$)/ || code ~ /(^|[ \t])\/usr\/bin\/pasta([ \t{]|$)/) {
+          pasta_count++
+          in_pasta = 1
+        }
+      } else if (prev_depth == 0 && depth > 1) {
+        bad = 1
+        bad_msg = "unexpected nested opening brace at line " NR
+        exit 1
+      }
+    }
+    END {
+      if (bad) {
+        print bad_msg > "/dev/stderr"
+        exit 1
+      }
+      if (depth != 0) {
+        print "unclosed profile block (brace depth " depth " at EOF)" > "/dev/stderr"
+        exit 1
+      }
+      if (pasta_count != 1 || close_line == 0) {
+        print "expected exactly one cleanly closed pasta profile block (found " pasta_count ")" > "/dev/stderr"
+        exit 1
+      }
+      print close_line
+    }
+  ')"; then
+    die "refusing to edit ${profile}: file does not end cleanly inside the pasta profile block"
+  fi
+
+  tmp_file="$("${SUDO[@]}" mktemp /etc/apparmor.d/.usr.bin.pasta.tmp.XXXXXX)"
+  backup_file="$("${SUDO[@]}" mktemp /etc/apparmor.d/.usr.bin.pasta.bak.XXXXXX)"
+  if ! "${SUDO[@]}" cp --preserve=mode,ownership "$profile" "$backup_file" \
+    || ! "${SUDO[@]}" cp --preserve=mode,ownership "$profile" "$tmp_file"; then
+    "${SUDO[@]}" rm -f "$tmp_file" "$backup_file"
+    die "failed to stage temporary files for ${profile}"
+  fi
+
+  if ! "${SUDO[@]}" awk -v target="$close_line" 'NR == target { print "  signal (receive) peer=podman," } { print }' "$profile" \
+    | "${SUDO[@]}" tee "$tmp_file" >/dev/null; then
+    "${SUDO[@]}" rm -f "$tmp_file" "$backup_file"
+    die "failed to write updated ${profile}"
+  fi
+
+  if ! "${SUDO[@]}" mv -f "$tmp_file" "$profile"; then
+    "${SUDO[@]}" rm -f "$tmp_file" "$backup_file"
+    die "failed to replace ${profile}"
+  fi
+
+  if ! command -v apparmor_parser >/dev/null 2>&1 && [[ -x /usr/sbin/apparmor_parser ]]; then
+    parser="/usr/sbin/apparmor_parser"
+  fi
+  if ! "${SUDO[@]}" "$parser" -r "$profile"; then
+    "${SUDO[@]}" mv -f "$backup_file" "$profile" || true
+    die "apparmor_parser -r ${profile} failed; restored original profile"
+  fi
+  "${SUDO[@]}" rm -f "$backup_file"
+
+  print_ok "apparmor: added 'signal (receive) peer=podman,' to ${profile} and reloaded it"
+  print_warn "apparmor: future 'passt' package upgrades can overwrite ${profile}; re-run --fix-pasta-apparmor if needed"
+}
+
+if [[ "$FIX_PASTA_APPARMOR" == true ]]; then
+  fix_pasta_apparmor
+  if command -v podman >/dev/null 2>&1 && command -v pasta >/dev/null 2>&1; then
+    check_rootless_netns
+  else
+    print_fail "netns: cannot re-run rootless netns canary (podman or pasta missing)"
+    FAILED=true
+  fi
+elif command -v podman >/dev/null 2>&1 && command -v pasta >/dev/null 2>&1; then
   check_rootless_netns
 fi
 
@@ -393,7 +539,7 @@ fi
 if [[ -x ./scripts/install.sh ]]; then
   NEXT_CMD="./scripts/install.sh && ${CHECK_BIN} check"
 else
-  NEXT_CMD="curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash && ${CHECK_BIN} check"
+  NEXT_CMD="curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.1.11/install.sh && curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.1.11/SHA256SUMS.txt && sha256sum --ignore-missing -c SHA256SUMS.txt && MAKESHACK_VERSION=v0.1.11 bash install.sh && ${CHECK_BIN} check"
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then

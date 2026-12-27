@@ -71,13 +71,13 @@ jobs:
       - name: Stage helper scripts
         run: |
           set -Eeuo pipefail
-          cp scripts/setup-host.sh scripts/setup-backup.sh scripts/stack-backup.sh scripts/stack-backup.service scripts/stack-backup.timer scripts/stack-restore.sh dist/
+          cp scripts/install.sh scripts/setup-host.sh scripts/setup-backup.sh scripts/stack-backup.sh scripts/stack-backup.service scripts/stack-backup.timer scripts/stack-restore.sh dist/
 
       - name: Generate SHA256SUMS.txt
         run: |
           set -Eeuo pipefail
           cd dist
-          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 setup-host.sh setup-backup.sh stack-backup.sh stack-backup.service stack-backup.timer stack-restore.sh > SHA256SUMS.txt
+          sha256sum makeshack-linux-x86_64 makeshack-linux-aarch64 install.sh setup-host.sh setup-backup.sh stack-backup.sh stack-backup.service stack-backup.timer stack-restore.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Determine release metadata and notes
@@ -92,7 +92,7 @@ jobs:
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
-          INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | MAKESHACK_VERSION=${TAG} bash"
+          VERSION="${TAG#v}"
 
           cat > dist/release-notes.md <<EOF
           ## Makeshack \`${TAG}\`
@@ -102,6 +102,7 @@ jobs:
           ### Assets
           - \`makeshack-linux-x86_64\` — static \`x86_64-unknown-linux-musl\` binary
           - \`makeshack-linux-aarch64\` — static \`aarch64-unknown-linux-musl\` binary
+          - \`install.sh\` — architecture-detecting binary installer with SHA-256 verification
           - \`setup-host.sh\` — pre-CLI host setup (packages, linger, optional low-port sysctl)
           - \`setup-backup.sh\` — guided \`age\` public-key and S3-compatible backup setup
           - \`stack-backup.sh\` — encrypted backup script (demo/reference template)
@@ -121,8 +122,13 @@ jobs:
 
           ### Install
           \`\`\`bash
-          ${INSTALL_CMD}
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/install.sh
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          MAKESHACK_VERSION=${TAG} bash install.sh
           \`\`\`
+
+          Verify the installed binary with \`makeshack --version\` (prints \`makeshack ${VERSION}\`, no \`v\` prefix).
 
           ### Verify checksums manually
           \`\`\`bash
@@ -138,6 +144,7 @@ jobs:
           files: |
             dist/makeshack-linux-x86_64
             dist/makeshack-linux-aarch64
+            dist/install.sh
             dist/setup-host.sh
             dist/setup-backup.sh
             dist/stack-backup.sh
