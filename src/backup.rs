@@ -3,6 +3,9 @@ use crate::apply::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 fn default_true() -> bool {
     true
@@ -138,15 +141,12 @@ pub struct BackupHealthcheckConfig {
     pub service: Option<String>,
 }
 
-// IR fields and render outputs are wired into `run_apply` in Slice 2.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BackupServiceIr {
     pub container_name: String,
     pub image: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BackupImageIr {
     pub service: String,
@@ -155,7 +155,6 @@ pub struct BackupImageIr {
     pub archive: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum BackupDatabaseIr {
     Postgres {
@@ -174,7 +173,6 @@ pub enum BackupDatabaseIr {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BackupHealthcheckIr {
     pub url: String,
@@ -184,7 +182,6 @@ pub struct BackupHealthcheckIr {
     pub service: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BackupIr {
     pub remote: String,
@@ -207,14 +204,12 @@ pub struct BackupIr {
     pub warnings: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupTargetKind {
     Stack,
     SystemdUser,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRenderedFile {
     pub kind: BackupTargetKind,
@@ -694,7 +689,6 @@ pub(crate) fn lower_backup(
     }))
 }
 
-#[allow(dead_code)]
 fn render_backup_spec(b: &BackupIr) -> String {
     let mut out = String::new();
     out.push_str("schema\t1\n");
@@ -788,7 +782,6 @@ fn render_backup_spec(b: &BackupIr) -> String {
     with_header(out)
 }
 
-#[allow(dead_code)]
 fn render_backup_service() -> String {
     with_header(
         "\
@@ -805,7 +798,6 @@ ExecStart=%h/.local/bin/stack-backup.sh
     )
 }
 
-#[allow(dead_code)]
 fn render_backup_timer(b: &BackupIr) -> String {
     with_header(format!(
         "\
@@ -824,7 +816,6 @@ WantedBy=timers.target
     ))
 }
 
-#[allow(dead_code)]
 pub fn render_backup_files(stack: &StackIr) -> Vec<BackupRenderedFile> {
     let Some(b) = &stack.backup else {
         return Vec::new();
@@ -846,6 +837,85 @@ pub fn render_backup_files(stack: &StackIr) -> Vec<BackupRenderedFile> {
             content: render_backup_timer(b),
         },
     ]
+}
+
+pub(crate) fn check_backup_spec(stack_dir: &Path) -> Option<String> {
+    let path = stack_dir.join("backup.spec");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(format!(
+                "WARN backup.spec: unreadable ({e}) ({})",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            return Some(format!(
+                "WARN backup.spec: unreadable ({e}) ({})",
+                path.display()
+            ));
+        }
+    };
+
+    let first = raw
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .find(|l| !l.is_empty() && !l.starts_with('#'));
+
+    match first {
+        Some("schema\t1") => Some(format!("OK   backup.spec: schema 1 ({})", path.display())),
+        Some(other) => Some(format!(
+            "WARN backup.spec: unexpected first record '{other}' (expected 'schema\\t1') ({})",
+            path.display()
+        )),
+        None => Some(format!(
+            "WARN backup.spec: empty or missing schema header ({})",
+            path.display()
+        )),
+    }
+}
+
+pub(crate) fn check_backup_runner(runner: &Path) -> String {
+    if !runner.is_file() {
+        return format!("WARN stack-backup.sh: missing ({})", runner.display());
+    }
+
+    match Command::new(runner).arg("--spec-version").output() {
+        Ok(out) if out.status.success() => {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if ver == "1" {
+                format!(
+                    "OK   stack-backup.sh: spec version 1 ({})",
+                    runner.display()
+                )
+            } else {
+                format!(
+                    "WARN stack-backup.sh: spec version '{ver}' (expected '1') ({})",
+                    runner.display()
+                )
+            }
+        }
+        Ok(out) => {
+            let code = out
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            format!(
+                "WARN stack-backup.sh: --spec-version exited with {code} (expected '1') ({})",
+                runner.display()
+            )
+        }
+        Err(e) => format!(
+            "WARN stack-backup.sh: failed to execute --spec-version ({e}) ({})",
+            runner.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1256,5 +1326,108 @@ strategy = "skip"
 archive = "%h/.config/stack/app.tar"
 "#;
         assert!(parse_stack(skip_with_archive).is_err());
+    }
+
+    fn temp_backup_test_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "makeshack-backup-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_backup_spec_reports_ok_or_warn_only() {
+        let dir = temp_backup_test_dir("spec-probe");
+        assert!(check_backup_spec(&dir).is_none());
+
+        let spec = dir.join("backup.spec");
+        fs::write(
+            &spec,
+            "# managed-by: makeshack\n# comment\n\nschema\t1\nremote\tbackups\n",
+        )
+        .unwrap();
+        let ok = check_backup_spec(&dir).unwrap();
+        assert!(ok.starts_with("OK   backup.spec: schema 1"), "got: {ok}");
+
+        fs::write(&spec, "# managed-by: makeshack\n\n").unwrap();
+        let empty = check_backup_spec(&dir).unwrap();
+        assert!(empty.starts_with("WARN backup.spec: empty"), "got: {empty}");
+
+        fs::write(&spec, "schema\t2\n").unwrap();
+        let wrong = check_backup_spec(&dir).unwrap();
+        assert!(
+            wrong.starts_with("WARN backup.spec: unexpected first record"),
+            "got: {wrong}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_file(&spec).unwrap();
+            symlink(dir.join("missing"), &spec).unwrap();
+            let unreadable = check_backup_spec(&dir).unwrap();
+            assert!(
+                unreadable.starts_with("WARN backup.spec: unreadable"),
+                "got: {unreadable}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backup_runner_reports_ok_or_warn_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_backup_test_dir("runner-probe");
+        let runner = dir.join("stack-backup.sh");
+
+        let missing = check_backup_runner(&runner);
+        assert!(
+            missing.starts_with("WARN stack-backup.sh: missing"),
+            "got: {missing}"
+        );
+
+        let write_script = |body: &str| {
+            fs::write(&runner, body).unwrap();
+            fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_script("#!/bin/sh\necho 1\n");
+        let ok = check_backup_runner(&runner);
+        assert!(
+            ok.starts_with("OK   stack-backup.sh: spec version 1"),
+            "got: {ok}"
+        );
+
+        write_script("#!/bin/sh\necho 2\n");
+        let mismatch = check_backup_runner(&runner);
+        assert!(
+            mismatch.starts_with("WARN stack-backup.sh: spec version '2'"),
+            "got: {mismatch}"
+        );
+
+        write_script("#!/bin/sh\nexit 1\n");
+        let nonzero = check_backup_runner(&runner);
+        assert!(
+            nonzero.starts_with("WARN stack-backup.sh: --spec-version exited with 1"),
+            "got: {nonzero}"
+        );
+
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o644)).unwrap();
+        let non_exec = check_backup_runner(&runner);
+        assert!(
+            non_exec.starts_with("WARN stack-backup.sh: failed to execute"),
+            "got: {non_exec}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
