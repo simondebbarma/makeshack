@@ -326,11 +326,11 @@ fn resolve_postgres_field(
     svc_env: &[(String, String)],
 ) -> Result<String, String> {
     if let Some(val) = explicit {
-        validate_spec_non_empty(&format!("{prefix}.{field}"), val)?;
+        validate_unit_key(&format!("{prefix}.{field}"), val)?;
         return Ok(val.to_string());
     }
     if let Some((_, val)) = svc_env.iter().find(|(k, _)| k == env_key) {
-        validate_spec_non_empty(&format!("[services.{service_key}].env.{env_key}"), val)?;
+        validate_unit_key(&format!("[services.{service_key}].env.{env_key}"), val)?;
         return Ok(val.clone());
     }
     Err(format!(
@@ -370,8 +370,10 @@ pub(crate) fn lower_backup(
     let mut explicit_path_norms: BTreeSet<String> = BTreeSet::new();
     for path in &cfg.paths {
         validate_backup_path("[backup].paths", path)?;
-        explicit_path_norms.insert(normalize_path_for_match(path).to_string());
-        explicit_paths.insert(path.clone());
+        let norm = normalize_path_for_match(path);
+        if explicit_path_norms.insert(norm.to_string()) {
+            explicit_paths.insert(path.clone());
+        }
     }
 
     let mut excluded_path_norms: BTreeSet<String> = BTreeSet::new();
@@ -487,7 +489,7 @@ pub(crate) fn lower_backup(
     for (svc_key, svc) in services {
         validate_spec_non_empty(&format!("[services.{svc_key}].image"), &svc.image)?;
         for ef in &svc.env_files {
-            validate_spec_non_empty(&format!("[services.{svc_key}].env_files"), ef)?;
+            validate_backup_path(&format!("[services.{svc_key}].env_files"), ef)?;
             env_files_set.insert(ef.clone());
         }
         backup_services.insert(
@@ -509,7 +511,7 @@ pub(crate) fn lower_backup(
 
     // Images policy
     let mut images: BTreeMap<String, BackupImageIr> = BTreeMap::new();
-    let mut covered_image_services: BTreeSet<String> = BTreeSet::new();
+    let mut covered_image_services: BTreeMap<String, String> = BTreeMap::new();
     for (img_key, img_cfg) in &cfg.images {
         let prefix = format!("[backup.images.{img_key}]");
         validate_unit_key(&prefix, img_key)?;
@@ -520,6 +522,12 @@ pub(crate) fn lower_backup(
                 img_cfg.service
             )
         })?;
+        if let Some(prev_key) = covered_image_services.get(&img_cfg.service) {
+            return Err(format!(
+                "{prefix}: duplicate image policy for service '{}' (already configured by [backup.images.{prev_key}])",
+                img_cfg.service
+            ));
+        }
         let strategy = match (img_cfg.strategy, img_cfg.archive.as_deref()) {
             (Some(s), _) => s,
             (None, Some(_)) => ImageStrategy::File,
@@ -547,7 +555,7 @@ pub(crate) fn lower_backup(
             (ImageStrategy::Save | ImageStrategy::Skip, None) => None,
         };
 
-        covered_image_services.insert(img_cfg.service.clone());
+        covered_image_services.insert(img_cfg.service.clone(), img_key.clone());
         images.insert(
             img_key.clone(),
             BackupImageIr {
@@ -560,7 +568,7 @@ pub(crate) fn lower_backup(
     }
 
     for (svc_key, svc) in services {
-        if svc.image.starts_with("localhost/") && !covered_image_services.contains(svc_key) {
+        if svc.image.starts_with("localhost/") && !covered_image_services.contains_key(svc_key) {
             warnings.push(format!(
                 "service '{svc_key}' uses local image '{}' without a [backup.images.*] policy",
                 svc.image
@@ -612,6 +620,7 @@ pub(crate) fn lower_backup(
 
     // Bind-mount auto-discovery and external mount warnings
     let mut paths_set = explicit_paths;
+    let mut included_path_norms = explicit_path_norms.clone();
     let mut inspect_mount = |owner: &str, spec: &str| -> Result<(), String> {
         let Some((src, _)) = spec.split_once(':') else {
             return Ok(());
@@ -625,7 +634,10 @@ pub(crate) fn lower_backup(
             return Ok(());
         }
         if src.starts_with("%h/.config/stack/") {
-            paths_set.insert(src.to_string());
+            validate_backup_path(&format!("{owner}.volumes"), src)?;
+            if included_path_norms.insert(norm.to_string()) {
+                paths_set.insert(src.to_string());
+            }
         } else if !explicit_path_norms.contains(norm) {
             warnings.push(format!(
                 "external bind mount '{src}' ({owner}) is not under %h/.config/stack/ — add it to [backup].paths or [backup].exclude_paths"
@@ -841,7 +853,7 @@ pub fn render_backup_files(stack: &StackIr) -> Vec<BackupRenderedFile> {
 
 pub(crate) fn check_backup_spec(stack_dir: &Path) -> Option<String> {
     let path = stack_dir.join("backup.spec");
-    match fs::symlink_metadata(&path) {
+    let meta = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             return Some(format!(
@@ -849,7 +861,21 @@ pub(crate) fn check_backup_spec(stack_dir: &Path) -> Option<String> {
                 path.display()
             ));
         }
-        Ok(_) => {}
+        Ok(m) => m,
+    };
+
+    if !meta.file_type().is_file() {
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.file_type().is_dir() {
+            "directory"
+        } else {
+            "non-regular file"
+        };
+        return Some(format!(
+            "WARN backup.spec: unreadable ({kind}) ({})",
+            path.display()
+        ));
     }
 
     let raw = match fs::read_to_string(&path) {
@@ -1369,16 +1395,105 @@ archive = "%h/.config/stack/app.tar"
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let real_target = dir.join("real.spec");
+            fs::write(&real_target, "schema\t1\n").unwrap();
+            fs::remove_file(&spec).unwrap();
+            symlink(&real_target, &spec).unwrap();
+            let linked = check_backup_spec(&dir).unwrap();
+            assert!(
+                linked.starts_with("WARN backup.spec: unreadable (symlink)"),
+                "got: {linked}"
+            );
+
             fs::remove_file(&spec).unwrap();
             symlink(dir.join("missing"), &spec).unwrap();
             let unreadable = check_backup_spec(&dir).unwrap();
             assert!(
-                unreadable.starts_with("WARN backup.spec: unreadable"),
+                unreadable.starts_with("WARN backup.spec: unreadable (symlink)"),
                 "got: {unreadable}"
             );
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_duplicate_image_policy_for_same_service() {
+        let raw = r#"
+schema_version = "0.2.0"
+
+[services.api]
+image = "localhost/api:1"
+
+[backup.images.one]
+service = "api"
+strategy = "save"
+
+[backup.images.two]
+service = "api"
+strategy = "skip"
+"#;
+        let err = parse_stack(raw).unwrap_err();
+        assert!(
+            err.contains("duplicate image policy") && err.contains("api"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn tightens_postgres_ids_and_validates_env_files_and_auto_discovered_paths() {
+        for (label, raw) in [
+            (
+                "explicit user with @",
+                "schema_version = \"0.2.0\"\n[services.db]\nimage = \"postgres\"\n[backup.databases.pg]\nkind = \"postgres\"\nservice = \"db\"\nuser = \"app@tenant\"\ndatabase = \"appdb\"\n",
+            ),
+            (
+                "explicit database with space",
+                "schema_version = \"0.2.0\"\n[services.db]\nimage = \"postgres\"\n[backup.databases.pg]\nkind = \"postgres\"\nservice = \"db\"\nuser = \"app\"\ndatabase = \"app db\"\n",
+            ),
+            (
+                "inline env user with leading dash",
+                "schema_version = \"0.2.0\"\n[services.db]\nimage = \"postgres\"\nenv = { POSTGRES_USER = \"-bad\", POSTGRES_DB = \"appdb\" }\n[backup.databases.pg]\nkind = \"postgres\"\nservice = \"db\"\n",
+            ),
+            (
+                "inline env database with dotdot",
+                "schema_version = \"0.2.0\"\n[services.db]\nimage = \"postgres\"\nenv = { POSTGRES_USER = \"app\", POSTGRES_DB = \"a..b\" }\n[backup.databases.pg]\nkind = \"postgres\"\nservice = \"db\"\n",
+            ),
+            (
+                "relative env_file",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"alpine\"\nenv_files = [\"db.env\"]\n[backup]\n",
+            ),
+            (
+                "dotdot env_file",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"alpine\"\nenv_files = [\"%h/.config/stack/../db.env\"]\n[backup]\n",
+            ),
+            (
+                "dotdot auto-discovered bind mount",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"alpine\"\nvolumes = [\"%h/.config/stack/../other:/other\"]\n[backup]\n",
+            ),
+        ] {
+            assert!(
+                parse_stack(raw).is_err(),
+                "expected {label} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn deduplicates_normalized_paths() {
+        let raw = r#"
+schema_version = "0.2.0"
+
+[services.app]
+image = "alpine"
+volumes = ["%h/.config/stack/site/:/srv/static:ro"]
+
+[backup]
+paths = ["%h/.config/stack/site", "%h/.config/stack/site/"]
+"#;
+        let ir = parse_stack(raw).unwrap();
+        let b = ir.backup.as_ref().unwrap();
+        assert_eq!(b.paths, vec!["%h/.config/stack/site".to_string()]);
     }
 
     #[cfg(unix)]

@@ -374,3 +374,71 @@ fn apply_requires_user_systemd_dir_for_staged_backup_but_not_v011() {
         "v0.1.1 staged run must not create $HOME/.config/systemd/user"
     );
 }
+
+#[test]
+fn apply_rejects_user_systemd_dir_alone_and_skips_home_runner_probe_when_staged() {
+    let bin = env!("CARGO_BIN_EXE_makeshack");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDir::new("cli-user-usd-and-probe");
+    let fake_home = tmp.path().join("home");
+    let systemd_dir = tmp.path().join("systemd");
+    let stack_dir = tmp.path().join("stack");
+    let user_systemd_dir = tmp.path().join("systemd-user");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // --user-systemd-dir alone => exit 2 and zero writes under $HOME
+    let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+    let alone = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "apply",
+            "--config",
+            backup_cfg.to_str().unwrap(),
+            "--user-systemd-dir",
+            user_systemd_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(alone.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&alone.stderr).contains("--user-systemd-dir"),
+        "expected --user-systemd-dir error: {}",
+        String::from_utf8_lossy(&alone.stderr)
+    );
+    assert!(!fake_home.join(".config").exists());
+    assert!(!user_systemd_dir.exists());
+
+    // Plant an older stack-backup.sh exiting 1 under $HOME/.local/bin; staged apply must skip probing it
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = fake_home.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let runner = bin_dir.join("stack-backup.sh");
+        fs::write(&runner, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let staged = Command::new(bin)
+            .env("HOME", &fake_home)
+            .args([
+                "apply",
+                "--dry-run",
+                "--config",
+                backup_cfg.to_str().unwrap(),
+                "--systemd-dir",
+                systemd_dir.to_str().unwrap(),
+                "--stack-dir",
+                stack_dir.to_str().unwrap(),
+                "--user-systemd-dir",
+                user_systemd_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(staged.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&staged.stdout);
+        assert!(
+            !stdout.contains("stack-backup.sh"),
+            "staged apply must not probe $HOME/.local/bin/stack-backup.sh: {stdout}"
+        );
+    }
+}

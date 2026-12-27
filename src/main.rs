@@ -98,7 +98,7 @@ options:
       --config <path>            Path to makeshack.toml (default: makeshack.toml)
       --systemd-dir <path>       Output directory for Quadlet units (requires --stack-dir; disables reload)
       --stack-dir <path>         Output directory for stack config files (requires --systemd-dir)
-      --user-systemd-dir <path>  Output directory for backup user units (disables reload)
+      --user-systemd-dir <path>  Output directory for backup user units (requires --systemd-dir and --stack-dir; disables reload)
       --dry-run                  Show planned changes without writing files
       --force                    Overwrite unmanaged files
       --no-reload                Do not run systemctl --user daemon-reload
@@ -178,9 +178,9 @@ fn resolve_apply_dirs(
     home: Option<&str>,
     backup_enabled: bool,
 ) -> Result<ApplyDirs, String> {
-    match (systemd_dir, stack_dir) {
-        (Some(sd), Some(st)) => {
-            if backup_enabled && user_systemd_dir.is_none() {
+    match (systemd_dir, stack_dir, user_systemd_dir) {
+        (Some(sd), Some(st), usd) => {
+            if backup_enabled && usd.is_none() {
                 return Err(
                     "--user-systemd-dir is required alongside --systemd-dir and --stack-dir when [backup] is enabled (so staged runs never touch $HOME/.config/systemd/user)"
                         .to_string(),
@@ -189,23 +189,24 @@ fn resolve_apply_dirs(
             Ok(ApplyDirs {
                 systemd_dir: sd,
                 stack_dir: st,
-                user_systemd_dir,
-            })
-        }
-        (None, None) => {
-            let sd = resolve_dir(None, home, ".config/containers/systemd")?;
-            let st = resolve_dir(None, home, ".config/stack")?;
-            let usd = match user_systemd_dir {
-                Some(dir) => Some(dir),
-                None => Some(resolve_dir(None, home, ".config/systemd/user")?),
-            };
-            Ok(ApplyDirs {
-                systemd_dir: sd,
-                stack_dir: st,
                 user_systemd_dir: usd,
             })
         }
-        (Some(_), None) | (None, Some(_)) => Err(
+        (None, None, None) => {
+            let sd = resolve_dir(None, home, ".config/containers/systemd")?;
+            let st = resolve_dir(None, home, ".config/stack")?;
+            let usd = resolve_dir(None, home, ".config/systemd/user")?;
+            Ok(ApplyDirs {
+                systemd_dir: sd,
+                stack_dir: st,
+                user_systemd_dir: Some(usd),
+            })
+        }
+        (None, None, Some(_)) => Err(
+            "--user-systemd-dir must be provided together with --systemd-dir and --stack-dir (or omit all three to use defaults under $HOME)"
+                .to_string(),
+        ),
+        (Some(_), None, _) | (None, Some(_), _) => Err(
             "--systemd-dir and --stack-dir must be provided together (or omit both to use defaults under $HOME)"
                 .to_string(),
         ),
@@ -732,7 +733,7 @@ fn format_backup_timer_status(enabled: Option<&str>, active: Option<&str>) -> St
     if e == "enabled" && a == "active" {
         "OK   stack-backup.timer: enabled and active".to_string()
     } else if e == "not-found" {
-        "WARN stack-backup.timer: not installed (optional; see scripts/stack-backup.timer)"
+        "WARN stack-backup.timer: not installed (optional; add [backup] to makeshack.toml and run makeshack apply)"
             .to_string()
     } else {
         format!(
@@ -1430,6 +1431,14 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
+            if parsed.user_systemd_dir.is_some()
+                && (parsed.systemd_dir.is_none() || parsed.stack_dir.is_none())
+            {
+                eprintln!(
+                    "error: --user-systemd-dir must be provided together with --systemd-dir and --stack-dir (or omit all three to use defaults under $HOME)"
+                );
+                return ExitCode::from(2);
+            }
             let both_explicit = parsed.systemd_dir.is_some() && parsed.stack_dir.is_some();
             let (ir, dirs) = if both_explicit {
                 let ir = match apply::load_stack(&parsed.config) {
@@ -1476,9 +1485,12 @@ fn main() -> ExitCode {
                 };
                 (ir, dirs)
             };
-            let backup_runner = home
-                .as_deref()
-                .map(|h| PathBuf::from(h).join(".local/bin/stack-backup.sh"));
+            let backup_runner = if both_explicit {
+                None
+            } else {
+                home.as_deref()
+                    .map(|h| PathBuf::from(h).join(".local/bin/stack-backup.sh"))
+            };
 
             match apply::apply_stack(
                 &ir,
@@ -1902,6 +1914,30 @@ mod tests {
             None,
             Some(PathBuf::from("/st")),
             None,
+            Some("/home/alice"),
+            false
+        )
+        .is_err());
+        assert!(resolve_apply_dirs(
+            None,
+            None,
+            Some(PathBuf::from("/usd")),
+            Some("/home/alice"),
+            false
+        )
+        .is_err());
+        assert!(resolve_apply_dirs(
+            Some(PathBuf::from("/sd")),
+            None,
+            Some(PathBuf::from("/usd")),
+            Some("/home/alice"),
+            false
+        )
+        .is_err());
+        assert!(resolve_apply_dirs(
+            None,
+            Some(PathBuf::from("/st")),
+            Some(PathBuf::from("/usd")),
             Some("/home/alice"),
             false
         )

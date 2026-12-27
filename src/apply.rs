@@ -1430,7 +1430,9 @@ pub(crate) fn apply_stack(
     }
 
     let mut systemd_changed = false;
-    let mut updated_existing = false;
+    let mut app_changed = false;
+    let mut app_updated_existing = false;
+    let mut backup_changed = false;
     let mut written = 0usize;
     let mut unchanged_count = 0usize;
     for file in &files {
@@ -1439,8 +1441,21 @@ pub(crate) fn apply_stack(
         let meta = fs::symlink_metadata(&dest).ok();
         let is_regular = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
         let existed = meta.is_some();
-        let unchanged =
-            is_regular && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
+        #[cfg(unix)]
+        let mode_matches = match file.mode {
+            Some(expected) => {
+                use std::os::unix::fs::PermissionsExt;
+                meta.as_ref()
+                    .map(|m| m.permissions().mode() & 0o777 == expected)
+                    .unwrap_or(false)
+            }
+            None => true,
+        };
+        #[cfg(not(unix))]
+        let mode_matches = true;
+        let unchanged = is_regular
+            && mode_matches
+            && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
 
         if unchanged {
             println!("{} {}", style.dim("UNCHANGED"), dest.display());
@@ -1460,8 +1475,18 @@ pub(crate) fn apply_stack(
             write_atomic_mode(&dest, file.content.as_bytes(), file.mode)?;
             println!("{} {}", style.green("WROTE"), dest.display());
             written += 1;
-            if existed {
-                updated_existing = true;
+            if matches!(file.kind, TargetKind::Systemd)
+                || (file.kind == TargetKind::Stack && file.filename == "Caddyfile")
+            {
+                app_changed = true;
+                if existed {
+                    app_updated_existing = true;
+                }
+            }
+            if matches!(file.kind, TargetKind::UserSystemd)
+                || (file.kind == TargetKind::Stack && file.filename == "backup.spec")
+            {
+                backup_changed = true;
             }
             if matches!(file.kind, TargetKind::Systemd | TargetKind::UserSystemd) {
                 systemd_changed = true;
@@ -1496,7 +1521,12 @@ pub(crate) fn apply_stack(
     }
 
     if !opts.dry_run && opts.reload {
-        if let Some(hint) = format_next_hint(ir, updated_existing) {
+        if backup_changed && !app_changed {
+            println!(
+                "{} run 'makeshack backup' to verify (or 'systemctl --user enable --now stack-backup.timer' to schedule).",
+                style.dim("Next:")
+            );
+        } else if let Some(hint) = format_next_hint(ir, app_updated_existing) {
             println!("{} {hint}", style.dim("Next:"));
         }
     }
@@ -2698,6 +2728,67 @@ cmd = "date +%s"
             find_stale_managed_backup_files(&stack_dir, Some(&user_systemd_dir), &rendered)
                 .unwrap();
         assert!(stale_after.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_tightens_drifted_backup_spec_mode_when_content_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+        let base = temp_test_dir("backup-mode-drift");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        let user_systemd_dir = base.join("systemd-user");
+
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let spec = stack_dir.join("backup.spec");
+        fs::set_permissions(&spec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Dry-run leaves drifted permissions untouched
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&spec).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Real apply rewrites backup.spec and restores 0600 even though bytes match
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&spec).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
