@@ -478,6 +478,7 @@ load_backup_bucket() {
 # -----------------------------------------------------------------------------
 SPEC_SCHEMA=""
 REMOTE=""
+INCLUDE_RCLONE_CONF="true"
 INCLUDE_RCLONE_CONF_SEEN=false
 CADDY_IMAGE=""
 
@@ -627,6 +628,7 @@ load_backup_spec() {
           die "${ctx}: duplicate include_rclone_conf line"
         fi
         validate_bool "include_rclone_conf" "${COLS[1]}" "$ctx"
+        INCLUDE_RCLONE_CONF="${COLS[1]}"
         INCLUDE_RCLONE_CONF_SEEN=true
         ;;
       schedule)
@@ -1114,7 +1116,9 @@ step_decrypt_validate_outer() {
 # -----------------------------------------------------------------------------
 step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
-  local line lineno=0 csum_path sf i vol_key db_id req_rel
+  local find_list="${WORK}/extracted-files.nul"
+  local bad_list="${WORK}/extracted-unexpected.nul"
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel
   local -A csum_seen=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
@@ -1144,6 +1148,29 @@ step_verify_checksums_and_spec() {
     fi
   done
 
+  for d in databases volumes files bin; do
+    if [[ -e "${EXTRACT}/${d}" || -L "${EXTRACT}/${d}" ]]; then
+      if [[ -L "${EXTRACT}/${d}" || ! -d "${EXTRACT}/${d}" ]]; then
+        die "Extracted top-level entry '${d}' must be a directory"
+      fi
+      (cd "$EXTRACT" && find "$d" ! -type d ! -type f -print0) > "$bad_list" \
+        || die "Failed to inspect extracted entries under '${d}'"
+      if [[ -s "$bad_list" ]]; then
+        IFS= read -r -d '' found_path < "$bad_list" || true
+        die "Unexpected non-regular entry in backup archive: '${found_path}'"
+      fi
+      (cd "$EXTRACT" && find "$d" -type f -print0) > "$find_list" \
+        || die "Failed to enumerate extracted files under '${d}'"
+      while IFS= read -r -d '' found_path; do
+        rel="${found_path#./}"
+        if [[ -z "${csum_seen[$rel]+x}" ]]; then
+          die "meta/checksums.sha256: missing entry for extracted file '${rel}'"
+        fi
+      done < "$find_list"
+    fi
+  done
+  rm -f -- "$find_list" "$bad_list"
+
   load_backup_spec "${EXTRACT}/files/stack/backup.spec"
   load_images_tsv "${EXTRACT}/meta/images.tsv"
   load_paths_tsv "${EXTRACT}/meta/paths.tsv"
@@ -1151,6 +1178,13 @@ step_verify_checksums_and_spec() {
   validate_regular_file "${EXTRACT}/files/stack/backup.pub" "files/stack/backup.pub"
   validate_regular_file "${EXTRACT}/files/stack/backup.env" "files/stack/backup.env"
   validate_regular_file "${EXTRACT}/bin/stack-backup.sh" "bin/stack-backup.sh"
+
+  if [[ "$INCLUDE_RCLONE_CONF" == "true" ]]; then
+    validate_regular_file "${EXTRACT}/files/stack/rclone.conf" "files/stack/rclone.conf"
+    if [[ -z "${csum_seen[files/stack/rclone.conf]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'files/stack/rclone.conf'"
+    fi
+  fi
 
   for sf in "${STACK_FILES[@]}"; do
     validate_regular_file "${EXTRACT}/files/stack/${sf}" "files/stack/${sf}"
@@ -1231,6 +1265,39 @@ step_restore_files() {
       check_file_writability "$dest" "$rel"
     fi
   done
+
+  # Pre-check target writability for quadlets, stack files, systemd user units, and backup runner
+  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/quadlets/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/containers/systemd/${base}" "files/quadlets/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ -d "${EXTRACT}/files/stack" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/stack/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/stack/${base}" "files/stack/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ -d "${EXTRACT}/files/systemd-user" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/systemd-user/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/systemd/user/${base}" "files/systemd-user/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  check_file_writability "${HOME}/.local/bin/stack-backup.sh" "bin/stack-backup.sh"
 
   # Pre-check custom OCI destination writability if any
   for i in "${!IMG_IDS[@]}"; do
@@ -1637,7 +1704,7 @@ if (( ${#HC_URLS[@]} > 0 )); then
       hc_attempts="$hc_timeout"
       (( hc_attempts < 1 )) && hc_attempts=1
 
-      curl_args=(-sS -o /dev/null -w '%{http_code}')
+      curl_args=(-sS -g -o /dev/null -w '%{http_code}')
       if [[ "$hc_insecure" == "true" ]]; then
         curl_args+=(-k)
       fi

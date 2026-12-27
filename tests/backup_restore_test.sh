@@ -970,9 +970,10 @@ assert_eq "600" "$(stat -c '%a' "${r1_home}/.config/stack/rclone.conf")" "rclone
 assert_eq "700" "$(stat -c '%a' "${r1_home}/.local/bin/stack-backup.sh")" "stack-backup.sh mode 0700"
 assert_eq "600" "$(stat -c '%a' "${r1_home}/.cache/stack/stack-restore.log")" "stack-restore.log mode 0600"
 assert_contains "$(cat "${r1_state}/curl.log")" "[-k]" "static-site insecure=true passes -k to curl"
+assert_contains "$(cat "${r1_state}/curl.log")" "[-g]" "static-site passes -g to curl to disable URL globbing"
 assert_contains "$(cat "${r1_state}/systemctl.log")" "[enable] [--now] [stack-backup.timer]" "backup timer enabled"
 assert_contains "$(cat "${r1_state}/imported_volumes.log")" "caddydata" "caddydata volume imported"
-rpass "static-site roundtrip (zero rclone calls, permissions preserved, -k passed)"
+rpass "static-site roundtrip (zero rclone calls, permissions preserved, -k and -g passed)"
 
 # -----------------------------------------------------------------------------
 # Restore Test 2: app-db strict ordering, excluded volume, insecure=false
@@ -1595,5 +1596,74 @@ if n22_out="$(HOME="$n22_home" PATH="${n22_bin}:${PATH}" MOCK_STATE_DIR="$n22_st
 fi
 assert_contains "$n22_out" "regular file" "error insists on regular file"
 rpass "single-file files/paths/* symlink rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 23: dropping any covered file from checksums.sha256
+# with altered content is rejected before any $HOME write
+# -----------------------------------------------------------------------------
+for n23_spec in \
+  "env:${t5_bundle}:files/env/000-db.env" \
+  "paths:${r1_archive}:files/paths/000.tar.gz" \
+  "quadlet:${r1_archive}:files/quadlets/caddy.container" \
+  "systemd_user:${r1_archive}:files/systemd-user/stack-backup.service" \
+  "rclone_conf:${r1_archive}:files/stack/rclone.conf"; do
+  n23_name="${n23_spec%%:*}"
+  n23_rest="${n23_spec#*:}"
+  n23_src="${n23_rest%%:*}"
+  n23_rel="${n23_rest#*:}"
+
+  n23_dir="${TEST_ROOT}/n23-${n23_name}"
+  mkdir -p "$n23_dir"
+  tar -xf "$n23_src" -C "$n23_dir"
+  if [[ "$n23_rel" == "files/paths/000.tar.gz" ]]; then
+    n23_tar_stage="${TEST_ROOT}/n23-${n23_name}-stage"
+    mkdir -p "$n23_tar_stage"
+    printf '<h1>Tampered</h1>\n' > "${n23_tar_stage}/index.html"
+    tar -czf "${n23_dir}/${n23_rel}" -C "$n23_tar_stage" .
+  else
+    printf 'TAMPERED\n' >> "${n23_dir}/${n23_rel}"
+  fi
+  grep -vF "  ${n23_rel}" "${n23_dir}/meta/checksums.sha256" > "${n23_dir}/meta/checksums.sha256.new"
+  mv "${n23_dir}/meta/checksums.sha256.new" "${n23_dir}/meta/checksums.sha256"
+  n23_archive="${TEST_ROOT}/n23-${n23_name}.tar.age"
+  tar -cf "$n23_archive" -C "$n23_dir" .
+
+  n23_home="${TEST_ROOT}/n23-home-${n23_name}"
+  n23_bin="${TEST_ROOT}/n23-bin-${n23_name}"
+  n23_state="${TEST_ROOT}/n23-state-${n23_name}"
+  mkdir -p "$n23_home"
+  create_restore_mocks "$n23_bin" "$n23_state"
+  if n23_out="$(HOME="$n23_home" PATH="${n23_bin}:${PATH}" MOCK_STATE_DIR="$n23_state" "$RESTORE_SCRIPT" "$n23_archive" "$r1_key" 2>&1)"; then
+    fail "expected unchecksummed altered ${n23_rel} to fail"
+  fi
+  assert_contains "$n23_out" "checksums.sha256" "error cites checksums.sha256 for ${n23_rel}"
+  assert_contains "$n23_out" "$n23_rel" "error names unchecksummed file ${n23_rel}"
+  assert_file_missing "${n23_home}/.config" "unchecksummed ${n23_rel} must not write to ~/.config"
+done
+rpass "altered unchecksummed files rejected before any \$HOME write"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 24: deleting files/stack/rclone.conf when
+# include_rclone_conf=true is rejected
+# -----------------------------------------------------------------------------
+n24_dir="${TEST_ROOT}/n24-extract"
+mkdir -p "$n24_dir"
+tar -xf "$r1_archive" -C "$n24_dir"
+rm -f -- "${n24_dir}/files/stack/rclone.conf"
+rebuild_checksums "$n24_dir"
+n24_archive="${TEST_ROOT}/n24-missing-rclone.tar.age"
+tar -cf "$n24_archive" -C "$n24_dir" .
+
+n24_home="${TEST_ROOT}/n24-home"
+n24_bin="${TEST_ROOT}/n24-bin"
+n24_state="${TEST_ROOT}/n24-state"
+mkdir -p "$n24_home"
+create_restore_mocks "$n24_bin" "$n24_state"
+if n24_out="$(HOME="$n24_home" PATH="${n24_bin}:${PATH}" MOCK_STATE_DIR="$n24_state" "$RESTORE_SCRIPT" "$n24_archive" "$r1_key" 2>&1)"; then
+  fail "expected missing files/stack/rclone.conf with include_rclone_conf=true to fail"
+fi
+assert_contains "$n24_out" "files/stack/rclone.conf" "error names missing files/stack/rclone.conf"
+assert_file_missing "${n24_home}/.config" "missing rclone.conf must not write to ~/.config"
+rpass "deleted files/stack/rclone.conf rejected when include_rclone_conf=true"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
