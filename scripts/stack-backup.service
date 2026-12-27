@@ -1,4 +1,4 @@
-# Demo/reference template — copy to ~/.config/systemd/user/stack-backup.service
+# Static reference example — superseded by `makeshack apply` in v0.2.0 (generates ~/.config/systemd/user/stack-backup.service)
 [Unit]
 Description=Encrypted offsite backup (Makeshack demo stack)
 After=network-online.target

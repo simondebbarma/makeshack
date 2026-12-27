@@ -7,12 +7,14 @@
 #   - ~/.config/stack/rclone.conf  (0600, S3-compatible [backups] remote)
 #   - ~/.config/stack/backup.env   (0600, BACKUP_BUCKET)
 #
-# Optionally (explicit opt-in, default NO) installs the demo/reference
-# stack-backup.{sh,service,timer} templates and enables the user timer.
+# Installs the generic manifest-driven stack-backup.sh runner into
+# ~/.local/bin/stack-backup.sh (0700) when ~/.config/stack/backup.spec exists.
+# Never installs hardcoded demo units and never overwrites makeshack apply-
+# managed ~/.config/systemd/user/stack-backup.{service,timer} files.
 #
 # Usage:
 #   ./scripts/setup-backup.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.1.10 ./scripts/setup-backup.sh
+#   MAKESHACK_VERSION=v0.2.0 ./scripts/setup-backup.sh
 # =============================================================================
 
 set -Eeuo pipefail
@@ -26,7 +28,10 @@ BIN_DIR="${HOME}/.local/bin"
 USER_SYSTEMD_DIR="${HOME}/.config/systemd/user"
 PUBKEY_FILE="${STACK_CFG}/backup.pub"
 RCLONE_CONF="${STACK_CFG}/rclone.conf"
+BACKUP_SPEC="${STACK_CFG}/backup.spec"
 BACKUP_ENV="${STACK_CFG}/backup.env"
+BACKUP_SERVICE="${USER_SYSTEMD_DIR}/stack-backup.service"
+BACKUP_TIMER="${USER_SYSTEMD_DIR}/stack-backup.timer"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SUMS_WORK_DIR=""
 
@@ -42,7 +47,7 @@ usage() {
 Usage: setup-backup.sh [options]
 
 Options:
-  --version <tag>    Release tag for fetching demo templates if not run from a local clone
+  --version <tag>    Release tag for fetching stack-backup.sh if not run from a local clone
                      (default: latest)
   -h, --help         Show this help
 
@@ -305,6 +310,10 @@ EOF
 
 # -----------------------------------------------------------------------------
 # 2. S3-compatible [backups] remote (R2 / B2 / generic S3)
+#
+# Follow-up live-VPS check: verify `provider = Cloudflare` and
+# `no_check_bucket = true` work cleanly on Ubuntu 26.04.1's rclone v1.60.1-DEV
+# against real R2/B2/S3 buckets.
 # -----------------------------------------------------------------------------
 setup_s3_remote() {
   if [[ -f "$RCLONE_CONF" || -f "$BACKUP_ENV" ]]; then
@@ -520,7 +529,7 @@ secret_access_key = ${secret_key}
 }
 
 # -----------------------------------------------------------------------------
-# 3. Optional demo/reference stack-backup.{sh,service,timer} install
+# 3. Manifest-driven stack-backup.sh runner install (never overwrites units)
 # -----------------------------------------------------------------------------
 verify_sha256() {
   local sums_file="$1"
@@ -613,49 +622,96 @@ fetch_template() {
   mv -f "$tmp" "$dest"
 }
 
-TEMPLATES_INSTALLED=false
+is_managed_unit() {
+  local file="$1"
+  local first_line=""
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  IFS= read -r first_line < "$file" 2>/dev/null || true
+  [[ "$first_line" == "# managed-by: makeshack" ]]
+}
 
-setup_demo_templates() {
+detect_makeshack_bin() {
+  if command -v makeshack >/dev/null 2>&1; then
+    printf 'makeshack\n'
+  elif [[ -x "${BIN_DIR}/makeshack" ]]; then
+    printf '%s/makeshack\n' "$BIN_DIR"
+  else
+    printf '\n'
+  fi
+}
+
+MAKESHACK_BIN="$(detect_makeshack_bin)"
+MAKESHACK_HINT="${MAKESHACK_BIN:-${BIN_DIR}/makeshack}"
+RUNNER_INSTALLED=false
+UNITS_PRESENT=false
+
+setup_backup_runner() {
   printf '\n'
-  log "Step 3/3: Optional demo backup script & systemd timer"
-  cat <<'EOF'
-  WARNING — DEMO-ONLY TEMPLATES:
-    scripts/stack-backup.{sh,service,timer} are hardcoded to the demo stack:
-      - container: postgres (user: app, db: app_production)
-      - volume:    storage
-      - env files: postgres.env, rails.env
-      - OCI tar:   ~/.local/share/stack/images/demo-rails.oci.tar
+  log "Step 3/3: Manifest-driven backup runner"
 
-    They will FAIL on a non-demo stack unless you customize ~/.local/bin/stack-backup.sh.
+  if [[ ! -f "$BACKUP_SPEC" ]]; then
+    warn "No ${BACKUP_SPEC} found."
+    cat <<EOF
+  Makeshack v0.2.0 backups are manifest-driven. Add a [backup] section to
+  makeshack.toml and run \`${MAKESHACK_HINT} apply\` first, then re-run
+  setup-backup.sh to install stack-backup.sh and enable the timer.
+
+  Your backup.pub, rclone.conf, and backup.env have been kept.
+  Skipped installing stack-backup.sh and systemd units (legacy demo templates
+  are no longer installed).
 EOF
 
-  if ! prompt_yes_no "Install and enable the DEMO stack-backup script & daily timer? [y/N]: " "n"; then
-    log "Skipped demo backup script and timer."
-    printf '  Note: makeshack check will report WARN on stack-backup.timer until you install a backup unit.\n'
+    local legacy_service=false legacy_timer=false
+    if [[ -e "$BACKUP_SERVICE" || -L "$BACKUP_SERVICE" ]] && ! is_managed_unit "$BACKUP_SERVICE"; then
+      legacy_service=true
+    fi
+    if [[ -e "$BACKUP_TIMER" || -L "$BACKUP_TIMER" ]] && ! is_managed_unit "$BACKUP_TIMER"; then
+      legacy_timer=true
+    fi
+    if [[ "$legacy_service" == true || "$legacy_timer" == true ]]; then
+      printf '\n'
+      warn "Detected existing unmanaged systemd backup unit(s) (possibly legacy v0.1.10):"
+      [[ "$legacy_service" == true ]] && printf '    - %s\n' "$BACKUP_SERVICE" >&2
+      [[ "$legacy_timer" == true ]] && printf '    - %s\n' "$BACKUP_TIMER" >&2
+      printf '  Inspect and remove the listed file(s) before running `%s apply`.\n' "$MAKESHACK_HINT" >&2
+    fi
     return 0
   fi
 
   fetch_template "stack-backup.sh" "${BIN_DIR}/stack-backup.sh" 0700
-  fetch_template "stack-backup.service" "${USER_SYSTEMD_DIR}/stack-backup.service" 0644
-  fetch_template "stack-backup.timer" "${USER_SYSTEMD_DIR}/stack-backup.timer" 0644
-  TEMPLATES_INSTALLED=true
-  log "Installed demo templates into ${BIN_DIR} and ${USER_SYSTEMD_DIR}."
+  RUNNER_INSTALLED=true
+  log "Installed generic backup runner at ${BIN_DIR}/stack-backup.sh (0700)."
 
-  if command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
-      log "Enabled and started stack-backup.timer."
+  if [[ -f "$BACKUP_SERVICE" && -f "$BACKUP_TIMER" ]]; then
+    UNITS_PRESENT=true
+    log "Keeping existing ${BACKUP_SERVICE} and ${BACKUP_TIMER}."
+
+    if command -v systemctl >/dev/null 2>&1; then
+      if prompt_yes_no "Reload systemd and enable daily stack-backup.timer? [Y/n]: " "y"; then
+        if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
+          log "Enabled and started stack-backup.timer."
+        else
+          warn "could not enable stack-backup.timer automatically (is systemd user session running?)"
+          printf '  Run manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+        fi
+      else
+        log "Skipped enabling stack-backup.timer."
+        printf '  Enable later: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+      fi
     else
-      warn "could not enable stack-backup.timer automatically (is systemd user session running?)"
-      printf '  Run manually: systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer\n'
+      warn "systemctl not found; enable stack-backup.timer manually on a systemd host."
     fi
   else
-    warn "systemctl not found; enable stack-backup.timer manually on a systemd host."
+    warn "Missing systemd backup unit file(s) in ${USER_SYSTEMD_DIR}:"
+    [[ -f "$BACKUP_SERVICE" ]] || printf '    - %s\n' "$BACKUP_SERVICE" >&2
+    [[ -f "$BACKUP_TIMER" ]] || printf '    - %s\n' "$BACKUP_TIMER" >&2
+    printf '  Run `%s apply` first to generate stack-backup.{service,timer}, then re-run setup-backup.sh (or enable the timer manually).\n' "$MAKESHACK_HINT" >&2
   fi
 }
 
 setup_age_key
 setup_s3_remote
-setup_demo_templates
+setup_backup_runner
 
 printf '\n'
 if command -v makeshack >/dev/null 2>&1; then
@@ -665,9 +721,9 @@ elif [[ -x "${BIN_DIR}/makeshack" ]]; then
   log "Running ${BIN_DIR}/makeshack check..."
   "${BIN_DIR}/makeshack" check || true
 else
-  log "Backup setup complete. Run \`makeshack check\` after installing makeshack to verify readiness."
+  log "Backup setup complete. Run \`${BIN_DIR}/makeshack check\` after installing makeshack to verify readiness."
 fi
 
-if [[ "$TEMPLATES_INSTALLED" == true ]]; then
-  printf '\nNext: makeshack backup\n'
+if [[ "$RUNNER_INSTALLED" == true && "$UNITS_PRESENT" == true ]]; then
+  printf '\nNext: %s backup\n' "$MAKESHACK_HINT"
 fi

@@ -41,3 +41,6 @@ jobs:
             sudo apt-get install -y -q shellcheck
           fi
           shellcheck scripts/*.sh
+
+      - name: Run backup and restore tests
+        run: bash tests/backup_restore_test.sh
