@@ -72,6 +72,10 @@ pub fn run_eject_dirs(dirs: &[PathBuf], dry_run: bool) -> Result<usize, String> 
             println!("Dry run complete: {total} {noun} would be ejected.");
         } else {
             println!("Ejected {total} {noun} (zero container restarts).");
+            println!(
+                "{}",
+                style.dim("Note: run 'systemctl --user daemon-reload' later when you want systemd to pick up the updated unit files.")
+            );
         }
     }
     Ok(total)
