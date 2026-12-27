@@ -1,0 +1,109 @@
+schema_version = "0.2.0"
+
+[networks.blog]
+[networks.api]
+
+[volumes.dbdata]
+[volumes.caddydata]
+[volumes.cache]
+[volumes.media]
+
+[services.blog]
+description = "Blog Service"
+image = "localhost/blog:local"
+networks = ["blog"]
+volumes = ["media:/var/lib/blog/media"]
+env_files = ["%h/.config/stack/shared.env"]
+
+[services.db]
+description = "API Database"
+image = "docker.io/library/postgres:17-alpine"
+container_name = "pg-main"
+networks = ["api"]
+volumes = ["dbdata:/var/lib/postgresql/data"]
+env_files = ["%h/.config/stack/db.env"]
+
+[services.api]
+description = "API Service"
+image = "localhost/api:local"
+container_name = "api-svc"
+networks = ["api"]
+volumes = [
+  "cache:/cache",
+  "%h/.config/stack/api-config:/etc/api:ro",
+  "%h/.config/stack/tmp-cache:/tmp-cache",
+]
+env_files = ["%h/.config/stack/shared.env", "%h/.config/stack/api.env"]
+depends_on = ["db"]
+
+[services.worker]
+description = "Background Worker"
+image = "localhost/worker:dev"
+networks = ["api"]
+depends_on = ["db"]
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["blog", "api"]
+ports = ["80:80", "443:443"]
+volume = "caddydata"
+volumes = ["%h/.config/stack/site:/srv/static:ro,Z"]
+
+[[caddy.routes]]
+host = "example.com"
+root = "/srv/static"
+
+[[caddy.routes]]
+host = "blog.example.com"
+upstream = "blog:8080"
+
+[[caddy.routes]]
+host = "api.example.com"
+upstream = "api-svc:3000"
+
+[backup]
+remote = "b2-prod"
+include_rclone_conf = false
+schedule = "*-*-* 02:15:00"
+randomized_delay = "30m"
+persistent = false
+exclude_volumes = ["cache"]
+paths = ["%h/.local/share/notes", "/etc/letsencrypt/custom"]
+exclude_paths = ["%h/.config/stack/tmp-cache"]
+
+[backup.databases.pg]
+kind = "postgres"
+service = "db"
+user = "appuser"
+database = "appdb"
+password_env = "PG_PASS"
+ready_timeout_secs = 60
+
+[backup.databases.custom]
+kind = "command"
+service = "blog"
+dump_cmd = ["sh", "-c", "tar -cf - /var/lib/blog/media"]
+restore_cmd = ["tar", "-xf", "-", "-C", "/"]
+ready_cmd = ["test", "-d", "/var/lib/blog/media"]
+ready_timeout_secs = 45
+
+[backup.images.api]
+service = "api"
+archive = "%h/.config/stack/images/api.tar"
+
+[backup.images.blog]
+service = "blog"
+strategy = "save"
+
+[backup.images.worker]
+service = "worker"
+strategy = "skip"
+
+[[backup.healthchecks]]
+url = "https://example.com/"
+
+[[backup.healthchecks]]
+url = "https://api.example.com/ready"
+expect_status = 204
+timeout_secs = 15
+service = "api"

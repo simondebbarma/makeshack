@@ -1,15 +1,16 @@
 # Clean-Room Restore (No Makeshack Required)
 
-Restores PostgreSQL, Active Storage uploads, Rails OCI image, Quadlets, Caddyfile, secrets, and the backup timer onto a blank Ubuntu 26.04+ or Debian 13+ host using only stock Linux tools.
+Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files/stack/backup.spec` onto a blank Ubuntu 26.04+ or Debian 13+ host using only stock Linux tools.
 
 ## Prerequisites
 - Stock packages: `podman`, `passt`, `uidmap`, `age`, `rclone`, `curl`, `ca-certificates`
 - User lingering enabled: `sudo loginctl enable-linger "$USER"`
-- Offline `age` private key (`/tmp/recovery.key`)
-- Bucket name and R2/B2 read credentials (`/tmp/rclone.conf`)
+- Offline `age` private key (`/tmp/recovery.key`, `0600`)
+- Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
 
-## 1. Fetch `stack-restore.sh` and download the latest encrypted backup
-> **Template note:** [`scripts/stack-restore.sh`](scripts/stack-restore.sh) (along with [`scripts/stack-backup.sh`](scripts/stack-backup.sh), [`scripts/stack-backup.service`](scripts/stack-backup.service), and [`scripts/stack-backup.timer`](scripts/stack-backup.timer)) is a **demo/reference template** hardcoded to the default demo stack (`postgres`, `app_production`, `storage`, `rails`, `caddy`, `demo-rails`). Adjust those names if restoring a customized stack.
+> **Legacy `v0.1.x` archives:** Older archives containing `manifest.txt` without `files/stack/backup.spec` cannot be restored by the `v0.2.0` runner. Download and verify the pinned `v0.1.10` `stack-restore.sh` from GitHub Releases to restore them.
+
+## 1. Fetch `stack-restore.sh` and download the encrypted backup
 
 ~~~bash
 curl -fsSL https://github.com/simondebbarma/makeshack/releases/latest/download/stack-restore.sh \
@@ -26,16 +27,34 @@ rclone --config /tmp/rclone.conf copyto \
   "/tmp/<BACKUP_FILE>.tar.age"
 ~~~
 
+*(Replace `backups` with your configured `[backup].remote` name if customized.)*
+
 ## 2. Decrypt and restore
-`stack-restore.sh` extracts `db.sql.gz` and `storage.tar.gz`, reads the pinned `image_key` and `image_sha256` from `manifest.txt`, fetches the matching encrypted OCI archive from `backups:<BUCKET>/images/` using the explicit 3rd `[rclone-conf]` argument (passed as `/tmp/rclone.conf` in the command below) or falling back to `$HOME/.config/stack/rclone.conf` restored from inside the backup archive (there is no implicit `/tmp/rclone.conf` fallback), decrypts and verifies its SHA-256 checksum in a temporary directory, moves it into `~/.local/share/stack/images/`, and calls `podman load`. It also handles optional pinned `postgres_image` / `caddy_image` digests (re-tagging them to the expected Quadlet tags), polls `https://localhost:8443/up` for up to 30s, writes logs to `~/.cache/stack/stack-restore.log` (`0600`), and supports `-v` / `--verbose`.
+
+```text
+stack-restore.sh [-v|--verbose] [--force] <backup.tar.age> <age-private-key-file> [rclone-conf]
+```
+
 ~~~bash
 chmod 600 /tmp/recovery.key
 /tmp/stack-restore.sh "/tmp/<BACKUP_FILE>.tar.age" /tmp/recovery.key /tmp/rclone.conf
 ~~~
 
+What `stack-restore.sh` does:
+- Verifies `meta/format.txt` (`format_version=2`, `spec_version=1`), `meta/checksums.sha256`, and outer/inner tarball safety (rejects `/*`, `..` traversal, unsafe links, and special device files) before writing any file.
+- Checks rootless writability for every restore target before proceeding. If your backup includes absolute external `paths` outside `$HOME` (for example `/etc/...`), they must already be writable by the unprivileged restore user (or adjusted before running restore).
+- Restores Quadlets, `~/.config/stack/*`, env files, paths, `~/.config/systemd/user/stack-backup.{service,timer}`, and `~/.local/bin/stack-backup.sh`. Without `--force`, Quadlets refuse any existing file or symlink (`-e` / `-L`, including 0-byte files); stack files, env files, file-kind `paths`, systemd-user units, custom `oci_dest` targets, and `stack-backup.sh` refuse non-empty files or symlinks (`-s` / `-L`); and directory targets refuse symlinks (`-L`).
+- Pulls pinned image digests (re-tagging to the expected service tags) or downloads, decrypts, checksum-verifies, and loads `oci` archives from object storage.
+  - The 3rd `[rclone-conf]` argument is **optional** when the backup contains zero `oci` archives, or when `files/stack/rclone.conf` was embedded in the archive (`include_rclone_conf = true`). There is no implicit `/tmp/rclone.conf` fallback.
+- Imports volumes, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
+  - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first.
+  - `stack-restore.sh` **exits `0`** (with warnings and targeted `journalctl` hints) when post-start HTTP healthchecks fail or containers appear unhealthy/not running after restore, so automated callers should inspect output/logs or run their own readiness check.
+- Writes logs to `~/.cache/stack/stack-restore.log` (`0600`); pass `-v` / `--verbose` to stream output directly.
+
 > **Retention note:** Keep the R2 **Default Multipart Abort Rule** enabled, and scope any age-based expiry rule (e.g., 30–90 days) strictly to the `backups/` prefix so content-addressed archives under `images/` never expire out from under older backups.
 
 ## 3. Clean up temporary recovery material
+
 ~~~bash
 rm -rf /tmp/recovery.key /tmp/rclone.conf /tmp/stack-restore.sh /tmp/SHA256SUMS.txt /tmp/*.tar.age
 ~~~

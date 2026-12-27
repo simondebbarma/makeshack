@@ -200,3 +200,245 @@ fn init_apply_eject_lifecycle_roundtrip() {
         );
     }
 }
+
+#[test]
+fn backup_app_db_apply_and_eject_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_makeshack");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config_path = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+    let tmp = TempDir::new("cli-backup-roundtrip");
+    let systemd_dir = tmp.path().join("systemd");
+    let stack_dir = tmp.path().join("stack");
+    let user_systemd_dir = tmp.path().join("systemd-user");
+    fs::create_dir_all(&stack_dir).unwrap();
+
+    // Plant an unmanaged .env file that apply and eject must never touch
+    let env_file = stack_dir.join("db.env");
+    fs::write(&env_file, "POSTGRES_PASSWORD=keepme\n").unwrap();
+
+    let apply = Command::new(bin)
+        .env_remove("HOME")
+        .args([
+            "apply",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--systemd-dir",
+            systemd_dir.to_str().unwrap(),
+            "--stack-dir",
+            stack_dir.to_str().unwrap(),
+            "--user-systemd-dir",
+            user_systemd_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let apply_stdout = String::from_utf8_lossy(&apply.stdout);
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "apply failed: stdout={} stderr={}",
+        apply_stdout,
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(
+        apply_stdout.contains("AUTO-EXCLUDED"),
+        "expected AUTO-EXCLUDED notice in stdout: {apply_stdout}"
+    );
+
+    let spec_path = stack_dir.join("backup.spec");
+    let svc_path = user_systemd_dir.join("stack-backup.service");
+    let timer_path = user_systemd_dir.join("stack-backup.timer");
+
+    for path in [&spec_path, &svc_path, &timer_path] {
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            content.starts_with(MANAGED_HEADER),
+            "expected managed header in {}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&spec_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup.spec must have mode 0600");
+    }
+
+    let eject = Command::new(bin)
+        .env_remove("HOME")
+        .args([
+            "eject",
+            "--systemd-dir",
+            systemd_dir.to_str().unwrap(),
+            "--stack-dir",
+            stack_dir.to_str().unwrap(),
+            "--user-systemd-dir",
+            user_systemd_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        eject.status.code(),
+        Some(0),
+        "eject failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&eject.stdout),
+        String::from_utf8_lossy(&eject.stderr)
+    );
+
+    for path in [&spec_path, &svc_path, &timer_path] {
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            !content.starts_with(MANAGED_HEADER),
+            "expected managed header stripped from {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&spec_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup.spec must keep mode 0600 after eject");
+    }
+    assert_eq!(
+        fs::read_to_string(&env_file).unwrap(),
+        "POSTGRES_PASSWORD=keepme\n"
+    );
+}
+
+#[test]
+fn apply_requires_user_systemd_dir_for_staged_backup_but_not_v011() {
+    let bin = env!("CARGO_BIN_EXE_makeshack");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDir::new("cli-staged-backup-guard");
+    let fake_home = tmp.path().join("home");
+    let systemd_dir = tmp.path().join("systemd");
+    let stack_dir = tmp.path().join("stack");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // [backup] enabled with --systemd-dir + --stack-dir but no --user-systemd-dir => exit 2
+    let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+    let fail = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "apply",
+            "--config",
+            backup_cfg.to_str().unwrap(),
+            "--systemd-dir",
+            systemd_dir.to_str().unwrap(),
+            "--stack-dir",
+            stack_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail.status.code(),
+        Some(2),
+        "expected exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&fail.stdout),
+        String::from_utf8_lossy(&fail.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        stderr.contains("--user-systemd-dir"),
+        "expected --user-systemd-dir hint: {stderr}"
+    );
+    assert!(
+        !fake_home.join(".config/systemd/user").exists(),
+        "staged run must never touch $HOME/.config/systemd/user"
+    );
+
+    // 0.1.1 manifest without [backup] keeps working without --user-systemd-dir
+    let v011_cfg = root.join("makeshack.toml");
+    let ok = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "apply",
+            "--config",
+            v011_cfg.to_str().unwrap(),
+            "--systemd-dir",
+            systemd_dir.to_str().unwrap(),
+            "--stack-dir",
+            stack_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "v0.1.1 apply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        !fake_home.join(".config/systemd/user").exists(),
+        "v0.1.1 staged run must not create $HOME/.config/systemd/user"
+    );
+}
+
+#[test]
+fn apply_rejects_user_systemd_dir_alone_and_skips_home_runner_probe_when_staged() {
+    let bin = env!("CARGO_BIN_EXE_makeshack");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDir::new("cli-user-usd-and-probe");
+    let fake_home = tmp.path().join("home");
+    let systemd_dir = tmp.path().join("systemd");
+    let stack_dir = tmp.path().join("stack");
+    let user_systemd_dir = tmp.path().join("systemd-user");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // --user-systemd-dir alone => exit 2 and zero writes under $HOME
+    let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+    let alone = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "apply",
+            "--config",
+            backup_cfg.to_str().unwrap(),
+            "--user-systemd-dir",
+            user_systemd_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(alone.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&alone.stderr).contains("--user-systemd-dir"),
+        "expected --user-systemd-dir error: {}",
+        String::from_utf8_lossy(&alone.stderr)
+    );
+    assert!(!fake_home.join(".config").exists());
+    assert!(!user_systemd_dir.exists());
+
+    // Plant an older stack-backup.sh exiting 1 under $HOME/.local/bin; staged apply must skip probing it
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = fake_home.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let runner = bin_dir.join("stack-backup.sh");
+        fs::write(&runner, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let staged = Command::new(bin)
+            .env("HOME", &fake_home)
+            .args([
+                "apply",
+                "--dry-run",
+                "--config",
+                backup_cfg.to_str().unwrap(),
+                "--systemd-dir",
+                systemd_dir.to_str().unwrap(),
+                "--stack-dir",
+                stack_dir.to_str().unwrap(),
+                "--user-systemd-dir",
+                user_systemd_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(staged.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&staged.stdout);
+        assert!(
+            !stdout.contains("stack-backup.sh"),
+            "staged apply must not probe $HOME/.local/bin/stack-backup.sh: {stdout}"
+        );
+    }
+}

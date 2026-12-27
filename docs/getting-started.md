@@ -41,7 +41,7 @@ What `setup-host.sh` does:
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.10/scripts/install.sh | MAKESHACK_VERSION=v0.1.10 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.11/scripts/install.sh | MAKESHACK_VERSION=v0.1.11 bash
 ```
 
 If `~/.local/bin` isn't on your `PATH`, add it as printed at the end of the script.
@@ -89,7 +89,11 @@ Makeshack also coexists cleanly with plain unmanaged `.container` files dropped 
 
 ## 5. Configure offsite backups (optional)
 
-`setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `~/.config/stack/rclone.conf` (`0600`), and `~/.config/stack/backup.env` (`0600`):
+In `v0.2.0`, backups are manifest-driven:
+
+1. Bump `schema_version = "0.2.0"`, add a `[backup]` section to `makeshack.toml`, and run `makeshack apply` to generate `~/.config/stack/backup.spec` and `~/.config/systemd/user/stack-backup.{service,timer}`.
+   - Opt-in examples: [`backup-static-site`](../examples/makeshack.backup-static-site.toml), [`backup-app-db`](../examples/makeshack.backup-app-db.toml), [`backup-multi-app`](../examples/makeshack.backup-multi-app.toml).
+2. Run `setup-backup.sh` to write `~/.config/stack/backup.pub` (public key only), `~/.config/stack/rclone.conf` (`0600`), and `~/.config/stack/backup.env` (`0600`), install the generic `stack-backup.sh` runner (`0700`), and offer to enable the backup timer:
 
 ```bash
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
@@ -99,7 +103,7 @@ less setup-backup.sh
 bash setup-backup.sh
 ```
 
-See [Backups and Restore](backups-and-restore.md) for `age` key handling, R2/B2 quirks, and why the demo backup script/timer are opt-in.
+See [Backups and Restore](backups-and-restore.md) for `age` key handling, R2/B2 quirks, `v0.1.10` → `v0.2.0` migration, and archive layout.
 
 ## 6. Run backups or eject
 

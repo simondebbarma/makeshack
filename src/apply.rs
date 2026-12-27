@@ -1,3 +1,4 @@
+use crate::backup;
 use crate::ui::Style;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,8 @@ pub struct StackConfig {
     #[serde(default)]
     pub services: BTreeMap<String, ServiceConfig>,
     pub caddy: Option<CaddyConfig>,
+    #[serde(default)]
+    pub backup: Option<backup::BackupConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -142,15 +145,15 @@ pub struct CaddyConfig {
 }
 
 #[derive(Debug, Clone)]
-struct NetworkIr {
+pub(crate) struct NetworkIr {
     name: String,
     driver: Option<String>,
     internal: bool,
 }
 
 #[derive(Debug, Clone)]
-struct VolumeIr {
-    name: String,
+pub(crate) struct VolumeIr {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -169,16 +172,16 @@ struct HealthcheckIr {
 }
 
 #[derive(Debug, Clone)]
-struct ServiceIr {
+pub(crate) struct ServiceIr {
     description: String,
-    image: String,
-    container_name: String,
+    pub(crate) image: String,
+    pub(crate) container_name: String,
     network_mode: Option<String>,
     networks: Vec<String>,
     ports: Vec<String>,
-    volumes: Vec<String>,
-    env: Vec<(String, String)>,
-    env_files: Vec<String>,
+    pub(crate) volumes: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) env_files: Vec<String>,
     depends_on: Vec<DependencyIr>,
     healthcheck: Option<HealthcheckIr>,
     restart: String,
@@ -200,12 +203,12 @@ struct CaddyRouteIr {
 }
 
 #[derive(Debug, Clone)]
-struct CaddyIr {
-    image: String,
+pub(crate) struct CaddyIr {
+    pub(crate) image: String,
     networks: Vec<String>,
     ports: Vec<String>,
     volume: Option<String>,
-    volumes: Vec<String>,
+    pub(crate) volumes: Vec<String>,
     after: Vec<String>,
     disable_redirects: bool,
     routes: Vec<CaddyRouteIr>,
@@ -217,6 +220,7 @@ pub struct StackIr {
     volumes: BTreeMap<String, VolumeIr>,
     services: BTreeMap<String, ServiceIr>,
     caddy: Option<CaddyIr>,
+    pub backup: Option<backup::BackupIr>,
 }
 
 impl StackIr {
@@ -277,7 +281,7 @@ fn validate_non_empty(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_unit_key(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_unit_key(field: &str, value: &str) -> Result<(), String> {
     validate_non_empty(field, value)?;
     if value.contains("..") {
         return Err(format!("{field} '{value}': must not contain '..'"));
@@ -472,16 +476,16 @@ fn validate_ir(ir: &StackIr) -> Result<(), String> {
 
 fn validate_schema_version(ver: Option<&str>) -> Result<(), String> {
     if let Some(v) = ver {
-        if !matches!(v, "0.1.1" | "1") {
+        if !matches!(v, "0.2.0" | "0.1.1" | "1") {
             return Err(format!(
-                "unsupported schema_version '{v}' (expected '0.1.1' or '1')"
+                "unsupported schema_version '{v}' (expected '0.2.0', '0.1.1', or '1')"
             ));
         }
     }
     Ok(())
 }
 
-fn is_path_mount(src: &str) -> bool {
+pub(crate) fn is_path_mount(src: &str) -> bool {
     src.starts_with('/') || src.starts_with('.') || src.starts_with('%')
 }
 
@@ -773,11 +777,17 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
         None
     };
 
+    let backup = match &cfg.backup {
+        Some(b) => backup::lower_backup(b, &networks, &volumes, &services, caddy.as_ref())?,
+        None => None,
+    };
+
     Ok(StackIr {
         networks,
         volumes,
         services,
         caddy,
+        backup,
     })
 }
 
@@ -785,6 +795,7 @@ fn lower_stack(cfg: &StackConfig) -> Result<StackIr, String> {
 pub enum TargetKind {
     Systemd,
     Stack,
+    UserSystemd,
 }
 
 #[derive(Debug)]
@@ -792,9 +803,10 @@ pub struct RenderedFile {
     pub kind: TargetKind,
     pub filename: String,
     pub content: String,
+    pub mode: Option<u32>,
 }
 
-fn with_header(body: String) -> String {
+pub(crate) fn with_header(body: String) -> String {
     format!("{MANAGED_HEADER}{body}")
 }
 
@@ -1016,6 +1028,7 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
             kind: TargetKind::Systemd,
             filename: format!("{key}.network"),
             content: render_network(net),
+            mode: None,
         });
     }
     for (key, vol) in &stack.volumes {
@@ -1023,6 +1036,7 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
             kind: TargetKind::Systemd,
             filename: format!("{key}.volume"),
             content: render_volume(vol),
+            mode: None,
         });
     }
     for (key, svc) in &stack.services {
@@ -1030,6 +1044,7 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
             kind: TargetKind::Systemd,
             filename: format!("{key}.container"),
             content: render_service(svc),
+            mode: None,
         });
     }
     if let Some(caddy) = &stack.caddy {
@@ -1037,11 +1052,32 @@ pub fn render_all(stack: &StackIr) -> Vec<RenderedFile> {
             kind: TargetKind::Systemd,
             filename: "caddy.container".to_string(),
             content: render_caddy_unit(caddy),
+            mode: None,
         });
         files.push(RenderedFile {
             kind: TargetKind::Stack,
             filename: "Caddyfile".to_string(),
             content: render_caddyfile(caddy),
+            mode: None,
+        });
+    }
+    for bf in backup::render_backup_files(stack) {
+        let (kind, mode) = match bf.kind {
+            backup::BackupTargetKind::Stack => {
+                let m = if bf.filename == "backup.spec" {
+                    Some(0o600)
+                } else {
+                    None
+                };
+                (TargetKind::Stack, m)
+            }
+            backup::BackupTargetKind::SystemdUser => (TargetKind::UserSystemd, None),
+        };
+        files.push(RenderedFile {
+            kind,
+            filename: bf.filename,
+            content: bf.content,
+            mode,
         });
     }
 
@@ -1070,6 +1106,14 @@ pub(crate) fn is_temp_file_name(name: &str) -> bool {
 }
 
 pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_mode(dest, content, None)
+}
+
+pub(crate) fn write_atomic_mode(
+    dest: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let parent = dest
@@ -1093,9 +1137,29 @@ pub(crate) fn write_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
     ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        if let Some(perms) = existing_perms {
-            file.set_permissions(perms)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(m);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(m) = mode {
+                file.set_permissions(fs::Permissions::from_mode(m))?;
+            } else if let Some(perms) = existing_perms {
+                file.set_permissions(perms)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            if let Some(perms) = existing_perms {
+                file.set_permissions(perms)?;
+            }
         }
         file.write_all(content)?;
         file.sync_all()?;
@@ -1166,27 +1230,112 @@ pub fn find_stale_managed_units(
     Ok(stale)
 }
 
+pub fn find_stale_managed_backup_files(
+    stack_dir: &Path,
+    user_systemd_dir: Option<&Path>,
+    rendered: &[RenderedFile],
+) -> Result<Vec<PathBuf>, String> {
+    let expected_stack: BTreeSet<&str> = rendered
+        .iter()
+        .filter(|f| f.kind == TargetKind::Stack)
+        .map(|f| f.filename.as_str())
+        .collect();
+    let expected_user: BTreeSet<&str> = rendered
+        .iter()
+        .filter(|f| f.kind == TargetKind::UserSystemd)
+        .map(|f| f.filename.as_str())
+        .collect();
+
+    let mut stale = Vec::new();
+    let mut check_candidate = |path: PathBuf| {
+        let is_file = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_file && has_managed_header(&path).unwrap_or(false) {
+            stale.push(path);
+        }
+    };
+
+    if !expected_stack.contains("backup.spec") && stack_dir.exists() {
+        check_candidate(stack_dir.join("backup.spec"));
+    }
+    if let Some(user_dir) = user_systemd_dir {
+        if user_dir.exists() {
+            for name in ["stack-backup.service", "stack-backup.timer"] {
+                if !expected_user.contains(name) {
+                    check_candidate(user_dir.join(name));
+                }
+            }
+        }
+    }
+
+    stale.sort();
+    Ok(stale)
+}
+
+pub(crate) fn load_stack(config_path: &Path) -> Result<StackIr, String> {
+    let raw = fs::read_to_string(config_path)
+        .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
+    parse_stack(&raw).map_err(|e| format!("failed to parse {}: {e}", config_path.display()))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApplyOptions<'a> {
+    pub(crate) dry_run: bool,
+    pub(crate) force: bool,
+    pub(crate) reload: bool,
+    pub(crate) backup_runner: Option<&'a Path>,
+}
+
+#[cfg(test)]
 pub fn run_apply(
     config_path: &Path,
     systemd_dir: &Path,
     stack_dir: &Path,
+    user_systemd_dir: Option<&Path>,
     dry_run: bool,
     force: bool,
     reload: bool,
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(config_path)
-        .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
-    let ir =
-        parse_stack(&raw).map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?;
+    let ir = load_stack(config_path)?;
+    apply_stack(
+        &ir,
+        systemd_dir,
+        stack_dir,
+        user_systemd_dir,
+        ApplyOptions {
+            dry_run,
+            force,
+            reload,
+            backup_runner: None,
+        },
+    )
+}
 
-    let files = render_all(&ir);
+pub(crate) fn apply_stack(
+    ir: &StackIr,
+    systemd_dir: &Path,
+    stack_dir: &Path,
+    user_systemd_dir: Option<&Path>,
+    opts: ApplyOptions<'_>,
+) -> Result<(), String> {
+    let files = render_all(ir);
+
+    let resolve_target_dir = |kind: TargetKind, filename: &str| -> Result<&Path, String> {
+        match kind {
+            TargetKind::Systemd => Ok(systemd_dir),
+            TargetKind::Stack => Ok(stack_dir),
+            TargetKind::UserSystemd => user_systemd_dir.ok_or_else(|| {
+                format!(
+                    "--user-systemd-dir is required alongside explicit directories to render {filename}"
+                )
+            }),
+        }
+    };
 
     // Pre-flight check: refuse to overwrite unmanaged files or symlinks unless --force
     for file in &files {
-        let dir = match file.kind {
-            TargetKind::Systemd => systemd_dir,
-            TargetKind::Stack => stack_dir,
-        };
+        let dir = resolve_target_dir(file.kind, &file.filename)?;
         let dest = dir.join(&file.filename);
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
@@ -1197,7 +1346,7 @@ pub fn run_apply(
                     ));
                 }
                 if meta.file_type().is_symlink() {
-                    if !force {
+                    if !opts.force {
                         return Err(format!(
                             "refusing to overwrite unmanaged symlink {} (pass --force to replace it)",
                             dest.display()
@@ -1211,7 +1360,7 @@ pub fn run_apply(
                         dest.display()
                     ));
                 }
-                if !has_managed_header(&dest)? && !force {
+                if !has_managed_header(&dest)? && !opts.force {
                     return Err(format!(
                         "refusing to overwrite unmanaged file {} (pass --force to adopt it)",
                         dest.display()
@@ -1225,7 +1374,28 @@ pub fn run_apply(
 
     let style = Style::stdout();
 
-    // Warn (never auto-delete) on stale managed units in systemd_dir.
+    if let Some(b) = &ir.backup {
+        for note in &b.notes {
+            let label = if style.is_fancy() {
+                style.bold(&style.cyan("AUTO-EXCLUDED"))
+            } else {
+                "AUTO-EXCLUDED".to_string()
+            };
+            let detail = note.strip_prefix("auto-excluded ").unwrap_or(note);
+            println!("{label} {detail}");
+        }
+        for warning in &b.warnings {
+            println!("{}", style.warn("backup:", warning));
+        }
+        if let Some(runner) = opts.backup_runner {
+            let probe = backup::check_backup_runner(runner);
+            if let Some(rest) = probe.strip_prefix("WARN ") {
+                println!("{}", style.warn("", rest));
+            }
+        }
+    }
+
+    // Warn (never auto-delete) on stale managed units and backup files.
     for stale in find_stale_managed_units(systemd_dir, &files)? {
         println!(
             "{}",
@@ -1235,29 +1405,57 @@ pub fn run_apply(
             )
         );
     }
+    for stale in find_stale_managed_backup_files(stack_dir, user_systemd_dir, &files)? {
+        println!(
+            "{}",
+            style.warn(
+                "stale managed backup file (not deleted):",
+                &stale.display().to_string()
+            )
+        );
+    }
 
-    if !dry_run {
+    let has_user_systemd = files.iter().any(|f| f.kind == TargetKind::UserSystemd);
+    if !opts.dry_run {
         fs::create_dir_all(systemd_dir)
             .map_err(|e| format!("failed to create {}: {e}", systemd_dir.display()))?;
         fs::create_dir_all(stack_dir)
             .map_err(|e| format!("failed to create {}: {e}", stack_dir.display()))?;
+        if has_user_systemd {
+            if let Some(user_dir) = user_systemd_dir {
+                fs::create_dir_all(user_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", user_dir.display()))?;
+            }
+        }
     }
 
     let mut systemd_changed = false;
-    let mut updated_existing = false;
+    let mut app_changed = false;
+    let mut app_updated_existing = false;
+    let mut backup_changed = false;
     let mut written = 0usize;
     let mut unchanged_count = 0usize;
     for file in &files {
-        let dir = match file.kind {
-            TargetKind::Systemd => systemd_dir,
-            TargetKind::Stack => stack_dir,
-        };
+        let dir = resolve_target_dir(file.kind, &file.filename)?;
         let dest = dir.join(&file.filename);
         let meta = fs::symlink_metadata(&dest).ok();
         let is_regular = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
         let existed = meta.is_some();
-        let unchanged =
-            is_regular && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
+        #[cfg(unix)]
+        let mode_matches = match file.mode {
+            Some(expected) => {
+                use std::os::unix::fs::PermissionsExt;
+                meta.as_ref()
+                    .map(|m| m.permissions().mode() & 0o777 == expected)
+                    .unwrap_or(false)
+            }
+            None => true,
+        };
+        #[cfg(not(unix))]
+        let mode_matches = true;
+        let unchanged = is_regular
+            && mode_matches
+            && fs::read_to_string(&dest).ok().as_deref() == Some(file.content.as_str());
 
         if unchanged {
             println!("{} {}", style.dim("UNCHANGED"), dest.display());
@@ -1265,7 +1463,7 @@ pub fn run_apply(
             continue;
         }
 
-        if dry_run {
+        if opts.dry_run {
             let label = if style.is_fancy() {
                 style.bold(&style.cyan("WOULD WRITE"))
             } else {
@@ -1274,20 +1472,30 @@ pub fn run_apply(
             println!("{label} {}", dest.display());
             written += 1;
         } else {
-            write_atomic(&dest, file.content.as_bytes())?;
+            write_atomic_mode(&dest, file.content.as_bytes(), file.mode)?;
             println!("{} {}", style.green("WROTE"), dest.display());
             written += 1;
-            if existed {
-                updated_existing = true;
+            if matches!(file.kind, TargetKind::Systemd)
+                || (file.kind == TargetKind::Stack && file.filename == "Caddyfile")
+            {
+                app_changed = true;
+                if existed {
+                    app_updated_existing = true;
+                }
             }
-            if file.kind == TargetKind::Systemd {
+            if matches!(file.kind, TargetKind::UserSystemd)
+                || (file.kind == TargetKind::Stack && file.filename == "backup.spec")
+            {
+                backup_changed = true;
+            }
+            if matches!(file.kind, TargetKind::Systemd | TargetKind::UserSystemd) {
                 systemd_changed = true;
             }
         }
     }
 
     let mut reloaded = false;
-    if !dry_run && reload && systemd_changed {
+    if !opts.dry_run && opts.reload && systemd_changed {
         let out = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output()
@@ -1302,7 +1510,7 @@ pub fn run_apply(
         reloaded = true;
     }
 
-    if dry_run {
+    if opts.dry_run {
         println!("Dry run complete: {written} would write, {unchanged_count} unchanged.");
     } else if reloaded {
         println!(
@@ -1312,13 +1520,37 @@ pub fn run_apply(
         println!("Applied {written} written, {unchanged_count} unchanged.");
     }
 
-    if !dry_run && reload {
-        if let Some(hint) = format_next_hint(&ir, updated_existing) {
+    if !opts.dry_run && opts.reload {
+        if backup_changed && !app_changed {
+            let hint = format_backup_next_hint(stack_dir, opts.backup_runner);
+            println!("{} {hint}", style.dim("Next:"));
+        } else if let Some(hint) = format_next_hint(ir, app_updated_existing) {
             println!("{} {hint}", style.dim("Next:"));
         }
     }
 
     Ok(())
+}
+
+fn format_backup_next_hint(stack_dir: &Path, backup_runner: Option<&Path>) -> String {
+    let runner_missing = backup_runner.is_some_and(|runner| {
+        !fs::symlink_metadata(runner)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+    });
+    let creds_missing = ["backup.pub", "rclone.conf", "backup.env"]
+        .into_iter()
+        .any(|name| {
+            !fs::symlink_metadata(stack_dir.join(name))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        });
+
+    if runner_missing || creds_missing {
+        "run 'scripts/setup-backup.sh' to install stack-backup.sh and configure credentials, then run 'makeshack backup' (or 'systemctl --user enable --now stack-backup.timer' to schedule).".to_string()
+    } else {
+        "run 'makeshack backup' to verify (or 'systemctl --user enable --now stack-backup.timer' to schedule).".to_string()
+    }
 }
 
 pub fn format_next_hint(ir: &StackIr, updated_existing: bool) -> Option<String> {
@@ -1368,6 +1600,10 @@ mod tests {
             let fixture_path = match file.kind {
                 TargetKind::Systemd => root.join(fixture_rel).join("systemd").join(&file.filename),
                 TargetKind::Stack => root.join(fixture_rel).join("stack").join(&file.filename),
+                TargetKind::UserSystemd => root
+                    .join(fixture_rel)
+                    .join("systemd-user")
+                    .join(&file.filename),
             };
             let expected = fs::read_to_string(&fixture_path)
                 .unwrap_or_else(|e| panic!("missing fixture {}: {e}", fixture_path.display()));
@@ -1521,7 +1757,16 @@ volumes = ["missing:/data"]
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let config_path = root.join("makeshack.toml");
-        run_apply(&config_path, &systemd_dir, &stack_dir, true, false, false).unwrap();
+        run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
 
         let raw = fs::read_to_string(&config_path).unwrap();
         let ir = parse_stack(&raw).unwrap();
@@ -1602,7 +1847,16 @@ env = { "BAD=KEY" = "val" }
         let stack_dir = base.join("stack");
 
         // --dry-run creates no directories or files
-        run_apply(&config_path, &systemd_dir, &stack_dir, true, false, false).unwrap();
+        run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(!systemd_dir.exists());
         assert!(!stack_dir.exists());
 
@@ -1610,8 +1864,16 @@ env = { "BAD=KEY" = "val" }
         fs::create_dir_all(&stack_dir).unwrap();
         let caddyfile = stack_dir.join("Caddyfile");
         fs::write(&caddyfile, "localhost:80 {\n}\n").unwrap();
-        let err =
-            run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap_err();
+        let err = run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("--force"), "unexpected error: {err}");
         assert!(
             !systemd_dir.exists(),
@@ -1619,12 +1881,30 @@ env = { "BAD=KEY" = "val" }
         );
 
         // --force adopts unmanaged file
-        run_apply(&config_path, &systemd_dir, &stack_dir, false, true, false).unwrap();
+        run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
         let adopted = fs::read_to_string(&caddyfile).unwrap();
         assert!(adopted.starts_with(MANAGED_HEADER));
 
         // Second apply is idempotent (no temp files left behind)
-        run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap();
+        run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         for dir in [&systemd_dir, &stack_dir] {
             for entry in fs::read_dir(dir).unwrap() {
                 let name = entry.unwrap().file_name().to_string_lossy().into_owned();
@@ -1655,12 +1935,29 @@ env = { "BAD=KEY" = "val" }
         let caddyfile = stack_dir.join("Caddyfile");
         symlink(&dangling_target, &caddyfile).unwrap();
 
-        let err =
-            run_apply(&config_path, &systemd_dir, &stack_dir, false, false, false).unwrap_err();
+        let err = run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
         assert!(!dangling_target.exists());
 
-        run_apply(&config_path, &systemd_dir, &stack_dir, false, true, false).unwrap();
+        run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
         let meta = fs::symlink_metadata(&caddyfile).unwrap();
         assert!(
             meta.is_file(),
@@ -2281,5 +2578,313 @@ cmd = "date +%s"
             format_next_hint(&demo_ir, true).as_deref(),
             Some("systemctl --user restart postgres.service rails.service caddy.service (or start if not running; Caddy uses admin off)")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_mode_applies_mode_to_new_and_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_test_dir("atomic-mode");
+        fs::create_dir_all(&base).unwrap();
+
+        let new_file = base.join("backup.spec");
+        write_atomic_mode(&new_file, b"schema\t1\n", Some(0o600)).unwrap();
+        let mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Existing file with broader mode is tightened when explicit mode is supplied
+        let existing = base.join("adopted.spec");
+        fs::write(&existing, "old\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_mode(&existing, b"new\n", Some(0o600)).unwrap();
+        let tightened = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tightened, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_preflight_refuses_unmanaged_user_unit_without_partial_writes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config_path = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+        let base = temp_test_dir("backup-preflight-unmanaged");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        let user_systemd_dir = base.join("systemd-user");
+        fs::create_dir_all(&user_systemd_dir).unwrap();
+
+        let existing = user_systemd_dir.join("stack-backup.service");
+        let original = "[Service]\nExecStart=/usr/local/bin/custom-backup.sh\n";
+        fs::write(&existing, original).unwrap();
+
+        let err = run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("stack-backup.service") && err.contains("--force"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !systemd_dir.exists(),
+            "pre-flight failure must not create or write systemd_dir"
+        );
+        assert!(
+            !stack_dir.exists(),
+            "pre-flight failure must not create or write stack_dir"
+        );
+        assert_eq!(fs::read_to_string(&existing).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_preflight_refuses_dangling_user_unit_symlink_without_partial_writes() {
+        use std::os::unix::fs::symlink;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config_path = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+        let base = temp_test_dir("backup-preflight-symlink");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        let user_systemd_dir = base.join("systemd-user");
+        fs::create_dir_all(&user_systemd_dir).unwrap();
+
+        let dangling_target = base.join("missing-target");
+        let linked = user_systemd_dir.join("stack-backup.timer");
+        symlink(&dangling_target, &linked).unwrap();
+
+        let err = run_apply(
+            &config_path,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("symlink") && err.contains("stack-backup.timer"),
+            "unexpected error: {err}"
+        );
+        assert!(!systemd_dir.exists());
+        assert!(!stack_dir.exists());
+        assert!(!dangling_target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_stale_managed_backup_files_without_deleting_when_backup_removed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+        let no_backup_cfg = root.join("makeshack.toml");
+        let base = temp_test_dir("stale-backup");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        let user_systemd_dir = base.join("systemd-user");
+
+        // Initial apply with [backup] writes backup.spec and user units
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let spec = stack_dir.join("backup.spec");
+        let svc = user_systemd_dir.join("stack-backup.service");
+        let timer = user_systemd_dir.join("stack-backup.timer");
+        assert!(spec.is_file());
+        assert!(svc.is_file());
+        assert!(timer.is_file());
+
+        // Apply config without [backup]: warns, never deletes
+        let ir = load_stack(&no_backup_cfg).unwrap();
+        let rendered = render_all(&ir);
+        let stale = find_stale_managed_backup_files(&stack_dir, Some(&user_systemd_dir), &rendered)
+            .unwrap();
+        assert_eq!(stale, vec![spec.clone(), svc.clone(), timer.clone()]);
+
+        run_apply(
+            &no_backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(spec.exists(), "backup.spec must never be auto-deleted");
+        assert!(
+            svc.exists(),
+            "stack-backup.service must never be auto-deleted"
+        );
+        assert!(
+            timer.exists(),
+            "stack-backup.timer must never be auto-deleted"
+        );
+
+        // Unmanaged backup files are ignored
+        fs::write(&spec, "schema\t1\n").unwrap();
+        fs::write(&svc, "[Service]\nExecStart=/bin/true\n").unwrap();
+        fs::write(&timer, "[Timer]\nOnCalendar=daily\n").unwrap();
+        let stale_after =
+            find_stale_managed_backup_files(&stack_dir, Some(&user_systemd_dir), &rendered)
+                .unwrap();
+        assert!(stale_after.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_tightens_drifted_backup_spec_mode_when_content_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let backup_cfg = root.join("tests/fixtures/backup_app_db/makeshack.toml");
+        let base = temp_test_dir("backup-mode-drift");
+        let systemd_dir = base.join("systemd");
+        let stack_dir = base.join("stack");
+        let user_systemd_dir = base.join("systemd-user");
+
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let spec = stack_dir.join("backup.spec");
+        fs::set_permissions(&spec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Dry-run leaves drifted permissions untouched
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&spec).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Real apply rewrites backup.spec and restores 0600 even though bytes match
+        run_apply(
+            &backup_cfg,
+            &systemd_dir,
+            &stack_dir,
+            Some(&user_systemd_dir),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&spec).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_backup_next_hint_based_on_runner_and_credentials() {
+        let base = temp_test_dir("backup-next-hint");
+        let stack_dir = base.join("stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let runner = base.join("stack-backup.sh");
+
+        // Both missing -> setup-backup.sh before makeshack backup
+        let hint_both_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        let setup_idx = hint_both_missing.find("scripts/setup-backup.sh").unwrap();
+        let backup_idx = hint_both_missing.find("makeshack backup").unwrap();
+        assert!(setup_idx < backup_idx, "got: {hint_both_missing}");
+
+        // Runner present, credentials missing -> setup-backup.sh
+        fs::write(&runner, "#!/bin/sh\necho 1\n").unwrap();
+        let hint_creds_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_creds_missing.contains("scripts/setup-backup.sh"),
+            "got: {hint_creds_missing}"
+        );
+
+        // Partial credentials -> setup-backup.sh
+        fs::write(stack_dir.join("backup.pub"), "age1test\n").unwrap();
+        fs::write(stack_dir.join("rclone.conf"), "[backups]\n").unwrap();
+        let hint_partial = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_partial.contains("scripts/setup-backup.sh"),
+            "got: {hint_partial}"
+        );
+
+        // Runner and all credentials present -> direct makeshack backup hint
+        fs::write(stack_dir.join("backup.env"), "BACKUP_BUCKET=b\n").unwrap();
+        let hint_ready = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            !hint_ready.contains("setup-backup.sh") && hint_ready.contains("makeshack backup"),
+            "got: {hint_ready}"
+        );
+
+        // Runner missing with all credentials present -> setup-backup.sh
+        fs::remove_file(&runner).unwrap();
+        let hint_runner_missing = format_backup_next_hint(&stack_dir, Some(&runner));
+        assert!(
+            hint_runner_missing.contains("scripts/setup-backup.sh"),
+            "got: {hint_runner_missing}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = base.join("real-runner.sh");
+            fs::write(&target, "#!/bin/sh\necho 1\n").unwrap();
+            symlink(&target, &runner).unwrap();
+            let hint_symlink = format_backup_next_hint(&stack_dir, Some(&runner));
+            assert!(
+                hint_symlink.contains("scripts/setup-backup.sh"),
+                "got: {hint_symlink}"
+            );
+
+            // Regular runner + symlinked credential -> setup-backup.sh
+            fs::remove_file(&runner).unwrap();
+            fs::write(&runner, "#!/bin/sh\necho 1\n").unwrap();
+            let cred_target = base.join("real-backup.pub");
+            let cred_path = stack_dir.join("backup.pub");
+            fs::write(&cred_target, "age1test\n").unwrap();
+            fs::remove_file(&cred_path).unwrap();
+            symlink(&cred_target, &cred_path).unwrap();
+            let hint_cred_symlink = format_backup_next_hint(&stack_dir, Some(&runner));
+            assert!(
+                hint_cred_symlink.contains("scripts/setup-backup.sh"),
+                "got: {hint_cred_symlink}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

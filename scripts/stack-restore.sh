@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # =============================================================================
-# stack-restore.sh — Makeshack Demo / Reference Clean-Room Restore Script
+# stack-restore.sh — Makeshack Generic Clean-Room Restore Script (v0.2.0)
 #
-# Demo/reference template hardcoded to the default demo stack:
-#   - containers: postgres, rails, caddy
-#   - database:   app_production (user: app)
-#   - volume:     storage
-#   - OCI tar:    ~/.local/share/stack/images/demo-rails.oci.tar
-#
-# Customize those names before restoring a non-demo stack.
+# Restores any v0.2.0 backup archive strictly from its embedded
+# files/stack/backup.spec (schema 1). Zero dependency on makeshack, jq, or
+# python3 — uses stock Linux tools only.
 # =============================================================================
 
 set -euo pipefail
 umask 077
 
+EXPECTED_FORMAT_VERSION="2"
+EXPECTED_SPEC_VERSION="1"
+
 VERBOSE=false
+FORCE=false
 [[ "${MAKESHACK_VERBOSE:-0}" == "1" ]] && VERBOSE=true
+
+usage() {
+  printf 'Usage: %s [-v|--verbose] [--force] <backup.tar.age> <age-private-key-file> [rclone-conf]\n' "$0"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,8 +27,12 @@ while [[ $# -gt 0 ]]; do
       VERBOSE=true
       shift
       ;;
+    --force)
+      FORCE=true
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [-v|--verbose] <backup.tar.age> <age-private-key-file> [rclone-conf]"
+      usage
       exit 0
       ;;
     --)
@@ -32,8 +40,8 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -*)
-      echo "Unknown option: $1" >&2
-      echo "Usage: $0 [-v|--verbose] <backup.tar.age> <age-private-key-file> [rclone-conf]" >&2
+      printf 'Unknown option: %s\n' "$1" >&2
+      usage >&2
       exit 1
       ;;
     *)
@@ -42,8 +50,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-  echo "Usage: $0 [-v|--verbose] <backup.tar.age> <age-private-key-file> [rclone-conf]" >&2
+if (( $# < 2 || $# > 3 )); then
+  usage >&2
   exit 1
 fi
 
@@ -59,6 +67,11 @@ USE_FANCY=false
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
   USE_FANCY=true
 fi
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
 
 human_dur() {
   local s="$1"
@@ -102,6 +115,27 @@ init_log() {
   chmod 600 "$LOG_FILE"
 }
 
+STEP_ACTIVE=false
+STEP_LABEL=""
+WORK=""
+
+on_exit() {
+  local rc=$?
+  if (( rc != 0 )) && [[ "$STEP_ACTIVE" == true && "$VERBOSE" != true ]]; then
+    exec 1>&3 2>&4
+    if [[ "$USE_FANCY" == true ]]; then
+      printf '\r\033[K'
+    fi
+    print_fail "${STEP_LABEL} (exit ${rc})"
+    printf -- '--- last 25 lines of %s ---\n' "$LOG_FILE" >&2
+    tail -n 25 "$LOG_FILE" >&2 || true
+    printf 'Full log: %s\n' "$LOG_FILE" >&2
+  fi
+  if [[ -n "$WORK" ]]; then
+    rm -rf "$WORK"
+  fi
+}
+
 run_step() {
   local label="$1"
   shift
@@ -118,10 +152,15 @@ run_step() {
     printf '%s... ' "$label"
   fi
 
+  exec 3>&1 4>&2
+  STEP_ACTIVE=true
+  STEP_LABEL="$label"
   set +e
   "$@" >> "$LOG_FILE" 2>&1
   rc=$?
   set -e
+  STEP_ACTIVE=false
+  exec 3>&- 4>&-
 
   dur="$(human_dur "$((SECONDS - start))")"
   if (( rc == 0 )); then
@@ -142,76 +181,303 @@ run_step() {
   fi
 }
 
-test -f "$ARCHIVE" || { echo "Missing archive: $ARCHIVE" >&2; exit 1; }
-test -f "$KEY_FILE" || { echo "Missing key file: $KEY_FILE" >&2; exit 1; }
+# -----------------------------------------------------------------------------
+# Validation & parsing helpers (never source or eval config/metadata files)
+# -----------------------------------------------------------------------------
+declare -a COLS=()
 
-mkdir -p "$HOME/.cache"
-if [[ "$VERBOSE" != true ]]; then
-  init_log
-fi
-WORK="$(mktemp -d "$HOME/.cache/stack-restore.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
-
-step_decrypt_extract() {
-  age -d -i "$KEY_FILE" "$ARCHIVE" | tar -C "$WORK" -xf -
+split_tsv() {
+  local rest="$1"
+  COLS=()
+  while :; do
+    if [[ "$rest" == *$'\t'* ]]; then
+      COLS+=("${rest%%$'\t'*}")
+      rest="${rest#*$'\t'}"
+    else
+      COLS+=("$rest")
+      break
+    fi
+  done
 }
 
-step_verify_checksums() {
-  (cd "$WORK" && grep -E '^[0-9a-f]{64}  ' manifest.txt | sha256sum -c -)
-}
-
-step_restore_files() {
-  mkdir -p "$HOME/.config/containers/systemd" \
-           "$HOME/.config/stack" \
-           "$HOME/.config/systemd/user" \
-           "$HOME/.local/bin" \
-           "$HOME/.local/share/stack/images" && \
-  cp "$WORK/config/containers/systemd/"* "$HOME/.config/containers/systemd/" && \
-  cp "$WORK/config/stack/"* "$HOME/.config/stack/" && \
-  chmod 600 "$HOME/.config/stack/"*.env "$HOME/.config/stack/rclone.conf" && \
-  cp "$WORK/bin/stack-backup.sh" "$HOME/.local/bin/" && \
-  chmod 700 "$HOME/.local/bin/stack-backup.sh" || return $?
-
-  shopt -s nullglob
-  local user_units=("$WORK/config/systemd/user/"*)
-  shopt -u nullglob
-  if [ "${#user_units[@]}" -gt 0 ]; then
-    cp "${user_units[@]}" "$HOME/.config/systemd/user/" || return $?
+validate_id() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ ! "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$val" == *".."* ]]; then
+    die "${ctx}: invalid ${field}: ${val}"
   fi
 }
 
-run_step "[1/6] Decrypting and extracting backup" step_decrypt_extract
-run_step "[2/6] Verifying checksums" step_verify_checksums
-run_step "[3/6] Restoring Quadlets, stack configs, secrets, and backup timer" step_restore_files
+validate_env_name() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ ! "$val" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    die "${ctx}: invalid ${field}: ${val}"
+  fi
+}
 
-IMAGE_KEY="$({ grep '^image_key=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
-IMAGE_SHA256="$({ grep '^image_sha256=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
-POSTGRES_IMAGE_PIN="$({ grep '^postgres_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
-CADDY_IMAGE_PIN="$({ grep '^caddy_image=' "$WORK/manifest.txt" || true; } | head -n1 | cut -d= -f2-)"
+validate_non_empty() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ -z "$val" ]]; then
+    die "${ctx}: ${field} must not be empty"
+  fi
+}
 
-test -n "$IMAGE_KEY" || { echo "Missing image_key in manifest.txt" >&2; exit 1; }
-test -n "$IMAGE_SHA256" || { echo "Missing image_sha256 in manifest.txt" >&2; exit 1; }
-if [[ ! "$IMAGE_KEY" =~ ^images/[A-Za-z0-9._-]+-[0-9a-f]{64}\.oci\.tar\.age$ ]]; then
-  echo "Invalid image_key in manifest.txt: $IMAGE_KEY" >&2
-  exit 1
-fi
-if [[ ! "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "Invalid image_sha256 in manifest.txt: $IMAGE_SHA256" >&2
-  exit 1
-fi
+validate_bool() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ "$val" != "true" && "$val" != "false" ]]; then
+    die "${ctx}: invalid ${field} (expected true|false): ${val}"
+  fi
+}
 
-if [ -n "$RCLONE_CONF_ARG" ]; then
-  RCLONE_CONF="$RCLONE_CONF_ARG"
-else
-  RCLONE_CONF="$HOME/.config/stack/rclone.conf"
-fi
-test -f "$RCLONE_CONF" || { echo "Missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+validate_uint() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    die "${ctx}: invalid ${field} (expected unsigned integer): ${val}"
+  fi
+}
+
+validate_uint_min() {
+  local field="$1"
+  local val="$2"
+  local min="$3"
+  local ctx="$4"
+  validate_uint "$field" "$val" "$ctx"
+  if (( 10#$val < min )); then
+    die "${ctx}: invalid ${field} (expected >= ${min}): ${val}"
+  fi
+}
+
+validate_uint_range() {
+  local field="$1"
+  local val="$2"
+  local min="$3"
+  local max="$4"
+  local ctx="$5"
+  validate_uint "$field" "$val" "$ctx"
+  if (( 10#$val < min || 10#$val > max )); then
+    die "${ctx}: invalid ${field} (expected ${min}..${max}): ${val}"
+  fi
+}
+
+has_dotdot_segment() {
+  local p="$1"
+  [[ "/${p}/" == *"/../"* ]]
+}
+
+validate_path_spec() {
+  local field="$1"
+  local val="$2"
+  local ctx="$3"
+  if [[ -z "$val" ]]; then
+    die "${ctx}: ${field} must not be empty"
+  fi
+  if [[ "$val" == *\\* ]]; then
+    die "${ctx}: ${field} must not contain '\\': ${val}"
+  fi
+  if [[ "$val" != /* && "$val" != %h/* ]]; then
+    die "${ctx}: ${field} must be absolute or start with %h/: ${val}"
+  fi
+  if [[ "$val" == "%h/" ]]; then
+    die "${ctx}: ${field} must not be empty after %h/"
+  fi
+  if has_dotdot_segment "$val"; then
+    die "${ctx}: ${field} must not contain '..' segments: ${val}"
+  fi
+}
+
+resolve_path_spec() {
+  local val="$1"
+  local ctx="$2"
+  local resolved
+  if [[ "$val" == %h/* ]]; then
+    resolved="${HOME}/${val#%h/}"
+  else
+    resolved="$val"
+  fi
+  if has_dotdot_segment "$resolved"; then
+    die "${ctx}: resolved path contains '..' segment: ${resolved}"
+  fi
+  printf '%s\n' "$resolved"
+}
+
+require_cols() {
+  local tag="$1"
+  local expected="$2"
+  local ctx="$3"
+  if (( ${#COLS[@]} != expected )); then
+    die "${ctx}: '${tag}' expects ${expected} tab-separated columns, got ${#COLS[@]}"
+  fi
+}
+
+validate_regular_file() {
+  local path="$1"
+  local label="$2"
+  if [[ -L "$path" ]]; then
+    die "${label} must not be a symlink: ${path}"
+  fi
+  if [[ ! -f "$path" ]]; then
+    die "Missing ${label}: ${path}"
+  fi
+}
+
+# Pre-validate a tar archive (.tar or .tar.gz) before extraction
+validate_tar_archive() {
+  local archive="$1"
+  local mode="$2"
+  local label="$3"
+  local list_flag="-tf"
+  local verb_flag="-tvf"
+  local list_tmp="${WORK}/tar-list.tmp"
+  local verb_tmp="${WORK}/tar-verb.tmp"
+  local entry line ftype target rest
+
+  if [[ "$mode" == "gzip" ]]; then
+    list_flag="-tzf"
+    verb_flag="-tvzf"
+  fi
+
+  tar "$list_flag" "$archive" > "$list_tmp" || die "Failed to list ${label}: ${archive}"
+  tar "$verb_flag" "$archive" > "$verb_tmp" || die "Failed to inspect ${label}: ${archive}"
+
+  while IFS= read -r entry; do
+    if [[ "$entry" == /* ]]; then
+      die "Unsafe absolute path in ${label}: ${entry}"
+    fi
+    if has_dotdot_segment "$entry"; then
+      die "Unsafe '..' path component in ${label}: ${entry}"
+    fi
+  done < "$list_tmp"
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    ftype="${line:0:1}"
+    case "$ftype" in
+      -|d)
+        ;;
+      l)
+        if [[ "$line" != *" -> "* ]]; then
+          die "Malformed symlink entry in ${label}: ${line}"
+        fi
+        target="${line#* -> }"
+        if [[ -z "$target" || "$target" == /* ]] || has_dotdot_segment "$target"; then
+          die "Unsafe symlink target in ${label}: ${line}"
+        fi
+        rest="${line##* -> }"
+        if [[ -z "$rest" || "$rest" == /* ]] || has_dotdot_segment "$rest"; then
+          die "Unsafe symlink target in ${label}: ${line}"
+        fi
+        ;;
+      h)
+        if [[ "$line" != *" link to "* ]]; then
+          die "Malformed hardlink entry in ${label}: ${line}"
+        fi
+        target="${line#* link to }"
+        if [[ -z "$target" || "$target" == /* ]] || has_dotdot_segment "$target"; then
+          die "Unsafe hardlink target in ${label}: ${line}"
+        fi
+        rest="${line##* link to }"
+        if [[ -z "$rest" || "$rest" == /* ]] || has_dotdot_segment "$rest"; then
+          die "Unsafe hardlink target in ${label}: ${line}"
+        fi
+        ;;
+      b|c|p|s)
+        die "Forbidden special file type '${ftype}' in ${label}: ${line}"
+        ;;
+      *)
+        die "Unsupported tar entry type '${ftype}' in ${label}: ${line}"
+        ;;
+    esac
+  done < "$verb_tmp"
+
+  rm -f -- "$list_tmp" "$verb_tmp"
+}
+
+check_dir_writability() {
+  local target="$1"
+  local label="$2"
+  local probe
+
+  if [[ -L "$target" ]]; then
+    # When --force replaces a symlink with a directory, we only need write access to its parent.
+    probe="$(dirname -- "$target")"
+    while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+      probe="$(dirname -- "$probe")"
+    done
+    if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+      die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  if [[ -e "$target" ]]; then
+    if [[ ! -d "$target" ]]; then
+      die "Cannot restore ${label}: ${target} exists and is not a directory"
+    fi
+    if [[ ! -w "$target" || ! -x "$target" ]]; then
+      die "Cannot restore ${label}: directory is not writable by current user: ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  probe="$(dirname -- "$target")"
+  while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+    probe="$(dirname -- "$probe")"
+  done
+  if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+    die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+  fi
+}
+
+check_file_writability() {
+  local target="$1"
+  local label="$2"
+  local probe
+
+  if [[ -L "$target" ]]; then
+    # Replacing a symlink via cp --remove-destination or mv -f only needs write access to its parent.
+    probe="$(dirname -- "$target")"
+    while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+      probe="$(dirname -- "$probe")"
+    done
+    if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+      die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  if [[ -e "$target" ]]; then
+    if [[ -d "$target" ]]; then
+      die "Cannot restore ${label}: ${target} exists and is a directory"
+    fi
+    if [[ ! -w "$target" ]]; then
+      die "Cannot restore ${label}: target file is not writable by current user: ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  probe="$(dirname -- "$target")"
+  while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+    probe="$(dirname -- "$probe")"
+  done
+  if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+    die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+  fi
+}
 
 load_backup_bucket() {
   local env_file="$1"
   local line count=0 val=""
 
-  test -f "$env_file" || { echo "Missing $env_file" >&2; exit 1; }
+  [[ -f "$env_file" ]] || die "Missing $env_file"
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
       continue
@@ -220,114 +486,1339 @@ load_backup_bucket() {
       count=$((count + 1))
       val="${BASH_REMATCH[1]}"
     else
-      echo "Invalid line in $env_file: $line" >&2
-      exit 1
+      die "Invalid line in $env_file: $line"
     fi
   done < "$env_file"
 
   if (( count == 0 )); then
-    echo "BACKUP_BUCKET is not set in $env_file" >&2
-    exit 1
+    die "BACKUP_BUCKET is not set in $env_file"
   fi
   if (( count > 1 )); then
-    echo "Multiple BACKUP_BUCKET entries in $env_file" >&2
-    exit 1
+    die "Multiple BACKUP_BUCKET entries in $env_file"
   fi
   BACKUP_BUCKET="$val"
 }
 
-load_backup_bucket "$HOME/.config/stack/backup.env"
+# -----------------------------------------------------------------------------
+# Parsed archive state
+# -----------------------------------------------------------------------------
+SPEC_SCHEMA=""
+REMOTE=""
+INCLUDE_RCLONE_CONF="true"
+INCLUDE_RCLONE_CONF_SEEN=false
+CADDY_IMAGE=""
 
-pull_and_tag_image() {
-  local label="$1"
-  local pinned_ref="$2"
-  local expected_tag="$3"
+declare -a SVC_KEYS=()
+declare -A SVC_CONTAINERS=()
+declare -A CONTAINER_TO_SVC=()
 
-  if [ -n "$pinned_ref" ]; then
-    if [[ ! "$pinned_ref" =~ ^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
-      echo "Invalid ${label} digest in manifest.txt: ${pinned_ref}" >&2
+declare -a VOL_KEYS=()
+declare -A VOL_NAMES=()
+declare -A EXCLUDED_VOLS=()
+
+declare -a STACK_FILES=()
+declare -a UNITS=()
+
+declare -A IMG_LOCAL_SVC_SEEN=()
+declare -A IMG_LOCAL_KEY_SEEN=()
+
+declare -a DB_PG_IDS=()
+declare -a DB_PG_CONTAINERS=()
+declare -a DB_PG_USERS=()
+declare -a DB_PG_NAMES=()
+declare -a DB_PG_PW_ENVS=()
+declare -a DB_PG_TIMEOUTS=()
+
+declare -a DB_CMD_IDS=()
+declare -a DB_CMD_CONTAINERS=()
+declare -a DB_CMD_TIMEOUTS=()
+declare -A DB_CMD_DECLARED=()
+declare -A DB_CMD_DUMP_COUNT=()
+declare -A DB_CMD_RESTORE_COUNT=()
+declare -a DB_CMD_RESTORE_IDS=()
+declare -a DB_CMD_RESTORE_ARGS=()
+declare -a DB_CMD_READY_IDS=()
+declare -a DB_CMD_READY_ARGS=()
+declare -a DB_CMD_REF_IDS=()
+declare -a DB_CMD_REF_LINES=()
+declare -A DB_ALL_IDS=()
+
+declare -a HC_URLS=()
+declare -a HC_INSECURES=()
+declare -a HC_EXPECTS=()
+declare -a HC_TIMEOUTS=()
+declare -a HC_SERVICES=()
+
+declare -a IMG_IDS=()
+declare -a IMG_TAGS=()
+declare -a IMG_KINDS=()
+declare -a IMG_REFS=()
+declare -a IMG_SHAS=()
+declare -a IMG_DESTS=()
+HAS_OCI_IMAGES=false
+
+declare -a PATH_RELS=()
+declare -a PATH_KINDS=()
+declare -a PATH_SPECS=()
+declare -a PATH_DESTS=()
+
+RCLONE_CONF=""
+BACKUP_BUCKET=""
+declare -A STARTED_SERVICES=()
+declare -a NONE_IMAGE_WARNINGS=()
+
+validate_format_txt() {
+  local format_file="$1"
+  local line lineno=0 fmt_ver="" spec_ver="" key val
+
+  validate_regular_file "$format_file" "meta/format.txt"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    if [[ "$line" == *$'\r'* ]]; then
+      die "meta/format.txt:${lineno}: CR character is not allowed"
+    fi
+    [[ -n "$line" ]] || continue
+    if [[ "$line" != *=* ]]; then
+      die "meta/format.txt:${lineno}: invalid line (expected key=value)"
+    fi
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      format_version)
+        if [[ -n "$fmt_ver" ]]; then
+          die "meta/format.txt:${lineno}: duplicate format_version"
+        fi
+        fmt_ver="$val"
+        ;;
+      spec_version)
+        if [[ -n "$spec_ver" ]]; then
+          die "meta/format.txt:${lineno}: duplicate spec_version"
+        fi
+        spec_ver="$val"
+        ;;
+      *)
+        ;;
+    esac
+  done < "$format_file"
+
+  if [[ "$fmt_ver" != "$EXPECTED_FORMAT_VERSION" ]]; then
+    die "Unsupported backup format_version='${fmt_ver}' (expected ${EXPECTED_FORMAT_VERSION})"
+  fi
+  if [[ "$spec_ver" != "$EXPECTED_SPEC_VERSION" ]]; then
+    die "Unsupported backup spec_version='${spec_ver}' (expected ${EXPECTED_SPEC_VERSION})"
+  fi
+}
+
+load_backup_spec() {
+  local spec_file="$1"
+  local line lineno=0 ctx tag i db_id svc_key container
+
+  validate_regular_file "$spec_file" "files/stack/backup.spec"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    ctx="backup.spec:${lineno}"
+
+    if [[ "$line" == *$'\r'* ]]; then
+      die "${ctx}: CR character is not allowed"
+    fi
+    if [[ -z "$line" || "$line" == \#* ]]; then
+      continue
+    fi
+
+    split_tsv "$line"
+    tag="${COLS[0]}"
+
+    case "$tag" in
+      schema)
+        require_cols "$tag" 2 "$ctx"
+        if [[ -n "$SPEC_SCHEMA" ]]; then
+          die "${ctx}: duplicate schema line"
+        fi
+        if [[ "${COLS[1]}" != "1" ]]; then
+          die "${ctx}: unsupported schema '${COLS[1]}' (expected 1)"
+        fi
+        SPEC_SCHEMA="${COLS[1]}"
+        ;;
+      remote)
+        require_cols "$tag" 2 "$ctx"
+        if [[ -n "$REMOTE" ]]; then
+          die "${ctx}: duplicate remote line"
+        fi
+        validate_id "remote" "${COLS[1]}" "$ctx"
+        REMOTE="${COLS[1]}"
+        ;;
+      include_rclone_conf)
+        require_cols "$tag" 2 "$ctx"
+        if [[ "$INCLUDE_RCLONE_CONF_SEEN" == true ]]; then
+          die "${ctx}: duplicate include_rclone_conf line"
+        fi
+        validate_bool "include_rclone_conf" "${COLS[1]}" "$ctx"
+        INCLUDE_RCLONE_CONF="${COLS[1]}"
+        INCLUDE_RCLONE_CONF_SEEN=true
+        ;;
+      schedule)
+        require_cols "$tag" 2 "$ctx"
+        validate_non_empty "schedule" "${COLS[1]}" "$ctx"
+        ;;
+      randomized_delay)
+        require_cols "$tag" 2 "$ctx"
+        validate_non_empty "randomized_delay" "${COLS[1]}" "$ctx"
+        ;;
+      persistent)
+        require_cols "$tag" 2 "$ctx"
+        validate_bool "persistent" "${COLS[1]}" "$ctx"
+        ;;
+      service)
+        require_cols "$tag" 4 "$ctx"
+        validate_id "service id" "${COLS[1]}" "$ctx"
+        validate_id "service container" "${COLS[2]}" "$ctx"
+        validate_non_empty "service image" "${COLS[3]}" "$ctx"
+        if [[ -n "${SVC_CONTAINERS[${COLS[1]}]+x}" ]]; then
+          die "${ctx}: duplicate service '${COLS[1]}'"
+        fi
+        if [[ -n "${CONTAINER_TO_SVC[${COLS[2]}]+x}" ]]; then
+          die "${ctx}: duplicate container_name '${COLS[2]}' (mapped to '${CONTAINER_TO_SVC[${COLS[2]}]}' and '${COLS[1]}')"
+        fi
+        SVC_KEYS+=("${COLS[1]}")
+        SVC_CONTAINERS["${COLS[1]}"]="${COLS[2]}"
+        CONTAINER_TO_SVC["${COLS[2]}"]="${COLS[1]}"
+        ;;
+      caddy_image)
+        require_cols "$tag" 2 "$ctx"
+        if [[ -n "$CADDY_IMAGE" ]]; then
+          die "${ctx}: duplicate caddy_image line"
+        fi
+        validate_non_empty "caddy_image" "${COLS[1]}" "$ctx"
+        CADDY_IMAGE="${COLS[1]}"
+        ;;
+      volume)
+        require_cols "$tag" 3 "$ctx"
+        validate_id "volume key" "${COLS[1]}" "$ctx"
+        validate_id "volume name" "${COLS[2]}" "$ctx"
+        if [[ -n "${VOL_NAMES[${COLS[1]}]+x}" ]]; then
+          die "${ctx}: duplicate volume '${COLS[1]}'"
+        fi
+        VOL_KEYS+=("${COLS[1]}")
+        VOL_NAMES["${COLS[1]}"]="${COLS[2]}"
+        ;;
+      exclude_volume)
+        require_cols "$tag" 3 "$ctx"
+        validate_id "exclude_volume key" "${COLS[1]}" "$ctx"
+        validate_non_empty "exclude_volume reason" "${COLS[2]}" "$ctx"
+        EXCLUDED_VOLS["${COLS[1]}"]="${COLS[2]}"
+        ;;
+      env_file)
+        require_cols "$tag" 2 "$ctx"
+        validate_path_spec "env_file" "${COLS[1]}" "$ctx"
+        resolve_path_spec "${COLS[1]}" "$ctx" >/dev/null
+        ;;
+      stack_file)
+        require_cols "$tag" 2 "$ctx"
+        validate_id "stack_file" "${COLS[1]}" "$ctx"
+        STACK_FILES+=("${COLS[1]}")
+        ;;
+      path)
+        require_cols "$tag" 2 "$ctx"
+        validate_path_spec "path" "${COLS[1]}" "$ctx"
+        resolve_path_spec "${COLS[1]}" "$ctx" >/dev/null
+        ;;
+      unit)
+        require_cols "$tag" 2 "$ctx"
+        validate_id "unit" "${COLS[1]}" "$ctx"
+        UNITS+=("${COLS[1]}")
+        ;;
+      image_local)
+        require_cols "$tag" 6 "$ctx"
+        validate_id "image_local key" "${COLS[1]}" "$ctx"
+        validate_id "image_local service" "${COLS[2]}" "$ctx"
+        validate_non_empty "image_local image" "${COLS[3]}" "$ctx"
+        if [[ -n "${IMG_LOCAL_KEY_SEEN[${COLS[1]}]+x}" ]]; then
+          die "${ctx}: duplicate image_local key '${COLS[1]}'"
+        fi
+        if [[ -n "${IMG_LOCAL_SVC_SEEN[${COLS[2]}]+x}" ]]; then
+          die "${ctx}: duplicate image_local for service '${COLS[2]}'"
+        fi
+        case "${COLS[4]}" in
+          file)
+            if [[ "${COLS[5]}" == "-" ]]; then
+              die "${ctx}: image_local strategy 'file' requires an archive path"
+            fi
+            validate_path_spec "image_local archive" "${COLS[5]}" "$ctx"
+            resolve_path_spec "${COLS[5]}" "$ctx" >/dev/null
+            ;;
+          save|skip)
+            if [[ "${COLS[5]}" != "-" ]]; then
+              die "${ctx}: image_local strategy '${COLS[4]}' requires '-' for archive"
+            fi
+            ;;
+          *)
+            die "${ctx}: invalid image_local strategy '${COLS[4]}'"
+            ;;
+        esac
+        IMG_LOCAL_KEY_SEEN["${COLS[1]}"]=1
+        IMG_LOCAL_SVC_SEEN["${COLS[2]}"]=1
+        ;;
+      db_postgres)
+        require_cols "$tag" 7 "$ctx"
+        validate_id "db_postgres id" "${COLS[1]}" "$ctx"
+        validate_id "db_postgres container" "${COLS[2]}" "$ctx"
+        validate_id "db_postgres user" "${COLS[3]}" "$ctx"
+        validate_id "db_postgres database" "${COLS[4]}" "$ctx"
+        validate_env_name "db_postgres password_env" "${COLS[5]}" "$ctx"
+        validate_uint_min "db_postgres ready_timeout" "${COLS[6]}" 1 "$ctx"
+        if [[ -n "${DB_ALL_IDS[${COLS[1]}]+x}" ]]; then
+          die "${ctx}: duplicate database id '${COLS[1]}'"
+        fi
+        DB_ALL_IDS["${COLS[1]}"]=1
+        DB_PG_IDS+=("${COLS[1]}")
+        DB_PG_CONTAINERS+=("${COLS[2]}")
+        DB_PG_USERS+=("${COLS[3]}")
+        DB_PG_NAMES+=("${COLS[4]}")
+        DB_PG_PW_ENVS+=("${COLS[5]}")
+        DB_PG_TIMEOUTS+=("${COLS[6]}")
+        ;;
+      db_cmd_meta)
+        require_cols "$tag" 4 "$ctx"
+        validate_id "db_cmd_meta id" "${COLS[1]}" "$ctx"
+        validate_id "db_cmd_meta container" "${COLS[2]}" "$ctx"
+        validate_uint_min "db_cmd_meta ready_timeout" "${COLS[3]}" 1 "$ctx"
+        if [[ -n "${DB_ALL_IDS[${COLS[1]}]+x}" ]]; then
+          die "${ctx}: duplicate database id '${COLS[1]}'"
+        fi
+        DB_ALL_IDS["${COLS[1]}"]=1
+        DB_CMD_DECLARED["${COLS[1]}"]=1
+        DB_CMD_IDS+=("${COLS[1]}")
+        DB_CMD_CONTAINERS+=("${COLS[2]}")
+        DB_CMD_TIMEOUTS+=("${COLS[3]}")
+        ;;
+      db_cmd_dump)
+        require_cols "$tag" 3 "$ctx"
+        validate_id "db_cmd_dump id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_dump arg" "${COLS[2]}" "$ctx"
+        DB_CMD_REF_IDS+=("${COLS[1]}")
+        DB_CMD_REF_LINES+=("$lineno")
+        DB_CMD_DUMP_COUNT["${COLS[1]}"]=$(( ${DB_CMD_DUMP_COUNT["${COLS[1]}"]:-0} + 1 ))
+        ;;
+      db_cmd_restore)
+        require_cols "$tag" 3 "$ctx"
+        validate_id "db_cmd_restore id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_restore arg" "${COLS[2]}" "$ctx"
+        DB_CMD_RESTORE_IDS+=("${COLS[1]}")
+        DB_CMD_RESTORE_ARGS+=("${COLS[2]}")
+        DB_CMD_REF_IDS+=("${COLS[1]}")
+        DB_CMD_REF_LINES+=("$lineno")
+        DB_CMD_RESTORE_COUNT["${COLS[1]}"]=$(( ${DB_CMD_RESTORE_COUNT["${COLS[1]}"]:-0} + 1 ))
+        ;;
+      db_cmd_ready)
+        require_cols "$tag" 3 "$ctx"
+        validate_id "db_cmd_ready id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_ready arg" "${COLS[2]}" "$ctx"
+        DB_CMD_READY_IDS+=("${COLS[1]}")
+        DB_CMD_READY_ARGS+=("${COLS[2]}")
+        DB_CMD_REF_IDS+=("${COLS[1]}")
+        DB_CMD_REF_LINES+=("$lineno")
+        ;;
+      healthcheck)
+        require_cols "$tag" 6 "$ctx"
+        validate_non_empty "healthcheck url" "${COLS[1]}" "$ctx"
+        if [[ ! "${COLS[1]}" =~ ^https?://[^[:space:][:cntrl:]/]+ ]]; then
+          die "${ctx}: invalid healthcheck url (expected http:// or https://): ${COLS[1]}"
+        fi
+        if [[ "${COLS[1]}" =~ [[:space:][:cntrl:]] ]]; then
+          die "${ctx}: healthcheck url must not contain whitespace or control characters"
+        fi
+        validate_bool "healthcheck insecure" "${COLS[2]}" "$ctx"
+        validate_uint_range "healthcheck expect_status" "${COLS[3]}" 100 599 "$ctx"
+        validate_uint_min "healthcheck timeout_secs" "${COLS[4]}" 1 "$ctx"
+        if [[ "${COLS[5]}" != "-" ]]; then
+          validate_id "healthcheck service" "${COLS[5]}" "$ctx"
+        fi
+        HC_URLS+=("${COLS[1]}")
+        HC_INSECURES+=("${COLS[2]}")
+        HC_EXPECTS+=("${COLS[3]}")
+        HC_TIMEOUTS+=("${COLS[4]}")
+        HC_SERVICES+=("${COLS[5]}")
+        ;;
+      *)
+        die "${ctx}: unknown record type '${tag}'"
+        ;;
+    esac
+  done < "$spec_file"
+
+  if [[ "$SPEC_SCHEMA" != "1" ]]; then
+    die "backup.spec: missing required 'schema' line"
+  fi
+  if [[ -z "$REMOTE" ]]; then
+    die "backup.spec: missing required 'remote' line"
+  fi
+
+  for i in "${!VOL_KEYS[@]}"; do
+    if [[ -n "${EXCLUDED_VOLS[${VOL_KEYS[$i]}]+x}" ]]; then
+      die "backup.spec: volume '${VOL_KEYS[$i]}' is also listed in exclude_volume"
+    fi
+  done
+
+  if [[ -n "$CADDY_IMAGE" && -n "${SVC_CONTAINERS[caddy]+x}" ]]; then
+    die "backup.spec: service id 'caddy' conflicts with caddy_image"
+  fi
+  if [[ -n "$CADDY_IMAGE" && -n "${CONTAINER_TO_SVC[caddy]+x}" ]]; then
+    die "backup.spec: container_name 'caddy' (service '${CONTAINER_TO_SVC[caddy]}') conflicts with caddy_image"
+  fi
+
+  for svc_key in "${!IMG_LOCAL_SVC_SEEN[@]}"; do
+    if [[ -z "${SVC_CONTAINERS[$svc_key]+x}" ]]; then
+      die "backup.spec: image_local references undeclared service '${svc_key}'"
+    fi
+  done
+
+  for i in "${!DB_CMD_REF_IDS[@]}"; do
+    db_id="${DB_CMD_REF_IDS[$i]}"
+    if [[ -z "${DB_CMD_DECLARED[$db_id]+x}" ]]; then
+      die "backup.spec:${DB_CMD_REF_LINES[$i]}: command hook references undeclared db_cmd_meta '${db_id}'"
+    fi
+  done
+
+  for i in "${!DB_CMD_IDS[@]}"; do
+    db_id="${DB_CMD_IDS[$i]}"
+    if (( ${DB_CMD_DUMP_COUNT[$db_id]:-0} == 0 )); then
+      die "backup.spec: db_cmd_meta '${db_id}' has no db_cmd_dump arguments"
+    fi
+    if (( ${DB_CMD_RESTORE_COUNT[$db_id]:-0} == 0 )); then
+      die "backup.spec: db_cmd_meta '${db_id}' has no db_cmd_restore arguments"
+    fi
+  done
+
+  # Strictly verify every db_postgres and db_cmd_meta container_name maps to a declared service
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    container="${DB_PG_CONTAINERS[$i]}"
+    if [[ -z "${CONTAINER_TO_SVC[$container]+x}" ]]; then
+      die "backup.spec: db_postgres '${db_id}' references unmapped container_name '${container}' (no matching service record)"
+    fi
+  done
+
+  for i in "${!DB_CMD_IDS[@]}"; do
+    db_id="${DB_CMD_IDS[$i]}"
+    container="${DB_CMD_CONTAINERS[$i]}"
+    if [[ -z "${CONTAINER_TO_SVC[$container]+x}" ]]; then
+      die "backup.spec: db_cmd_meta '${db_id}' references unmapped container_name '${container}' (no matching service record)"
+    fi
+  done
+}
+
+load_images_tsv() {
+  local images_file="$1"
+  local line lineno=0 ctx img_id expected_tag kind ref sha dest
+
+  validate_regular_file "$images_file" "meta/images.tsv"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    ctx="meta/images.tsv:${lineno}"
+
+    if [[ "$line" == *$'\r'* ]]; then
+      die "${ctx}: CR character is not allowed"
+    fi
+    [[ -n "$line" ]] || die "${ctx}: empty line"
+
+    split_tsv "$line"
+    require_cols "image" 6 "$ctx"
+    img_id="${COLS[0]}"
+    expected_tag="${COLS[1]}"
+    kind="${COLS[2]}"
+    ref="${COLS[3]}"
+    sha="${COLS[4]}"
+    dest="${COLS[5]}"
+
+    validate_id "image id" "$img_id" "$ctx"
+    validate_non_empty "expected_tag" "$expected_tag" "$ctx"
+
+    case "$kind" in
+      oci)
+        if [[ ! "$ref" =~ ^images/[A-Za-z0-9._-]+-[0-9a-f]{64}\.oci\.tar\.age$ ]]; then
+          die "${ctx}: invalid OCI image_key: ${ref}"
+        fi
+        if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+          die "${ctx}: invalid OCI sha256: ${sha}"
+        fi
+        if [[ "$dest" != "-" ]]; then
+          validate_path_spec "oci_dest" "$dest" "$ctx"
+          resolve_path_spec "$dest" "$ctx" >/dev/null
+        fi
+        HAS_OCI_IMAGES=true
+        ;;
+      digest)
+        if [[ ! "$ref" =~ ^[A-Za-z0-9._/:-]+@sha256:[0-9a-f]{64}$ ]]; then
+          die "${ctx}: invalid digest reference: ${ref}"
+        fi
+        if [[ "$sha" != "-" ]]; then
+          die "${ctx}: digest entry expects '-' for sha256, got '${sha}'"
+        fi
+        if [[ "$dest" != "-" ]]; then
+          die "${ctx}: digest entry expects '-' for oci_dest, got '${dest}'"
+        fi
+        ;;
+      none)
+        if [[ "$ref" != "-" || "$sha" != "-" || "$dest" != "-" ]]; then
+          die "${ctx}: 'none' entry expects '-' for ref, sha256, and oci_dest"
+        fi
+        ;;
+      *)
+        die "${ctx}: invalid image kind '${kind}' (expected oci|digest|none)"
+        ;;
+    esac
+
+    IMG_IDS+=("$img_id")
+    IMG_TAGS+=("$expected_tag")
+    IMG_KINDS+=("$kind")
+    IMG_REFS+=("$ref")
+    IMG_SHAS+=("$sha")
+    IMG_DESTS+=("$dest")
+  done < "$images_file"
+}
+
+load_paths_tsv() {
+  local paths_file="$1"
+  local line lineno=0 ctx rel rel_base kind spec resolved
+
+  validate_regular_file "$paths_file" "meta/paths.tsv"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    ctx="meta/paths.tsv:${lineno}"
+
+    if [[ "$line" == *$'\r'* ]]; then
+      die "${ctx}: CR character is not allowed"
+    fi
+    [[ -n "$line" ]] || continue
+
+    split_tsv "$line"
+    require_cols "path" 3 "$ctx"
+    rel="${COLS[0]}"
+    kind="${COLS[1]}"
+    spec="${COLS[2]}"
+
+    if [[ "$rel" == files/env/* ]]; then
+      rel_base="${rel#files/env/}"
+      if [[ -z "$rel_base" || "$rel_base" == */* || "$rel_base" == -* || "$rel_base" == *".."* || "$rel_base" == *"\\"* || "$rel_base" =~ [[:cntrl:]] ]]; then
+        die "${ctx}: invalid archive path: ${rel}"
+      fi
+    elif [[ ! "$rel" =~ ^files/paths/[A-Za-z0-9._-]+$ ]] || has_dotdot_segment "$rel"; then
+      die "${ctx}: invalid archive path: ${rel}"
+    fi
+    if [[ "$kind" != "file" && "$kind" != "dir" ]]; then
+      die "${ctx}: invalid kind '${kind}' (expected file|dir)"
+    fi
+    if [[ "$rel" == files/env/* && "$kind" != "file" ]]; then
+      die "${ctx}: env archive '${rel}' must have kind 'file'"
+    fi
+    validate_path_spec "destination" "$spec" "$ctx"
+    resolved="$(resolve_path_spec "$spec" "$ctx")"
+    if [[ "$resolved" != "/" && "$resolved" == */ ]]; then
+      resolved="${resolved%/}"
+    fi
+    validate_regular_file "${EXTRACT}/${rel}" "$rel"
+
+    PATH_RELS+=("$rel")
+    PATH_KINDS+=("$kind")
+    PATH_SPECS+=("$spec")
+    PATH_DESTS+=("$resolved")
+  done < "$paths_file"
+}
+
+check_no_overwrites() {
+  local f base target i rel kind dest oci_dest
+
+  if [[ "$FORCE" == true ]]; then
+    return 0
+  fi
+
+  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/quadlets/"*; do
+      [[ -f "$f" ]] || continue
+      base="$(basename -- "$f")"
+      target="${HOME}/.config/containers/systemd/${base}"
+      if [[ -e "$target" || -L "$target" ]]; then
+        die "Refusing to overwrite existing Quadlet without --force: ${target}"
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ -d "${EXTRACT}/files/stack" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/stack/"*; do
+      [[ -f "$f" ]] || continue
+      base="$(basename -- "$f")"
+      target="${HOME}/.config/stack/${base}"
+      if [[ -s "$target" || -L "$target" ]]; then
+        die "Refusing to overwrite non-empty target file without --force: ${target}"
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  for i in "${!PATH_RELS[@]}"; do
+    rel="${PATH_RELS[$i]}"
+    kind="${PATH_KINDS[$i]}"
+    dest="${PATH_DESTS[$i]}"
+    if [[ "$kind" == "file" ]]; then
+      if [[ -s "$dest" || -L "$dest" ]]; then
+        die "Refusing to overwrite non-empty target file without --force: ${dest} (from ${rel})"
+      fi
+    elif [[ -L "$dest" ]]; then
+      die "Refusing to extract directory through symlink without --force: ${dest} (from ${rel})"
+    fi
+  done
+
+  for i in "${!IMG_IDS[@]}"; do
+    if [[ "${IMG_KINDS[$i]}" == "oci" && "${IMG_DESTS[$i]}" != "-" ]]; then
+      oci_dest="$(resolve_path_spec "${IMG_DESTS[$i]}" "meta/images.tsv:${IMG_IDS[$i]}")"
+      if [[ -s "$oci_dest" || -L "$oci_dest" ]]; then
+        die "Refusing to overwrite non-empty OCI image target without --force: ${oci_dest}"
+      fi
+    fi
+  done
+
+  if [[ -s "${HOME}/.local/bin/stack-backup.sh" || -L "${HOME}/.local/bin/stack-backup.sh" ]]; then
+    die "Refusing to overwrite non-empty target file without --force: ${HOME}/.local/bin/stack-backup.sh"
+  fi
+
+  if [[ -d "${EXTRACT}/files/systemd-user" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/systemd-user/"*; do
+      [[ -f "$f" ]] || continue
+      base="$(basename -- "$f")"
+      target="${HOME}/.config/systemd/user/${base}"
+      if [[ -s "$target" || -L "$target" ]]; then
+        die "Refusing to overwrite non-empty target file without --force: ${target}"
+      fi
+    done
+    shopt -u nullglob
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Pre-flight validation
+# -----------------------------------------------------------------------------
+test -f "$ARCHIVE" || die "Missing archive: $ARCHIVE"
+test -f "$KEY_FILE" || die "Missing key file: $KEY_FILE"
+if has_dotdot_segment "$HOME"; then
+  die "HOME must not contain '..' segments: ${HOME}"
+fi
+if [[ -n "$RCLONE_CONF_ARG" && ! -f "$RCLONE_CONF_ARG" ]]; then
+  die "Missing rclone config: $RCLONE_CONF_ARG"
+fi
+
+mkdir -p "${HOME}/.cache"
+if [[ "$VERBOSE" != true ]]; then
+  init_log
+fi
+
+WORK="$(mktemp -d "${HOME}/.cache/stack-restore.XXXXXX")"
+trap on_exit EXIT
+PAYLOAD_TAR="${WORK}/payload.tar"
+EXTRACT="${WORK}/extract"
+
+# -----------------------------------------------------------------------------
+# Step 1: Decrypt & pre-validate outer archive
+# -----------------------------------------------------------------------------
+step_decrypt_validate_outer() {
+  age -d -i "$KEY_FILE" "$ARCHIVE" > "$PAYLOAD_TAR" || return $?
+  validate_tar_archive "$PAYLOAD_TAR" plain "outer backup archive"
+  mkdir -p "$EXTRACT" || return $?
+  tar --no-same-owner -xpf "$PAYLOAD_TAR" -C "$EXTRACT" || return $?
+  rm -f -- "$PAYLOAD_TAR"
+
+  if [[ -f "${EXTRACT}/manifest.txt" && ! -f "${EXTRACT}/files/stack/backup.spec" ]]; then
+    die "Detected legacy v0.1.x backup archive (manifest.txt without files/stack/backup.spec). Download the pinned v0.1.10 stack-restore.sh from GitHub Releases to restore this archive."
+  fi
+
+  validate_format_txt "${EXTRACT}/meta/format.txt"
+  validate_regular_file "${EXTRACT}/files/stack/backup.spec" "files/stack/backup.spec"
+}
+
+# -----------------------------------------------------------------------------
+# Step 2: Verify checksums & validate spec/metadata
+# -----------------------------------------------------------------------------
+step_verify_checksums_and_spec() {
+  local csum_file="${EXTRACT}/meta/checksums.sha256"
+  local find_list="${WORK}/extracted-files.nul"
+  local bad_list="${WORK}/extracted-unexpected.nul"
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel
+  local -A csum_seen=()
+
+  validate_regular_file "$csum_file" "meta/checksums.sha256"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]]; then
+      die "meta/checksums.sha256:${lineno}: invalid checksum line"
+    fi
+    csum_path="${BASH_REMATCH[1]}"
+    if [[ "$csum_path" == /* ]] || has_dotdot_segment "$csum_path"; then
+      die "meta/checksums.sha256:${lineno}: unsafe path '${csum_path}'"
+    fi
+    csum_seen["$csum_path"]=1
+  done < "$csum_file"
+
+  (cd "$EXTRACT" && sha256sum -c meta/checksums.sha256) || return $?
+
+  for req_rel in \
+    meta/images.tsv \
+    meta/paths.tsv \
+    files/stack/backup.spec \
+    files/stack/backup.pub \
+    files/stack/backup.env \
+    bin/stack-backup.sh; do
+    if [[ -z "${csum_seen[$req_rel]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry '${req_rel}'"
+    fi
+  done
+
+  for d in databases volumes files bin; do
+    if [[ -e "${EXTRACT}/${d}" || -L "${EXTRACT}/${d}" ]]; then
+      if [[ -L "${EXTRACT}/${d}" || ! -d "${EXTRACT}/${d}" ]]; then
+        die "Extracted top-level entry '${d}' must be a directory"
+      fi
+      (cd "$EXTRACT" && find "$d" ! -type d ! -type f -print0) > "$bad_list" \
+        || die "Failed to inspect extracted entries under '${d}'"
+      if [[ -s "$bad_list" ]]; then
+        IFS= read -r -d '' found_path < "$bad_list" || true
+        die "Unexpected non-regular entry in backup archive: '${found_path}'"
+      fi
+      (cd "$EXTRACT" && find "$d" -type f -print0) > "$find_list" \
+        || die "Failed to enumerate extracted files under '${d}'"
+      while IFS= read -r -d '' found_path; do
+        rel="${found_path#./}"
+        if [[ -z "${csum_seen[$rel]+x}" ]]; then
+          die "meta/checksums.sha256: missing entry for extracted file '${rel}'"
+        fi
+      done < "$find_list"
+    fi
+  done
+  rm -f -- "$find_list" "$bad_list"
+
+  load_backup_spec "${EXTRACT}/files/stack/backup.spec"
+  load_images_tsv "${EXTRACT}/meta/images.tsv"
+  load_paths_tsv "${EXTRACT}/meta/paths.tsv"
+
+  validate_regular_file "${EXTRACT}/files/stack/backup.pub" "files/stack/backup.pub"
+  validate_regular_file "${EXTRACT}/files/stack/backup.env" "files/stack/backup.env"
+  validate_regular_file "${EXTRACT}/bin/stack-backup.sh" "bin/stack-backup.sh"
+
+  if [[ "$INCLUDE_RCLONE_CONF" == "true" ]]; then
+    validate_regular_file "${EXTRACT}/files/stack/rclone.conf" "files/stack/rclone.conf"
+    if [[ -z "${csum_seen[files/stack/rclone.conf]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'files/stack/rclone.conf'"
+    fi
+  fi
+
+  for sf in "${STACK_FILES[@]}"; do
+    validate_regular_file "${EXTRACT}/files/stack/${sf}" "files/stack/${sf}"
+    if [[ -z "${csum_seen[files/stack/${sf}]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'files/stack/${sf}'"
+    fi
+  done
+  for i in "${!VOL_KEYS[@]}"; do
+    vol_key="${VOL_KEYS[$i]}"
+    validate_regular_file "${EXTRACT}/volumes/${vol_key}.tar.gz" "volumes/${vol_key}.tar.gz"
+    if [[ -z "${csum_seen[volumes/${vol_key}.tar.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'volumes/${vol_key}.tar.gz'"
+    fi
+  done
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    validate_regular_file "${EXTRACT}/databases/${db_id}.sql.gz" "databases/${db_id}.sql.gz"
+    if [[ -z "${csum_seen[databases/${db_id}.sql.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'databases/${db_id}.sql.gz'"
+    fi
+  done
+  for i in "${!DB_CMD_IDS[@]}"; do
+    db_id="${DB_CMD_IDS[$i]}"
+    validate_regular_file "${EXTRACT}/databases/${db_id}.dump.gz" "databases/${db_id}.dump.gz"
+    if [[ -z "${csum_seen[databases/${db_id}.dump.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'databases/${db_id}.dump.gz'"
+    fi
+  done
+
+  check_no_overwrites
+}
+
+# -----------------------------------------------------------------------------
+# Step 3: Pre-check inner tarballs & target writability, then restore files
+# -----------------------------------------------------------------------------
+step_restore_files() {
+  local i rel kind dest src dest_dir expected_base entry entry_count f base
+  local -a env_dests=()
+  local oci_dest_resolved
+
+  # 1. Pre-validate all inner tarballs and verify writability BEFORE writing anything
+  for i in "${!PATH_RELS[@]}"; do
+    rel="${PATH_RELS[$i]}"
+    kind="${PATH_KINDS[$i]}"
+    dest="${PATH_DESTS[$i]}"
+    src="${EXTRACT}/${rel}"
+
+    if [[ "$rel" == files/paths/* ]]; then
+      validate_tar_archive "$src" gzip "$rel"
+      if [[ "$kind" == "file" ]]; then
+        expected_base="$(basename -- "$dest")"
+        entry_count=0
+        tar -tzf "$src" > "${WORK}/single-list.tmp" || die "Failed to list ${rel}"
+        while IFS= read -r entry; do
+          entry_count=$((entry_count + 1))
+          if [[ "$entry" != "$expected_base" && "$entry" != "./${expected_base}" ]]; then
+            die "Single-file archive ${rel} contains unexpected entry '${entry}' (expected '${expected_base}')"
+          fi
+        done < "${WORK}/single-list.tmp"
+        rm -f -- "${WORK}/single-list.tmp"
+        if (( entry_count != 1 )); then
+          die "Single-file archive ${rel} expected 1 entry, got ${entry_count}"
+        fi
+        tar -tvzf "$src" > "${WORK}/single-verb.tmp" || die "Failed to inspect ${rel}"
+        while IFS= read -r entry; do
+          [[ -n "$entry" ]] || continue
+          if [[ "${entry:0:1}" != "-" ]]; then
+            die "Single-file archive ${rel} must contain a regular file, got entry '${entry}'"
+          fi
+        done < "${WORK}/single-verb.tmp"
+        rm -f -- "${WORK}/single-verb.tmp"
+      fi
+    fi
+
+    if [[ "$kind" == "dir" ]]; then
+      check_dir_writability "$dest" "$rel"
+    else
+      check_file_writability "$dest" "$rel"
+    fi
+  done
+
+  # Pre-check target writability for quadlets, stack files, systemd user units, and backup runner
+  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/quadlets/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/containers/systemd/${base}" "files/quadlets/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ -d "${EXTRACT}/files/stack" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/stack/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/stack/${base}" "files/stack/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ -d "${EXTRACT}/files/systemd-user" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/systemd-user/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="$(basename -- "$f")"
+      check_file_writability "${HOME}/.config/systemd/user/${base}" "files/systemd-user/${base}"
+    done
+    shopt -u nullglob
+  fi
+
+  check_file_writability "${HOME}/.local/bin/stack-backup.sh" "bin/stack-backup.sh"
+
+  # Pre-check OCI destination writability (custom or default)
+  for i in "${!IMG_IDS[@]}"; do
+    if [[ "${IMG_KINDS[$i]}" == "oci" ]]; then
+      if [[ "${IMG_DESTS[$i]}" != "-" ]]; then
+        oci_dest_resolved="$(resolve_path_spec "${IMG_DESTS[$i]}" "meta/images.tsv:${IMG_IDS[$i]}")"
+      else
+        oci_dest_resolved="${HOME}/.local/share/stack/images/${IMG_IDS[$i]}.oci.tar"
+      fi
+      check_file_writability "$oci_dest_resolved" "OCI image destination (${IMG_IDS[$i]})"
+    fi
+  done
+
+  # 2. Create base directories
+  mkdir -p \
+    "${HOME}/.config/containers/systemd" \
+    "${HOME}/.config/stack" \
+    "${HOME}/.config/systemd/user" \
+    "${HOME}/.local/bin" \
+    "${HOME}/.local/share/stack/images" || return $?
+
+  # 3. Restore files/quadlets/*
+  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/quadlets/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      cp --remove-destination -p -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
+    done
+    shopt -u nullglob
+  fi
+
+  # 4. Restore files/stack/*
+  shopt -s nullglob
+  for f in "${EXTRACT}/files/stack/"*; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    cp --remove-destination -p -- "$f" "${HOME}/.config/stack/$(basename -- "$f")" || return $?
+  done
+  shopt -u nullglob
+
+  # 5. Restore files/env/* and files/paths/*
+  for i in "${!PATH_RELS[@]}"; do
+    rel="${PATH_RELS[$i]}"
+    kind="${PATH_KINDS[$i]}"
+    dest="${PATH_DESTS[$i]}"
+    src="${EXTRACT}/${rel}"
+
+    if [[ "$rel" == files/env/* ]]; then
+      dest_dir="$(dirname -- "$dest")"
+      mkdir -p "$dest_dir" || return $?
+      cp --remove-destination -- "$src" "$dest" || return $?
+      env_dests+=("$dest")
+    elif [[ "$kind" == "dir" ]]; then
+      if [[ "$FORCE" == true && -L "$dest" ]]; then
+        rm -f -- "$dest" || return $?
+      fi
+      mkdir -p "$dest" || return $?
+      tar --no-same-owner -xzpf "$src" -C "$dest" || return $?
+    else
+      dest_dir="$(dirname -- "$dest")"
+      mkdir -p "$dest_dir" || return $?
+      tar --no-same-owner -xzpf "$src" -C "$dest_dir" || return $?
+    fi
+  done
+
+  # 6. Restore bin/stack-backup.sh (0700)
+  cp --remove-destination -- "${EXTRACT}/bin/stack-backup.sh" "${HOME}/.local/bin/stack-backup.sh" || return $?
+  chmod 700 "${HOME}/.local/bin/stack-backup.sh" || return $?
+
+  # 7. Restore files/systemd-user/*
+  if [[ -d "${EXTRACT}/files/systemd-user" ]]; then
+    shopt -s nullglob
+    for f in "${EXTRACT}/files/systemd-user/"*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      cp --remove-destination -p -- "$f" "${HOME}/.config/systemd/user/$(basename -- "$f")" || return $?
+    done
+    shopt -u nullglob
+  fi
+
+  # 8. Enforce chmod 600 on secrets and spec files
+  for base in backup.spec backup.pub backup.env rclone.conf; do
+    if [[ -f "${HOME}/.config/stack/${base}" ]]; then
+      chmod 600 "${HOME}/.config/stack/${base}" || return $?
+    fi
+  done
+  for dest in "${env_dests[@]}"; do
+    chmod 600 "$dest" || return $?
+  done
+
+  # 9. Resolve RCLONE_CONF (3rd CLI arg > restored ~/.config/stack/rclone.conf)
+  #    and parse BACKUP_BUCKET strictly only if oci entries exist.
+  if [[ -n "$RCLONE_CONF_ARG" ]]; then
+    RCLONE_CONF="$RCLONE_CONF_ARG"
+  elif [[ -f "${HOME}/.config/stack/rclone.conf" ]]; then
+    RCLONE_CONF="${HOME}/.config/stack/rclone.conf"
+  else
+    RCLONE_CONF=""
+  fi
+
+  if [[ "$HAS_OCI_IMAGES" == true ]]; then
+    if [[ -z "$RCLONE_CONF" || ! -f "$RCLONE_CONF" ]]; then
+      die "Missing rclone config required for OCI image download (pass as 3rd argument or include files/stack/rclone.conf in archive)"
+    fi
+    load_backup_bucket "${HOME}/.config/stack/backup.env"
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Step 4: Fetch, verify & load images
+# -----------------------------------------------------------------------------
+step_fetch_load_images() {
+  local i img_id expected_tag kind ref sha dest_spec image_archive image_staged image_tar
+
+  if (( ${#IMG_IDS[@]} == 0 )); then
+    printf 'No images listed in meta/images.tsv\n'
+    return 0
+  fi
+
+  for i in "${!IMG_IDS[@]}"; do
+    img_id="${IMG_IDS[$i]}"
+    expected_tag="${IMG_TAGS[$i]}"
+    kind="${IMG_KINDS[$i]}"
+    ref="${IMG_REFS[$i]}"
+    sha="${IMG_SHAS[$i]}"
+    dest_spec="${IMG_DESTS[$i]}"
+
+    case "$kind" in
+      oci)
+        image_archive="${WORK}/${img_id}.oci.tar.age"
+        image_staged="${WORK}/${img_id}.oci.tar"
+        if [[ "$dest_spec" != "-" ]]; then
+          image_tar="$(resolve_path_spec "$dest_spec" "meta/images.tsv:${img_id}")"
+        else
+          image_tar="${HOME}/.local/share/stack/images/${img_id}.oci.tar"
+        fi
+
+        printf 'Fetching OCI image %s from %s:%s/%s\n' "$img_id" "$REMOTE" "$BACKUP_BUCKET" "$ref"
+        rclone --config "$RCLONE_CONF" copyto \
+          "${REMOTE}:${BACKUP_BUCKET}/${ref}" \
+          "$image_archive" || return $?
+        age -d -i "$KEY_FILE" "$image_archive" > "$image_staged" || return $?
+        printf '%s  %s\n' "$sha" "$image_staged" | sha256sum -c - || return $?
+        mkdir -p "$(dirname -- "$image_tar")" || return $?
+        mv -f -- "$image_staged" "$image_tar" || return $?
+        podman load -i "$image_tar" || return $?
+        rm -f -- "$image_archive"
+        ;;
+      digest)
+        printf 'Pulling pinned digest image %s: %s\n' "$img_id" "$ref"
+        podman pull "$ref" || return $?
+        podman tag "$ref" "$expected_tag" || return $?
+        ;;
+      none)
+        printf 'WARN: image %s has no pinned digest or OCI archive; pulling mutable tag %s\n' "$img_id" "$expected_tag"
+        NONE_IMAGE_WARNINGS+=("Image '${img_id}' has no pinned digest or OCI archive; pulled mutable tag ${expected_tag}")
+        podman pull "$expected_tag" || return $?
+        ;;
+    esac
+  done
+}
+
+# -----------------------------------------------------------------------------
+# Step 5: Restore named volumes
+# -----------------------------------------------------------------------------
+step_restore_volumes() {
+  local vol_key vol_name
+  local -a sorted_keys=()
+
+  systemctl --user daemon-reload || return $?
+
+  if (( ${#VOL_KEYS[@]} == 0 )); then
+    printf 'No named volumes to restore\n'
+    return 0
+  fi
+
+  mapfile -t sorted_keys < <(printf '%s\n' "${VOL_KEYS[@]}" | LC_ALL=C sort)
+  for vol_key in "${sorted_keys[@]}"; do
+    vol_name="${VOL_NAMES[$vol_key]}"
+    printf 'Restoring volume %s (%s)\n' "$vol_key" "$vol_name"
+    systemctl --user restart "${vol_key}-volume.service" || return $?
+    gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" | podman volume import "$vol_name" - || return $?
+  done
+}
+
+# -----------------------------------------------------------------------------
+# Step 6: Start DB/command services, wait for readiness & restore logical dumps
+# -----------------------------------------------------------------------------
+wait_for_container_running() {
+  local container="$1"
+  local timeout="$2"
+  local attempts="$timeout" info status health n
+
+  (( attempts < 1 )) && attempts=1
+  for (( n = 0; n < attempts; n++ )); do
+    info="$(podman inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || true)"
+    if [[ -n "$info" ]]; then
+      status="${info%% *}"
+      health="${info#* }"
+      if [[ "$status" == "running" && ( "$health" == "healthy" || "$health" == "none" ) ]]; then
+        return 0
+      fi
+    fi
+    if (( n + 1 < attempts )); then
+      sleep 1
+    fi
+  done
+  return 1
+}
+
+step_restore_databases() {
+  local i j n db_id container user db_name pw_env timeout svc_key attempts ready
+  local -a db_svc_keys=()
+  local -A db_svc_seen=()
+  local -a ready_argv=()
+  local -a restore_argv=()
+
+  if (( ${#DB_PG_IDS[@]} == 0 && ${#DB_CMD_IDS[@]} == 0 )); then
+    printf 'No databases to restore\n'
+    return 0
+  fi
+
+  # Collect unique <service_key> units strictly via container_name -> service_key mapping
+  for i in "${!DB_PG_IDS[@]}"; do
+    container="${DB_PG_CONTAINERS[$i]}"
+    svc_key="${CONTAINER_TO_SVC[$container]}"
+    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
+      db_svc_seen["$svc_key"]=1
+      db_svc_keys+=("$svc_key")
+    fi
+  done
+  for i in "${!DB_CMD_IDS[@]}"; do
+    container="${DB_CMD_CONTAINERS[$i]}"
+    svc_key="${CONTAINER_TO_SVC[$container]}"
+    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
+      db_svc_seen["$svc_key"]=1
+      db_svc_keys+=("$svc_key")
+    fi
+  done
+
+  mapfile -t db_svc_keys < <(printf '%s\n' "${db_svc_keys[@]}" | LC_ALL=C sort)
+  for svc_key in "${db_svc_keys[@]}"; do
+    printf 'Starting database/command service %s.service\n' "$svc_key"
+    systemctl --user start "${svc_key}.service" || return $?
+    STARTED_SERVICES["$svc_key"]=1
+  done
+
+  # Restore PostgreSQL logical dumps
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    container="${DB_PG_CONTAINERS[$i]}"
+    user="${DB_PG_USERS[$i]}"
+    db_name="${DB_PG_NAMES[$i]}"
+    pw_env="${DB_PG_PW_ENVS[$i]}"
+    timeout="${DB_PG_TIMEOUTS[$i]}"
+    attempts="$timeout"
+    (( attempts < 1 )) && attempts=1
+    ready=false
+
+    printf 'Waiting for Postgres database %s in container %s (timeout %ss)\n' "$db_id" "$container" "$timeout"
+    for (( n = 0; n < attempts; n++ )); do
+      if podman exec "$container" pg_isready -h 127.0.0.1 -U "$user" -d "$db_name" >/dev/null 2>&1 \
+        && podman exec "$container" sh -c \
+          'PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" psql -w -h 127.0.0.1 -U "$2" -d "$3" -c "SELECT 1"' \
+          _ "$pw_env" "$user" "$db_name" >/dev/null 2>&1; then
+        ready=true
+        break
+      fi
+      if (( n + 1 < attempts )); then
+        sleep 1
+      fi
+    done
+    if [[ "$ready" != true ]]; then
+      podman exec "$container" pg_isready -h 127.0.0.1 -U "$user" -d "$db_name" >/dev/null || return $?
+      podman exec "$container" sh -c \
+        'PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" psql -w -h 127.0.0.1 -U "$2" -d "$3" -c "SELECT 1"' \
+        _ "$pw_env" "$user" "$db_name" >/dev/null || return $?
       return 1
     fi
-    podman pull "$pinned_ref" && podman tag "$pinned_ref" "$expected_tag"
-  else
-    podman pull "$expected_tag"
-  fi
-}
 
-IMAGE_ARCHIVE="$WORK/image.oci.tar.age"
-IMAGE_STAGED="$WORK/demo-rails.oci.tar"
-IMAGE_TAR="$HOME/.local/share/stack/images/demo-rails.oci.tar"
-
-step_fetch_load_images() {
-  rclone --config "$RCLONE_CONF" copyto \
-    "backups:${BACKUP_BUCKET}/${IMAGE_KEY}" \
-    "$IMAGE_ARCHIVE" && \
-  age -d -i "$KEY_FILE" "$IMAGE_ARCHIVE" > "$IMAGE_STAGED" && \
-  echo "${IMAGE_SHA256}  ${IMAGE_STAGED}" | sha256sum -c - && \
-  mv -f "$IMAGE_STAGED" "$IMAGE_TAR" && \
-  podman load -i "$IMAGE_TAR" && \
-  pull_and_tag_image "postgres_image" "$POSTGRES_IMAGE_PIN" "docker.io/library/postgres:17-alpine" && \
-  pull_and_tag_image "caddy_image" "$CADDY_IMAGE_PIN" "docker.io/library/caddy:2-alpine"
-}
-
-step_restore_db_and_volume() {
-  systemctl --user daemon-reload && \
-  systemctl --user restart storage-volume.service && \
-  gzip -dc "$WORK/storage.tar.gz" | podman volume import storage - && \
-  systemctl --user start postgres.service || return $?
-
-  local ready=false
-  for _ in $(seq 1 30); do
-    if podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null 2>&1 \
-      && podman exec postgres sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -w -h 127.0.0.1 -U app -d app_production -c "SELECT 1"' >/dev/null 2>&1; then
-      ready=true
-      break
-    fi
-    sleep 1
+    printf 'Restoring Postgres database %s into container %s\n' "$db_id" "$container"
+    gunzip -c "${EXTRACT}/databases/${db_id}.sql.gz" \
+      | podman exec -i "$container" sh -c \
+        'PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" psql -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$2" -d "$3"' \
+        _ "$pw_env" "$user" "$db_name" >/dev/null || return $?
   done
-  if [[ "$ready" != true ]]; then
-    podman exec postgres pg_isready -h 127.0.0.1 -U app -d app_production >/dev/null || return $?
-    podman exec postgres sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -w -h 127.0.0.1 -U app -d app_production -c "SELECT 1"' >/dev/null || return $?
-    return 1
-  fi
 
-  gunzip -c "$WORK/db.sql.gz" \
-    | podman exec -i postgres psql -v ON_ERROR_STOP=1 -U app -d app_production >/dev/null
+  # Restore command-hook logical dumps
+  for i in "${!DB_CMD_IDS[@]}"; do
+    db_id="${DB_CMD_IDS[$i]}"
+    container="${DB_CMD_CONTAINERS[$i]}"
+    timeout="${DB_CMD_TIMEOUTS[$i]}"
+    attempts="$timeout"
+    (( attempts < 1 )) && attempts=1
+    ready_argv=()
+    restore_argv=()
+
+    for j in "${!DB_CMD_READY_IDS[@]}"; do
+      if [[ "${DB_CMD_READY_IDS[$j]}" == "$db_id" ]]; then
+        ready_argv+=("${DB_CMD_READY_ARGS[$j]}")
+      fi
+    done
+    for j in "${!DB_CMD_RESTORE_IDS[@]}"; do
+      if [[ "${DB_CMD_RESTORE_IDS[$j]}" == "$db_id" ]]; then
+        restore_argv+=("${DB_CMD_RESTORE_ARGS[$j]}")
+      fi
+    done
+
+    printf 'Waiting for command database %s in container %s (timeout %ss)\n' "$db_id" "$container" "$timeout"
+    ready=false
+    if (( ${#ready_argv[@]} > 0 )); then
+      for (( n = 0; n < attempts; n++ )); do
+        if podman exec "$container" "${ready_argv[@]}" >/dev/null 2>&1; then
+          ready=true
+          break
+        fi
+        if (( n + 1 < attempts )); then
+          sleep 1
+        fi
+      done
+      if [[ "$ready" != true ]]; then
+        podman exec "$container" "${ready_argv[@]}" >/dev/null || return $?
+        return 1
+      fi
+    else
+      if ! wait_for_container_running "$container" "$attempts"; then
+        die "Container '${container}' (database '${db_id}') did not become running/healthy within ${timeout}s"
+      fi
+    fi
+
+    printf 'Restoring command database %s into container %s\n' "$db_id" "$container"
+    gunzip -c "${EXTRACT}/databases/${db_id}.dump.gz" \
+      | podman exec -i "$container" "${restore_argv[@]}" >/dev/null || return $?
+  done
 }
 
-step_start_services() {
-  systemctl --user start rails.service caddy.service || return $?
-  if [ -f "$HOME/.config/systemd/user/stack-backup.timer" ]; then
+# -----------------------------------------------------------------------------
+# Step 7: Start remaining services & enable backup timer
+# -----------------------------------------------------------------------------
+step_start_remaining_services() {
+  local svc_key
+  local -a sorted_svcs=()
+  local -a start_units=()
+
+  if (( ${#SVC_KEYS[@]} > 0 )); then
+    mapfile -t sorted_svcs < <(printf '%s\n' "${SVC_KEYS[@]}" | LC_ALL=C sort)
+    for svc_key in "${sorted_svcs[@]}"; do
+      if [[ -z "${STARTED_SERVICES[$svc_key]+x}" ]]; then
+        start_units+=("${svc_key}.service")
+        STARTED_SERVICES["$svc_key"]=1
+      fi
+    done
+  fi
+
+  if [[ -n "$CADDY_IMAGE" ]]; then
+    start_units+=("caddy.service")
+    STARTED_SERVICES["caddy"]=1
+  fi
+
+  if (( ${#start_units[@]} > 0 )); then
+    printf 'Starting remaining services: %s\n' "${start_units[*]}"
+    systemctl --user start "${start_units[@]}" || return $?
+  else
+    printf 'All declared services already started\n'
+  fi
+
+  if [[ -f "${HOME}/.config/systemd/user/stack-backup.timer" ]]; then
     systemctl --user enable --now stack-backup.timer || return $?
   fi
 }
 
-run_step "[4/6] Fetching, verifying, and loading pinned app OCI image" step_fetch_load_images
-run_step "[5/6] Restoring PostgreSQL database and Active Storage volume" step_restore_db_and_volume
-run_step "[6/6] Starting Rails, Caddy, and backup timer" step_start_services
+# -----------------------------------------------------------------------------
+# Execute 7-step restore
+# -----------------------------------------------------------------------------
+run_step "[1/7] Decrypting and pre-validating archive" step_decrypt_validate_outer
+run_step "[2/7] Verifying checksums and validating spec/metadata" step_verify_checksums_and_spec
+run_step "[3/7] Pre-checking archives, writability, and restoring files" step_restore_files
+run_step "[4/7] Fetching, verifying, and loading images" step_fetch_load_images
+run_step "[5/7] Restoring named volumes" step_restore_volumes
+run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
+run_step "[7/7] Starting remaining services and enabling backup timer" step_start_remaining_services
 
-HEALTHY=false
-if command -v curl >/dev/null 2>&1; then
-  if [[ "$USE_FANCY" == true ]]; then
-    printf 'Waiting for https://localhost:8443/up... '
+for w in "${NONE_IMAGE_WARNINGS[@]}"; do
+  print_warn "$w"
+done
+
+# -----------------------------------------------------------------------------
+# Post-start verification: healthchecks & container state
+# -----------------------------------------------------------------------------
+ALL_OK=true
+declare -a FAIL_UNITS=()
+declare -A FAIL_UNIT_SEEN=()
+
+record_fail_unit() {
+  local unit="$1"
+  if [[ -n "$unit" && "$unit" != "-" && -z "${FAIL_UNIT_SEEN[$unit]+x}" ]]; then
+    FAIL_UNIT_SEEN["$unit"]=1
+    FAIL_UNITS+=("$unit")
   fi
-  for _ in $(seq 1 30); do
-    if curl -kfsS https://localhost:8443/up >/dev/null 2>&1; then
-      HEALTHY=true
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$USE_FANCY" == true ]]; then
-    printf '\r\033[K'
+}
+
+if (( ${#HC_URLS[@]} > 0 )); then
+  if command -v curl >/dev/null 2>&1; then
+    for i in "${!HC_URLS[@]}"; do
+      hc_url="${HC_URLS[$i]}"
+      hc_insecure="${HC_INSECURES[$i]}"
+      hc_expect="${HC_EXPECTS[$i]}"
+      hc_timeout="${HC_TIMEOUTS[$i]}"
+      hc_svc="${HC_SERVICES[$i]}"
+      hc_attempts="$hc_timeout"
+      (( hc_attempts < 1 )) && hc_attempts=1
+
+      curl_args=(-sS -g -o /dev/null -w '%{http_code}')
+      if [[ "$hc_insecure" == "true" ]]; then
+        curl_args+=(-k)
+      fi
+
+      if [[ "$USE_FANCY" == true ]]; then
+        printf 'Waiting for %s (expect %s)... ' "$hc_url" "$hc_expect"
+      fi
+
+      hc_ok=false
+      last_code="none"
+      deadline=$((SECONDS + hc_attempts))
+      while true; do
+        remaining=$((deadline - SECONDS))
+        if (( remaining < 1 )); then
+          break
+        fi
+        connect_timeout=5
+        if (( remaining < connect_timeout )); then
+          connect_timeout="$remaining"
+        fi
+        code="$(curl "${curl_args[@]}" --connect-timeout "$connect_timeout" --max-time "$remaining" "$hc_url" 2>/dev/null || true)"
+        if [[ -n "$code" ]]; then
+          last_code="$code"
+        fi
+        if [[ "$code" == "$hc_expect" ]]; then
+          hc_ok=true
+          break
+        fi
+        if (( SECONDS >= deadline )); then
+          break
+        fi
+        sleep 1
+      done
+
+      if [[ "$USE_FANCY" == true ]]; then
+        printf '\r\033[K'
+      fi
+
+      if [[ "$hc_ok" != true ]]; then
+        ALL_OK=false
+        print_warn "Healthcheck failed: ${hc_url} (expected HTTP ${hc_expect}, got ${last_code}, timeout ${hc_timeout}s)"
+        record_fail_unit "$hc_svc"
+      fi
+    done
+  else
+    ALL_OK=false
+    print_warn "curl not found; skipping HTTP healthcheck verification"
   fi
 fi
 
+# Verify every declared container is running and not unhealthy
+declare -a CHECK_CONTAINERS=()
+declare -a CHECK_SVCS=()
+for svc_key in "${SVC_KEYS[@]}"; do
+  CHECK_CONTAINERS+=("${SVC_CONTAINERS[$svc_key]}")
+  CHECK_SVCS+=("$svc_key")
+done
+if [[ -n "$CADDY_IMAGE" ]]; then
+  CHECK_CONTAINERS+=("caddy")
+  CHECK_SVCS+=("caddy")
+fi
+
+for i in "${!CHECK_CONTAINERS[@]}"; do
+  ctr="${CHECK_CONTAINERS[$i]}"
+  svc_key="${CHECK_SVCS[$i]}"
+  info="$(podman inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$ctr" 2>/dev/null || printf 'missing unknown')"
+  c_status="${info%% *}"
+  c_health="${info#* }"
+  if [[ "$c_status" != "running" || "$c_health" == "unhealthy" ]]; then
+    ALL_OK=false
+    print_warn "Container '${ctr}' (service ${svc_key}.service) is not healthy (status=${c_status}, health=${c_health})"
+    record_fail_unit "$svc_key"
+  fi
+done
+
 TOTAL_DUR="$(human_dur "$((SECONDS - RUN_STARTED))")"
-if [[ "$HEALTHY" == true ]]; then
-  print_ok "Restore complete — https://localhost:8443/up is healthy (${TOTAL_DUR})"
+if [[ "$ALL_OK" == true ]]; then
+  print_ok "Restore complete (${TOTAL_DUR})"
 else
-  print_warn "Restore finished (${TOTAL_DUR}), but https://localhost:8443/up did not respond healthy within 30s."
-  printf 'Check status with: makeshack status\n' >&2
-  printf 'Inspect logs with: journalctl --user -u rails.service -n 50 --no-pager\n' >&2
+  print_warn "Restore finished (${TOTAL_DUR}) with failing verification checks."
+  for unit in "${FAIL_UNITS[@]}"; do
+    printf 'Inspect logs with: journalctl --user -u %s.service -n 50 --no-pager\n' "$unit" >&2
+  done
 fi

@@ -1,4 +1,4 @@
-# Demo/reference template — copy to ~/.config/systemd/user/stack-backup.timer
+# Static reference example — superseded by `makeshack apply` in v0.2.0 (generates ~/.config/systemd/user/stack-backup.timer)
 [Unit]
 Description=Daily encrypted offsite backup timer (Makeshack demo stack)
 

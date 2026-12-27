@@ -81,8 +81,8 @@ WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/o
 
 It never deletes them automatically so running workloads and data stay safe. Disable, remove, and run `systemctl --user daemon-reload` yourself once verified.
 
-### `--systemd-dir` and `--stack-dir` must be paired on `apply`
-`makeshack apply` refuses a partial override (passing only `--systemd-dir` or only `--stack-dir`) so a test or staging run cannot accidentally write half its output into live defaults under `$HOME`. Passing `--systemd-dir` also disables automatic `systemctl --user daemon-reload`.
+### `--systemd-dir`, `--stack-dir`, and `--user-systemd-dir` pairing on `apply`
+`makeshack apply` refuses partial overrides (passing only `--systemd-dir`, only `--stack-dir`, or `--user-systemd-dir` without `--systemd-dir` and `--stack-dir`) so a test or staging run cannot accidentally mix temporary output with live defaults under `$HOME`. When `[backup]` is enabled, `--user-systemd-dir` is also required alongside `--systemd-dir` and `--stack-dir` so staged runs never touch `$HOME/.config/systemd/user`. Passing `--systemd-dir` or `--user-systemd-dir` disables automatic `systemctl --user daemon-reload`, and staged runs skip probing `$HOME/.local/bin/stack-backup.sh`.
 
 Note that the generated `caddy.container` always mounts `%h/.config/stack/Caddyfile:/etc/caddy/Caddyfile:ro` regardless of `--stack-dir`, so staged units still point at the standard runtime path once installed.
 
@@ -102,13 +102,23 @@ Both target `caddy.container`, so defining `[services.caddy]` (or `container_nam
 If you choose mode 2 in `setup-backup.sh` (generate keypair on host), clearing the screen with escape codes does **not** reliably erase terminal scrollback, SSH session logs, or `tmux` buffers. Prefer mode 1: generate the keypair offline on your laptop and paste only the `age1...` public key.
 
 ### Bucket-scoped tokens & `no_check_bucket = true`
-Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack account-level bucket check/create permissions. Setting `no_check_bucket = true` in `[backups]` (enabled by default in `setup-backup.sh` for scoped tokens) prevents spurious `rclone` failures.
+Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack account-level bucket check/create permissions. Setting `no_check_bucket = true` in `[backups]` (enabled by default in `setup-backup.sh` for scoped tokens) prevents spurious `rclone` failures. Real-bucket verification of `provider = Cloudflare` and `no_check_bucket = true` on Ubuntu 26.04.1's `rclone v1.60.1-DEV` (against R2, B2, and generic S3) is pending live-VPS testing.
 
 ### Write-only tokens vs smoke test
 `setup-backup.sh`'s optional smoke test runs `rclone lsf --max-depth 1`. A strictly write-only token may fail `lsf` even though backups upload fine; `setup-backup.sh` keeps your config files and notes this clearly.
 
 ### Lifecycle expiry on `backups/` vs `images/`
-Content-addressed OCI archives live under `images/` and are referenced by SHA-256 from `manifest.txt` inside `backups/stack-*.tar.age`. Expiring `images/` breaks restores of older backups.
+Content-addressed OCI archives live under `images/` and are referenced by SHA-256 from `meta/images.tsv` inside `backups/stack-*.tar.age`. Expiring `images/` breaks restores of older backups.
 
-### Demo templates are hardcoded
-`scripts/stack-backup.{sh,service,timer}` and `scripts/stack-restore.sh` target the demo Rails stack (`postgres`, `rails`, `caddy`, PostgreSQL user `app`, database `app_production`, volume `storage`, `postgres.env`, `rails.env`, `demo-rails.oci.tar`). Customize them before deploying or restoring a custom stack.
+### `env_files` are not read during `apply`
+Makeshack intentionally does not inspect `.env` files during manifest parsing or rendering. Under `[backup.databases.<id>]` with `kind = "postgres"`, if `POSTGRES_USER` or `POSTGRES_DB` lives only inside `env_files` (not inline `[services.<svc>].env`), specify `user` and `database` explicitly in `makeshack.toml`.
+
+### External bind mounts and `localhost/*` images
+- Host bind mounts outside `%h/.config/stack/` are not auto-discovered into `backup.spec`; `makeshack apply` warns unless you cover them with `paths` or `exclude_paths`.
+- Service images prefixed with `localhost/` trigger a warning unless declared under `[backup.images.<id>]` (`strategy = "file"`, `"save"`, or `"skip"`).
+
+### `kind = "sqlite"` deferred to `v0.2.1`
+`kind = "sqlite"` is rejected by `v0.2.0` schema validation. Use `kind = "command"` in `v0.2.0`, stopping writers or using WAL-safe `.backup`, and watch for raw volume snapshots shadowing logical dumps on restore. See [Backups and Restore](backups-and-restore.md#sqlite-in-v020).
+
+### `v0.1.10` unmanaged backup unit migration
+`v0.1.10` installed unmanaged `stack-backup.{service,timer}` demo templates without `# managed-by: makeshack`. Before running `makeshack apply` on a `v0.2.0` manifest with `[backup]`, inspect and remove those two files (`rm -f ~/.config/systemd/user/stack-backup.service ~/.config/systemd/user/stack-backup.timer`) rather than reaching for global `--force`, which applies to `Caddyfile` and Quadlets as well. Legacy `v0.1.x` archives require the pinned `v0.1.10` `stack-restore.sh`—see [RESTORE.md](../RESTORE.md).

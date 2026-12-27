@@ -1,0 +1,2075 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tests/backup_restore_test.sh — Mock-binary tests for stack-backup.sh and
+# stack-restore.sh
+#
+# Runs scripts/stack-backup.sh and scripts/stack-restore.sh against temporary
+# $HOME directories and mock podman, systemctl, age, rclone, and curl binaries
+# in PATH. Requires only stock shell tools.
+# =============================================================================
+
+set -euo pipefail
+umask 077
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+BACKUP_SCRIPT="${REPO_ROOT}/scripts/stack-backup.sh"
+RESTORE_SCRIPT="${REPO_ROOT}/scripts/stack-restore.sh"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/makeshack-backup-test.XXXXXX")"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  exit 1
+}
+
+pass() {
+  printf 'PASS: %s\n' "$*"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local msg="$3"
+  if [[ "$expected" != "$actual" ]]; then
+    fail "${msg}: expected '${expected}', got '${actual}'"
+  fi
+}
+
+assert_file_exists() {
+  local path="$1"
+  local msg="${2:-expected file to exist: $1}"
+  [[ -f "$path" ]] || fail "$msg"
+}
+
+assert_file_missing() {
+  local path="$1"
+  local msg="${2:-expected file NOT to exist: $1}"
+  [[ ! -e "$path" ]] || fail "$msg"
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    fail "${msg}: expected output to contain '${needle}'"
+  fi
+}
+
+assert_not_contains_file() {
+  local file="$1"
+  local needle="$2"
+  local msg="$3"
+  if grep -Fq "$needle" "$file"; then
+    fail "${msg}: found forbidden string '${needle}' in ${file}"
+  fi
+}
+
+# Validate meta/images.tsv has exactly 6 non-empty tab-separated columns per line
+assert_valid_images_tsv() {
+  local file="$1"
+  local line lineno=0 rest col col_count
+  assert_file_exists "$file" "meta/images.tsv missing"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    [[ -n "$line" ]] || fail "meta/images.tsv:${lineno}: empty line"
+    rest="$line"
+    col_count=0
+    while :; do
+      if [[ "$rest" == *$'\t'* ]]; then
+        col="${rest%%$'\t'*}"
+        rest="${rest#*$'\t'}"
+      else
+        col="$rest"
+        col_count=$((col_count + 1))
+        [[ -n "$col" ]] || fail "meta/images.tsv:${lineno}: empty column ${col_count}"
+        break
+      fi
+      col_count=$((col_count + 1))
+      [[ -n "$col" ]] || fail "meta/images.tsv:${lineno}: empty column ${col_count}"
+    done
+    assert_eq "6" "$col_count" "meta/images.tsv:${lineno}: column count"
+  done < "$file"
+}
+
+# Validate meta/checksums.sha256 is sorted, verifies cleanly, and covers all required files
+assert_valid_checksums() {
+  local extract_dir="$1"
+  local csum_file="${extract_dir}/meta/checksums.sha256"
+  local expected_list actual_list
+
+  assert_file_exists "$csum_file" "meta/checksums.sha256 missing"
+  LC_ALL=C sort -c "$csum_file" || fail "meta/checksums.sha256 is not LC_ALL=C sorted"
+  (cd "$extract_dir" && sha256sum -c meta/checksums.sha256 >/dev/null) \
+    || fail "meta/checksums.sha256 verification failed"
+
+  expected_list="$(
+    cd "$extract_dir"
+    for d in databases volumes files bin; do
+      if [[ -d "$d" ]]; then
+        find "$d" -type f
+      fi
+    done
+    printf '%s\n' "meta/images.tsv" "meta/paths.tsv"
+  )"
+  expected_list="$(printf '%s\n' "$expected_list" | LC_ALL=C sort)"
+  actual_list="$(awk '{ print substr($0, 67) }' "$csum_file" | LC_ALL=C sort)"
+  assert_eq "$expected_list" "$actual_list" "meta/checksums.sha256 file coverage mismatch"
+}
+
+# Build mock bin directory in $1 with state dir $2
+create_mocks() {
+  local bin_dir="$1"
+  local state_dir="$2"
+  mkdir -p "$bin_dir" "$state_dir/remote" "$state_dir/argv"
+
+  cat > "${bin_dir}/podman" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/podman.log"
+
+# Exact NUL-delimited argv log for strict splitting/expansion checks
+if [[ "${1:-}" == "exec" ]]; then
+  for arg in "$@"; do
+    printf '%s\0' "$arg"
+  done > "${state}/last_exec_argv.nul"
+fi
+
+case "${1:-}" in
+  --version)
+    printf 'podman version 5.4.0\n'
+    ;;
+  inspect)
+    # podman inspect --format '{{.Image}}' <container>
+    container="${4:-}"
+    printf 'sha256-img-%s\n' "$container"
+    ;;
+  image)
+    # podman image inspect --format '...' <image_id>
+    img_id="${5:-}"
+    case "$img_id" in
+      sha256-img-caddy)
+        printf 'docker.io/library/caddy@sha256:1111111111111111111111111111111111111111111111111111111111111111\n'
+        ;;
+      sha256-img-api)
+        printf 'ghcr.io/example/api@sha256:2222222222222222222222222222222222222222222222222222222222222222\n'
+        ;;
+      sha256-img-db|sha256-img-pg-main)
+        printf 'docker.io/library/postgres@sha256:3333333333333333333333333333333333333333333333333333333333333333\n'
+        ;;
+      sha256-img-reg-c)
+        printf 'localhost:5000/team/app@sha256:4444444444444444444444444444444444444444444444444444444444444444\n'
+        ;;
+      *)
+        ;;
+    esac
+    ;;
+  save)
+    # podman save --format oci-archive -o <out> <ref>
+    if [[ "${2:-}" != "--format" || "${3:-}" != "oci-archive" || "${4:-}" != "-o" ]]; then
+      printf 'unexpected podman save args: %s\n' "$*" >&2
+      exit 2
+    fi
+    out="$5"
+    ref="$6"
+    printf 'MOCK-OCI-ARCHIVE:%s\n' "$ref" > "$out"
+    ;;
+  exec)
+    container="${2:-}"
+    printf 'MOCK-DUMP:%s\n' "$container"
+    ;;
+  volume)
+    if [[ "${2:-}" == "export" ]]; then
+      vol="${3:-}"
+      if [[ "${MOCK_FAIL_VOLUME_EXPORT:-0}" == "1" ]]; then
+        printf 'simulated volume export failure for %s\n' "$vol" >&2
+        exit 42
+      fi
+      printf '%s\n' "$vol" >> "${state}/exported_volumes.log"
+      printf 'MOCK-VOLUME-TAR:%s\n' "$vol"
+    else
+      exit 2
+    fi
+    ;;
+  *)
+    printf 'unexpected podman subcommand: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "${bin_dir}/podman"
+
+  cat > "${bin_dir}/age" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/age.log"
+
+# Support: age -R <pubkey> [input]  (writes raw payload to stdout so tests can extract)
+if [[ "${1:-}" != "-R" ]]; then
+  printf 'unexpected age args: %s\n' "$*" >&2
+  exit 2
+fi
+shift 2
+if [[ $# -eq 1 ]]; then
+  cat -- "$1"
+elif [[ $# -eq 0 ]]; then
+  cat
+else
+  printf 'unexpected age trailing args: %s\n' "$*" >&2
+  exit 2
+fi
+EOF
+  chmod +x "${bin_dir}/age"
+
+  cat > "${bin_dir}/rclone" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/rclone.log"
+
+if [[ "${1:-}" != "--config" ]]; then
+  printf 'missing --config in rclone call: %s\n' "$*" >&2
+  exit 2
+fi
+shift 2
+cmd="${1:-}"
+shift
+
+case "$cmd" in
+  lsf)
+    # rclone lsf --files-only --include <name> <remote:bucket/images/>
+    if [[ -n "${MOCK_RCLONE_LSF_EXIT:-}" ]]; then
+      printf 'simulated rclone lsf error (%s)\n' "$MOCK_RCLONE_LSF_EXIT" >&2
+      exit "$MOCK_RCLONE_LSF_EXIT"
+    fi
+    if [[ "${1:-}" != "--files-only" || "${2:-}" != "--include" ]]; then
+      printf 'unexpected rclone lsf args: %s\n' "$*" >&2
+      exit 2
+    fi
+    inc="$3"
+    target="$4"
+    rel="${target#*:}"
+    dir="${state}/remote/${target%%:*}/${rel}"
+    if [[ ! -d "$dir" ]]; then
+      exit 3
+    fi
+    if [[ -f "${dir}${inc}" ]]; then
+      printf '%s\n' "$inc"
+    fi
+    ;;
+  copyto)
+    src="$1"
+    dest="$2"
+    remote="${dest%%:*}"
+    path="${dest#*:}"
+    full="${state}/remote/${remote}/${path}"
+    mkdir -p "$(dirname -- "$full")"
+    cp -- "$src" "$full"
+    printf '%s\n' "$dest" >> "${state}/uploads.log"
+    ;;
+  *)
+    printf 'unexpected rclone command: %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "${bin_dir}/rclone"
+}
+
+setup_base_home() {
+  local home_dir="$1"
+  mkdir -p \
+    "${home_dir}/.config/stack" \
+    "${home_dir}/.config/containers/systemd" \
+    "${home_dir}/.config/systemd/user" \
+    "${home_dir}/.cache"
+  printf 'BACKUP_BUCKET=test-bucket\n' > "${home_dir}/.config/stack/backup.env"
+  printf 'age1mockpublickey\n' > "${home_dir}/.config/stack/backup.pub"
+  printf '[backups]\ntype = s3\n' > "${home_dir}/.config/stack/rclone.conf"
+  printf ':8443 {\n}\n' > "${home_dir}/.config/stack/Caddyfile"
+  printf '[Unit]\nDescription=backup\n' > "${home_dir}/.config/systemd/user/stack-backup.service"
+  printf '[Timer]\nOnCalendar=daily\n' > "${home_dir}/.config/systemd/user/stack-backup.timer"
+}
+
+# -----------------------------------------------------------------------------
+# Test 1: --spec-version outputs 1 without requiring backup.spec
+# -----------------------------------------------------------------------------
+spec_ver="$(HOME="${TEST_ROOT}/empty-home" "$BACKUP_SCRIPT" --spec-version)"
+assert_eq "1" "$spec_ver" "--spec-version output"
+pass "--spec-version prints 1"
+
+# -----------------------------------------------------------------------------
+# Test 2: Missing backup.spec fails loudly
+# -----------------------------------------------------------------------------
+t2_home="${TEST_ROOT}/t2-home"
+setup_base_home "$t2_home"
+if t2_out="$(HOME="$t2_home" "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected failure when backup.spec is missing"
+fi
+assert_contains "$t2_out" "backup.spec" "missing spec error mentions backup.spec"
+pass "missing backup.spec fails loudly"
+
+# -----------------------------------------------------------------------------
+# Test 3: Malformed / invalid backup.spec cases fail loudly
+# -----------------------------------------------------------------------------
+assert_spec_rejected() {
+  local name="$1"
+  local content="$2"
+  local h="${TEST_ROOT}/bad-${name}"
+  setup_base_home "$h"
+  printf '%b' "$content" > "${h}/.config/stack/backup.spec"
+  if HOME="$h" "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+    fail "expected invalid spec '${name}' to fail"
+  fi
+}
+
+assert_spec_rejected "schema2" "schema\t2\nremote\tbackups\n"
+assert_spec_rejected "missing_schema" "remote\tbackups\n"
+assert_spec_rejected "bad_remote" "schema\t1\nremote\tbad..name\n"
+assert_spec_rejected "bad_remote_space" "schema\t1\nremote\tbad name\n"
+assert_spec_rejected "bad_pw_env" "schema\t1\nremote\tbackups\ndb_postgres\tdb1\tdb\tuser\tdbname\t1INVALID\t30\n"
+assert_spec_rejected "bad_pw_env_dash" "schema\t1\nremote\tbackups\ndb_postgres\tdb1\tdb\tuser\tdbname\tBAD-VAR\t30\n"
+assert_spec_rejected "dotdot_path" "schema\t1\nremote\tbackups\npath\t%h/../secret\n"
+assert_spec_rejected "dotdot_env" "schema\t1\nremote\tbackups\nenv_file\t%h/.config/../secret.env\n"
+assert_spec_rejected "bad_cols" "schema\t1\nremote\tbackups\nvolume\tonlyone\n"
+assert_spec_rejected "unknown_tag" "schema\t1\nremote\tbackups\nbogus\tfoo\n"
+assert_spec_rejected "vol_and_exclude" "schema\t1\nremote\tbackups\nvolume\tdata\tdata\nexclude_volume\tdata\texplicit\n"
+assert_spec_rejected "cmd_before_meta" "schema\t1\nremote\tbackups\ndb_cmd_dump\thook\techo\n"
+assert_spec_rejected "cr_line" "schema\t1\r\nremote\tbackups\n"
+assert_spec_rejected "unmapped_pg_container" "schema\t1\nremote\tbackups\nservice\tapi\tapi\tghcr.io/example/api:1\ndb_postgres\tmain\tghost-pg\tuser\tdbname\tPOSTGRES_PASSWORD\t30\n"
+assert_spec_rejected "unmapped_cmd_container" "schema\t1\nremote\tbackups\nservice\tapi\tapi\tghcr.io/example/api:1\ndb_cmd_meta\thook\tghost-cmd\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "dup_container_name" "schema\t1\nremote\tbackups\nservice\ta\tshared\talpine\nservice\tb\tshared\talpine\n"
+assert_spec_rejected "caddy_container_collision" "schema\t1\nremote\tbackups\nservice\tproxy\tcaddy\talpine\ncaddy_image\tdocker.io/library/caddy:2-alpine\n"
+assert_spec_rejected "cmd_missing_restore" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\n"
+assert_spec_rejected "bad_healthcheck_scheme" "schema\t1\nremote\tbackups\nhealthcheck\tfile:///etc/passwd\tfalse\t200\t5\t-\n"
+assert_spec_rejected "backslash_path" "schema\t1\nremote\tbackups\npath\t%h/.config/stack/a\\\\b\n"
+assert_spec_rejected "backslash_env" "schema\t1\nremote\tbackups\nenv_file\t%h/.config/stack/a\\\\b.env\n"
+assert_spec_rejected "backslash_image_archive" "schema\t1\nremote\tbackups\nservice\tapp\tapp\tlocalhost/app:1\nimage_local\tapp\tapp\tlocalhost/app:1\tfile\t%h/.config/stack/a\\\\b.tar\n"
+assert_spec_rejected "pg_zero_timeout" "schema\t1\nremote\tbackups\nservice\tdb\tdb\tpostgres\ndb_postgres\tmain\tdb\tuser\tdbname\tPOSTGRES_PASSWORD\t0\n"
+assert_spec_rejected "cmd_zero_timeout" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t0\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "hc_zero_timeout" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t200\t0\t-\n"
+assert_spec_rejected "hc_status_99" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t99\t5\t-\n"
+assert_spec_rejected "hc_status_600" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t600\t5\t-\n"
+assert_spec_rejected "cmd_empty_dump_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\t\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "cmd_empty_restore_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\t\n"
+assert_spec_rejected "cmd_empty_ready_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\ndb_cmd_ready\thook\t\n"
+pass "invalid specs rejected"
+
+# -----------------------------------------------------------------------------
+# Test 4: static_site fixture
+# -----------------------------------------------------------------------------
+t4_home="${TEST_ROOT}/t4-home"
+t4_bin="${TEST_ROOT}/t4-bin"
+t4_state="${TEST_ROOT}/t4-state"
+setup_base_home "$t4_home"
+create_mocks "$t4_bin" "$t4_state"
+cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t4_home}/.config/stack/backup.spec"
+mkdir -p "${t4_home}/.config/stack/site"
+printf '<h1>Hello</h1>\n' > "${t4_home}/.config/stack/site/index.html"
+for u in caddy.container caddydata.volume web.network; do
+  printf '# unit %s\n' "$u" > "${t4_home}/.config/containers/systemd/${u}"
+done
+
+HOME="$t4_home" PATH="${t4_bin}:${PATH}" MOCK_STATE_DIR="$t4_state" "$BACKUP_SCRIPT" >/dev/null
+
+# Verify log permissions 0600
+t4_log="${t4_home}/.cache/stack/stack-backup.log"
+assert_file_exists "$t4_log" "stack-backup.log missing"
+t4_mode="$(stat -c '%a' "$t4_log")"
+assert_eq "600" "$t4_mode" "stack-backup.log mode"
+
+# Find uploaded archive and extract
+t4_upload="$(cat "${t4_state}/uploads.log")"
+assert_contains "$t4_upload" "backups:test-bucket/backups/stack-" "static_site upload prefix"
+t4_bundle="$(find "${t4_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t4_extract="${TEST_ROOT}/t4-extract"
+mkdir -p "$t4_extract"
+tar -xf "$t4_bundle" -C "$t4_extract"
+
+assert_file_exists "${t4_extract}/meta/format.txt"
+assert_contains "$(cat "${t4_extract}/meta/format.txt")" "format_version=2" "format_version"
+assert_contains "$(cat "${t4_extract}/meta/format.txt")" "spec_version=1" "spec_version"
+assert_valid_images_tsv "${t4_extract}/meta/images.tsv"
+assert_contains "$(cat "${t4_extract}/meta/images.tsv")" $'caddy\tdocker.io/library/caddy:2-alpine\tdigest\tdocker.io/library/caddy@sha256:1111111111111111111111111111111111111111111111111111111111111111\t-\t-' "caddy digest pin"
+assert_file_exists "${t4_extract}/volumes/caddydata.tar.gz"
+assert_file_exists "${t4_extract}/files/stack/backup.spec"
+assert_file_exists "${t4_extract}/files/stack/backup.pub"
+assert_file_exists "${t4_extract}/files/stack/backup.env"
+assert_file_exists "${t4_extract}/files/stack/Caddyfile"
+assert_file_exists "${t4_extract}/files/stack/rclone.conf"
+assert_file_exists "${t4_extract}/files/paths/000.tar.gz"
+assert_contains "$(cat "${t4_extract}/meta/paths.tsv")" $'files/paths/000.tar.gz\tdir\t%h/.config/stack/site' "paths.tsv dir entry"
+assert_file_exists "${t4_extract}/files/quadlets/caddy.container"
+assert_file_exists "${t4_extract}/files/quadlets/caddydata.volume"
+assert_file_exists "${t4_extract}/files/quadlets/web.network"
+assert_file_exists "${t4_extract}/files/systemd-user/stack-backup.service"
+assert_file_exists "${t4_extract}/files/systemd-user/stack-backup.timer"
+assert_file_exists "${t4_extract}/bin/stack-backup.sh"
+assert_valid_checksums "$t4_extract"
+pass "static_site fixture backup layout & checksums"
+
+# -----------------------------------------------------------------------------
+# Test 5: app_db fixture (postgres dump, excluded volume, secret safety)
+# -----------------------------------------------------------------------------
+t5_home="${TEST_ROOT}/t5-home"
+t5_bin="${TEST_ROOT}/t5-bin"
+t5_state="${TEST_ROOT}/t5-state"
+setup_base_home "$t5_home"
+create_mocks "$t5_bin" "$t5_state"
+cp -- "${REPO_ROOT}/tests/fixtures/backup_app_db/stack/backup.spec" "${t5_home}/.config/stack/backup.spec"
+printf 'POSTGRES_PASSWORD=SUPER_SECRET_PW_12345\n' > "${t5_home}/.config/stack/db.env"
+for u in api.container appnet.network caddy.container caddydata.volume db.container dbdata.volume; do
+  printf '# unit %s\n' "$u" > "${t5_home}/.config/containers/systemd/${u}"
+done
+
+HOME="$t5_home" PATH="${t5_bin}:${PATH}" MOCK_STATE_DIR="$t5_state" "$BACKUP_SCRIPT" >/dev/null
+
+t5_upload="$(cat "${t5_state}/uploads.log")"
+assert_contains "$t5_upload" "offsite:test-bucket/backups/stack-" "app_db uses configured remote"
+t5_bundle="$(find "${t5_state}/remote/offsite/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t5_extract="${TEST_ROOT}/t5-extract"
+mkdir -p "$t5_extract"
+tar -xf "$t5_bundle" -C "$t5_extract"
+
+assert_file_exists "${t5_extract}/databases/main.sql.gz"
+assert_file_exists "${t5_extract}/volumes/caddydata.tar.gz"
+assert_file_missing "${t5_extract}/volumes/dbdata.tar.gz" "excluded dbdata volume must not be archived"
+assert_not_contains_file "${t5_state}/exported_volumes.log" "dbdata" "excluded dbdata volume must not be exported"
+assert_file_exists "${t5_extract}/files/env/000-db.env"
+assert_contains "$(cat "${t5_extract}/meta/paths.tsv")" $'files/env/000-db.env\tfile\t%h/.config/stack/db.env' "env_file recorded in paths.tsv"
+assert_valid_images_tsv "${t5_extract}/meta/images.tsv"
+assert_valid_checksums "$t5_extract"
+
+# Ensure printenv "$1" POSIX form is used inside sh -c
+t5_exec_line="$(cat "${t5_state}/podman.log")"
+assert_contains "$t5_exec_line" 'printenv "$1"' "postgres dump uses POSIX printenv"
+assert_not_contains_file "${t5_state}/podman.log" "SUPER_SECRET_PW_12345" "secret leaked to podman argv"
+assert_not_contains_file "${t5_state}/rclone.log" "SUPER_SECRET_PW_12345" "secret leaked to rclone argv"
+assert_not_contains_file "${t5_state}/age.log" "SUPER_SECRET_PW_12345" "secret leaked to age argv"
+assert_not_contains_file "${t5_home}/.cache/stack/stack-backup.log" "SUPER_SECRET_PW_12345" "secret leaked to log"
+pass "app_db fixture postgres dump, volume exclusion, and secret safety"
+
+# -----------------------------------------------------------------------------
+# Test 6: multi_app fixture + OCI deduplication + upload ordering
+# -----------------------------------------------------------------------------
+t6_home="${TEST_ROOT}/t6-home"
+t6_bin="${TEST_ROOT}/t6-bin"
+t6_state="${TEST_ROOT}/t6-state"
+setup_base_home "$t6_home"
+create_mocks "$t6_bin" "$t6_state"
+t6_ext_file="${TEST_ROOT}/t6-custom-cert.pem"
+printf 'CERT-DATA\n' > "$t6_ext_file"
+sed "s|/etc/letsencrypt/custom|${t6_ext_file}|g" \
+  "${REPO_ROOT}/tests/fixtures/backup_multi_app/stack/backup.spec" \
+  > "${t6_home}/.config/stack/backup.spec"
+
+mkdir -p \
+  "${t6_home}/.config/stack/images" \
+  "${t6_home}/.config/stack/api-config" \
+  "${t6_home}/.config/stack/site" \
+  "${t6_home}/.local/share/notes"
+printf 'API-TAR-BYTES\n' > "${t6_home}/.config/stack/images/api.tar"
+printf 'API_KEY=SECRET_API_999\n' > "${t6_home}/.config/stack/api.env"
+printf 'PG_PASS=SECRET_PG_999\n' > "${t6_home}/.config/stack/db.env"
+printf 'SHARED=1\n' > "${t6_home}/.config/stack/shared.env"
+printf 'cfg=1\n' > "${t6_home}/.config/stack/api-config/app.conf"
+printf 'hi\n' > "${t6_home}/.config/stack/site/index.html"
+printf 'note\n' > "${t6_home}/.local/share/notes/todo.txt"
+for u in api.container api.network blog.container blog.network cache.volume caddy.container caddydata.volume db.container dbdata.volume media.volume worker.container; do
+  printf '# unit %s\n' "$u" > "${t6_home}/.config/containers/systemd/${u}"
+done
+
+# Run 1: uploads api & blog OCI archives BEFORE data bundle
+HOME="$t6_home" PATH="${t6_bin}:${PATH}" MOCK_STATE_DIR="$t6_state" "$BACKUP_SCRIPT" >/dev/null
+
+t6_api_sha="$(sha256sum "${t6_home}/.config/stack/images/api.tar" | awk '{print $1}')"
+t6_blog_sha="$(printf 'MOCK-OCI-ARCHIVE:localhost/blog:local\n' | sha256sum | awk '{print $1}')"
+t6_api_key="images/api-${t6_api_sha}.oci.tar.age"
+t6_blog_key="images/blog-${t6_blog_sha}.oci.tar.age"
+
+# Verify upload order: api OCI, blog OCI, then data bundle
+mapfile -t t6_uploads < "${t6_state}/uploads.log"
+assert_eq "3" "${#t6_uploads[@]}" "multi_app run 1 upload count"
+assert_eq "b2-prod:test-bucket/${t6_api_key}" "${t6_uploads[0]}" "first upload is api OCI"
+assert_eq "b2-prod:test-bucket/${t6_blog_key}" "${t6_uploads[1]}" "second upload is blog OCI"
+assert_contains "${t6_uploads[2]}" "b2-prod:test-bucket/backups/stack-" "third upload is bundle"
+
+t6_bundle="$(find "${t6_state}/remote/b2-prod/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t6_extract="${TEST_ROOT}/t6-extract"
+mkdir -p "$t6_extract"
+tar -xf "$t6_bundle" -C "$t6_extract"
+
+assert_file_missing "${t6_extract}/files/stack/rclone.conf" "include_rclone_conf=false must omit rclone.conf"
+assert_file_exists "${t6_extract}/databases/pg.sql.gz"
+assert_file_exists "${t6_extract}/databases/custom.dump.gz"
+assert_file_exists "${t6_extract}/volumes/caddydata.tar.gz"
+assert_file_exists "${t6_extract}/volumes/media.tar.gz"
+assert_file_missing "${t6_extract}/volumes/cache.tar.gz" "excluded cache volume must not be archived"
+assert_file_missing "${t6_extract}/volumes/dbdata.tar.gz" "excluded dbdata volume must not be archived"
+assert_not_contains_file "${t6_state}/exported_volumes.log" "cache" "excluded cache volume exported"
+assert_not_contains_file "${t6_state}/exported_volumes.log" "dbdata" "excluded dbdata volume exported"
+assert_file_exists "${t6_extract}/files/env/000-api.env"
+assert_file_exists "${t6_extract}/files/env/001-db.env"
+assert_file_exists "${t6_extract}/files/env/002-shared.env"
+assert_contains "$(cat "${t6_extract}/meta/paths.tsv")" $'files/paths/003.tar.gz\tfile\t'"${t6_ext_file}" "single-file path recorded as file"
+assert_contains "$(cat "${t6_extract}/meta/paths.tsv")" $'files/paths/001.tar.gz\tdir\t%h/.config/stack/site' "dir path recorded as dir"
+
+assert_valid_images_tsv "${t6_extract}/meta/images.tsv"
+t6_images="$(cat "${t6_extract}/meta/images.tsv")"
+assert_contains "$t6_images" $'api\tlocalhost/api:local\toci\t'"${t6_api_key}"$'\t'"${t6_api_sha}"$'\t%h/.config/stack/images/api.tar' "api file image row"
+assert_contains "$t6_images" $'blog\tlocalhost/blog:local\toci\t'"${t6_blog_key}"$'\t'"${t6_blog_sha}"$'\t-' "blog save image row"
+assert_contains "$t6_images" $'worker\tlocalhost/worker:dev\tnone\t-\t-\t-' "worker skip image row"
+assert_not_contains_file "${t6_state}/podman.log" "localhost/worker:dev" "skipped worker must not be saved"
+assert_valid_checksums "$t6_extract"
+
+# Run 2: OCI deduplication via rclone lsf (neither api nor blog re-uploaded)
+: > "${t6_state}/uploads.log"
+sleep 1
+HOME="$t6_home" PATH="${t6_bin}:${PATH}" MOCK_STATE_DIR="$t6_state" "$BACKUP_SCRIPT" >/dev/null
+mapfile -t t6_uploads_2 < "${t6_state}/uploads.log"
+assert_eq "1" "${#t6_uploads_2[@]}" "multi_app run 2 should deduplicate OCI uploads"
+assert_contains "${t6_uploads_2[0]}" "b2-prod:test-bucket/backups/stack-" "run 2 uploads only bundle"
+assert_not_contains_file "${t6_home}/.cache/stack/stack-backup.log" "SECRET_PG_999" "secret leaked to log"
+pass "multi_app fixture, OCI file/save/skip, upload order, and deduplication"
+
+# -----------------------------------------------------------------------------
+# Test 7: command hook preserving spaces, $LITERAL, and "-" + registry :5000 digest
+# -----------------------------------------------------------------------------
+t7_home="${TEST_ROOT}/t7-home"
+t7_bin="${TEST_ROOT}/t7-bin"
+t7_state="${TEST_ROOT}/t7-state"
+setup_base_home "$t7_home"
+create_mocks "$t7_bin" "$t7_state"
+cat > "${t7_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	reg	reg-c	localhost:5000/team/app:1.2
+db_cmd_meta	hook	reg-c	30
+db_cmd_dump	hook	/bin/sh
+db_cmd_dump	hook	echo with spaces
+db_cmd_dump	hook	$LITERAL
+db_cmd_dump	hook	-
+db_cmd_restore	hook	/bin/true
+EOF
+
+LITERAL="SHOULD_NOT_EXPAND" HOME="$t7_home" PATH="${t7_bin}:${PATH}" MOCK_STATE_DIR="$t7_state" "$BACKUP_SCRIPT" >/dev/null
+
+# Verify exact NUL-delimited argv passed to mock podman exec
+mapfile -d '' -t t7_argv < "${t7_state}/last_exec_argv.nul"
+assert_eq "6" "${#t7_argv[@]}" "podman exec argv count"
+assert_eq "exec" "${t7_argv[0]}" "argv[0]"
+assert_eq "reg-c" "${t7_argv[1]}" "argv[1]"
+assert_eq "/bin/sh" "${t7_argv[2]}" "argv[2]"
+assert_eq "echo with spaces" "${t7_argv[3]}" "argv[3] preserves spaces"
+assert_eq '$LITERAL' "${t7_argv[4]}" 'argv[4] preserves $LITERAL unexpanded'
+assert_eq "-" "${t7_argv[5]}" 'argv[5] preserves literal -'
+
+t7_bundle="$(find "${t7_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t7_extract="${TEST_ROOT}/t7-extract"
+mkdir -p "$t7_extract"
+tar -xf "$t7_bundle" -C "$t7_extract"
+assert_file_exists "${t7_extract}/databases/hook.dump.gz"
+assert_valid_images_tsv "${t7_extract}/meta/images.tsv"
+assert_contains "$(cat "${t7_extract}/meta/images.tsv")" $'reg\tlocalhost:5000/team/app:1.2\tdigest\tlocalhost:5000/team/app@sha256:4444444444444444444444444444444444444444444444444444444444444444\t-\t-' "registry :5000 digest pin accepted"
+assert_valid_checksums "$t7_extract"
+pass "command hook argv fidelity and registry :5000 digest pin"
+
+# -----------------------------------------------------------------------------
+# Test 7b: db_cmd_dump and db_cmd_restore placed before db_cmd_meta
+# -----------------------------------------------------------------------------
+t7b_home="${TEST_ROOT}/t7b-home"
+t7b_bin="${TEST_ROOT}/t7b-bin"
+t7b_state="${TEST_ROOT}/t7b-state"
+setup_base_home "$t7b_home"
+create_mocks "$t7b_bin" "$t7b_state"
+cat > "${t7b_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	reg	reg-c	localhost:5000/team/app:1.2
+db_cmd_dump	hook	/bin/dump
+db_cmd_restore	hook	/bin/restore
+db_cmd_meta	hook	reg-c	10
+EOF
+
+HOME="$t7b_home" PATH="${t7b_bin}:${PATH}" MOCK_STATE_DIR="$t7b_state" "$BACKUP_SCRIPT" >/dev/null
+t7b_bundle="$(find "${t7b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+pass "db_cmd_dump/db_cmd_restore before db_cmd_meta accepted by stack-backup.sh"
+
+# -----------------------------------------------------------------------------
+# Test 8: Failure dumps last 25 lines of stack-backup.log
+# -----------------------------------------------------------------------------
+t8_home="${TEST_ROOT}/t8-home"
+t8_bin="${TEST_ROOT}/t8-bin"
+t8_state="${TEST_ROOT}/t8-state"
+setup_base_home "$t8_home"
+create_mocks "$t8_bin" "$t8_state"
+cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t8_home}/.config/stack/backup.spec"
+mkdir -p "${t8_home}/.config/stack/site"
+printf '<h1>Hello</h1>\n' > "${t8_home}/.config/stack/site/index.html"
+
+if t8_out="$(HOME="$t8_home" PATH="${t8_bin}:${PATH}" MOCK_STATE_DIR="$t8_state" MOCK_FAIL_VOLUME_EXPORT=1 "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected failure when volume export fails"
+fi
+assert_contains "$t8_out" "simulated volume export failure" "failure tail dumped to stderr"
+pass "failure dumps stack-backup.log tail"
+
+# -----------------------------------------------------------------------------
+# Test 9: Non-0/non-3 rclone lsf failure aborts stack-backup.sh
+# -----------------------------------------------------------------------------
+t9_home="${TEST_ROOT}/t9-home"
+t9_bin="${TEST_ROOT}/t9-bin"
+t9_state="${TEST_ROOT}/t9-state"
+setup_base_home "$t9_home"
+create_mocks "$t9_bin" "$t9_state"
+cat > "${t9_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	blog	blog	localhost/blog:local
+image_local	blog	blog	localhost/blog:local	save	-
+EOF
+
+if t9_out="$(HOME="$t9_home" PATH="${t9_bin}:${PATH}" MOCK_STATE_DIR="$t9_state" MOCK_RCLONE_LSF_EXIT=5 "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected failure when rclone lsf exits 5"
+fi
+assert_contains "$t9_out" "rclone lsf failed (exit 5)" "non-0/non-3 lsf exit reported"
+pass "non-0/non-3 rclone lsf failure aborts backup"
+
+# -----------------------------------------------------------------------------
+# Test 10: -v / --verbose mode on stack-backup.sh streams steps without log file
+# -----------------------------------------------------------------------------
+for vflag in -v --verbose; do
+  t10_name="${vflag#-}"
+  t10_name="${t10_name#-}"
+  t10_home="${TEST_ROOT}/t10-home-${t10_name}"
+  t10_bin="${TEST_ROOT}/t10-bin-${t10_name}"
+  t10_state="${TEST_ROOT}/t10-state-${t10_name}"
+  setup_base_home "$t10_home"
+  create_mocks "$t10_bin" "$t10_state"
+  cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t10_home}/.config/stack/backup.spec"
+  mkdir -p "${t10_home}/.config/stack/site"
+  printf '<h1>Hello</h1>\n' > "${t10_home}/.config/stack/site/index.html"
+
+  t10_out="$(HOME="$t10_home" PATH="${t10_bin}:${PATH}" MOCK_STATE_DIR="$t10_state" "$BACKUP_SCRIPT" "$vflag" 2>&1)"
+  assert_contains "$t10_out" "==> [1/4]" "backup ${vflag} prints step 1 header"
+  assert_contains "$t10_out" "==> [4/4]" "backup ${vflag} prints step 4 header"
+  assert_file_missing "${t10_home}/.cache/stack/stack-backup.log" "backup ${vflag} skips log file"
+done
+pass "-v and --verbose mode stream steps without creating stack-backup.log"
+
+printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
+
+# =============================================================================
+# stack-restore.sh mock-binary roundtrip & security tests
+# =============================================================================
+
+RESTORE_PASS_COUNT=0
+rpass() {
+  printf 'PASS: %s\n' "$*"
+  RESTORE_PASS_COUNT=$((RESTORE_PASS_COUNT + 1))
+}
+
+assert_not_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    fail "${msg}: did not expect output to contain '${needle}'"
+  fi
+}
+
+# Build mock bin dir for stack-restore.sh in $1 with state dir $2
+create_restore_mocks() {
+  local bin_dir="$1"
+  local state_dir="$2"
+  mkdir -p "$bin_dir" "$state_dir/remote"
+
+  cat > "${bin_dir}/podman" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/podman.log"
+
+{
+  printf 'podman'
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+} >> "${state}/events.log"
+
+case "${1:-}" in
+  --version)
+    printf 'podman version 5.4.0\n'
+    ;;
+  pull)
+    printf 'Pulled %s\n' "${2:-}"
+    ;;
+  tag)
+    printf 'Tagged %s -> %s\n' "${2:-}" "${3:-}"
+    ;;
+  load)
+    # podman load -i <tar>
+    if [[ "${2:-}" != "-i" || ! -f "${3:-}" ]]; then
+      printf 'unexpected podman load args: %s\n' "$*" >&2
+      exit 2
+    fi
+    printf 'Loaded image: %s\n' "$3"
+    ;;
+  volume)
+    if [[ "${2:-}" == "import" ]]; then
+      vol="${3:-}"
+      cat > "${state}/imported-${vol}.tar"
+      printf '%s\n' "$vol" >> "${state}/imported_volumes.log"
+    else
+      exit 2
+    fi
+    ;;
+  inspect)
+    # Support backup format ({{.Image}}) and restore format ({{.State.Status}} ...)
+    fmt="${3:-}"
+    ctr="${4:-}"
+    if [[ "$fmt" == *".State.Status"* ]]; then
+      if [[ "${MOCK_UNHEALTHY_CONTAINER:-}" == "$ctr" ]]; then
+        printf 'running unhealthy\n'
+      else
+        printf 'running healthy\n'
+      fi
+    else
+      printf 'sha256-img-%s\n' "$ctr"
+    fi
+    ;;
+  image)
+    img_id="${5:-}"
+    case "$img_id" in
+      sha256-img-caddy)
+        printf 'docker.io/library/caddy@sha256:1111111111111111111111111111111111111111111111111111111111111111\n'
+        ;;
+      sha256-img-api)
+        printf 'ghcr.io/example/api@sha256:2222222222222222222222222222222222222222222222222222222222222222\n'
+        ;;
+      sha256-img-db|sha256-img-pg-primary)
+        printf 'docker.io/library/postgres@sha256:3333333333333333333333333333333333333333333333333333333333333333\n'
+        ;;
+      *)
+        ;;
+    esac
+    ;;
+  exec)
+    if [[ "${2:-}" == "-i" ]]; then
+      # podman exec -i <container> <cmd...>
+      ctr="${3:-}"
+      for arg in "$@"; do
+        printf '%s\0' "$arg"
+      done > "${state}/last_exec_i_argv.nul"
+      cat > "${state}/last_exec_i_stdin.bin"
+      printf 'exec-i:%s:%s\n' "$ctr" "${4:-}" >> "${state}/exec_calls.log"
+    else
+      ctr="${2:-}"
+      for arg in "$@"; do
+        printf '%s\0' "$arg"
+      done > "${state}/last_exec_argv.nul"
+      printf 'exec:%s:%s\n' "$ctr" "${3:-}" >> "${state}/exec_calls.log"
+      if [[ "${MOCK_FAIL_PG_READY:-0}" == "1" && "${3:-}" == "pg_isready" ]]; then
+        printf 'pg_isready: simulated timeout\n' >&2
+        exit 1
+      fi
+      if [[ "${MOCK_FAIL_CMD_READY:-0}" == "1" && "${3:-}" == "/bin/check" ]]; then
+        printf 'ready_cmd: simulated timeout\n' >&2
+        exit 1
+      fi
+    fi
+    ;;
+  *)
+    printf 'unexpected podman subcommand: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "${bin_dir}/podman"
+
+  cat > "${bin_dir}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'systemctl'
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+} >> "${state}/events.log"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/systemctl.log"
+EOF
+  chmod +x "${bin_dir}/systemctl"
+
+  cat > "${bin_dir}/age" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/age.log"
+
+if [[ "${1:-}" == "-R" ]]; then
+  shift 2
+  if [[ $# -eq 1 ]]; then
+    cat -- "$1"
+  else
+    cat
+  fi
+elif [[ "${1:-}" == "-d" && "${2:-}" == "-i" ]]; then
+  cat -- "$4"
+else
+  printf 'unexpected age args: %s\n' "$*" >&2
+  exit 2
+fi
+EOF
+  chmod +x "${bin_dir}/age"
+
+  cat > "${bin_dir}/rclone" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/rclone.log"
+
+if [[ "${1:-}" != "--config" ]]; then
+  printf 'missing --config in rclone call: %s\n' "$*" >&2
+  exit 2
+fi
+shift 2
+cmd="${1:-}"
+shift
+
+case "$cmd" in
+  copyto)
+    src="$1"
+    dest="$2"
+    if [[ "$src" == *:* ]]; then
+      remote="${src%%:*}"
+      rel="${src#*:}"
+      cp -- "${state}/remote/${remote}/${rel}" "$dest"
+    else
+      printf 'unexpected copyto in restore mock: %s -> %s\n' "$src" "$dest" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    printf 'unexpected rclone command in restore mock (only copyto allowed): %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "${bin_dir}/rclone"
+
+  cat > "${bin_dir}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+{
+  printf 'curl'
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+} >> "${state}/events.log"
+{
+  printf 'CALL:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\n'
+} >> "${state}/curl.log"
+printf '%s' "${MOCK_CURL_STATUS:-200}"
+EOF
+  chmod +x "${bin_dir}/curl"
+}
+
+# Recompute meta/checksums.sha256 for an extracted archive dir
+rebuild_checksums() {
+  local dir="$1"
+  local -a sum_files=()
+  local d f
+  for d in databases volumes files bin; do
+    if [[ -d "${dir}/${d}" ]]; then
+      while IFS= read -r -d '' f; do
+        sum_files+=("${f#./}")
+      done < <(cd "$dir" && find "$d" -type f -print0)
+    fi
+  done
+  sum_files+=("meta/images.tsv" "meta/paths.tsv")
+  (
+    cd "$dir"
+    LC_ALL=C sha256sum "${sum_files[@]}" | LC_ALL=C sort
+  ) > "${dir}/meta/checksums.sha256"
+}
+
+# Create a minimal valid ustar tar.gz containing a single synthetic entry (no root needed)
+create_tar_with_ustar_entry() {
+  local out_gz="$1"
+  local entry_name="$2"
+  local typeflag="$3"
+  local link_target="${4:-}"
+  local out_tar="${out_gz%.gz}"
+  awk -v name="$entry_name" -v tf="$typeflag" -v link="$link_target" 'BEGIN {
+    for (i = 0; i < 512; i++) b[i] = 0
+    for (i = 0; i < length(name); i++) b[i] = ord_byte(substr(name, i + 1, 1))
+    put_str(100, "0000600")
+    put_str(108, "0000000")
+    put_str(116, "0000000")
+    put_str(124, "00000000000")
+    put_str(136, "00000000000")
+    for (i = 148; i < 156; i++) b[i] = 32
+    b[156] = ord_byte(tf)
+    for (i = 0; i < length(link); i++) b[157 + i] = ord_byte(substr(link, i + 1, 1))
+    put_str(257, "ustar")
+    put_str(263, "00")
+    if (tf == "3" || tf == "4") {
+      put_str(329, "0000001")
+      put_str(337, "0000003")
+    }
+    sum = 0
+    for (i = 0; i < 512; i++) sum += b[i]
+    csum = sprintf("%06o", sum)
+    put_str(148, csum)
+    b[154] = 0
+    b[155] = 32
+    for (i = 0; i < 512; i++) printf "%c", b[i]
+    for (i = 0; i < 1024; i++) printf "%c", 0
+  }
+  function put_str(off, s,    j) {
+    for (j = 1; j <= length(s); j++) b[off + j - 1] = ord_byte(substr(s, j, 1))
+  }
+  function ord_byte(ch,    tbl, idx) {
+    tbl = " !\"#$%&'\''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    idx = index(tbl, ch)
+    if (idx > 0) return idx + 31
+    return 0
+  }' > "$out_tar"
+  gzip -f "$out_tar"
+}
+
+# Create a minimal valid tar containing a single char device entry (no root needed)
+create_tar_with_char_device() {
+  create_tar_with_ustar_entry "$1" "$2" "3"
+}
+
+# Helper to find line number of first occurrence of pattern in file
+line_of() {
+  local file="$1"
+  local pat="$2"
+  grep -nF "$pat" "$file" | head -n1 | cut -d: -f1
+}
+
+# -----------------------------------------------------------------------------
+# Restore Test 1: static-site full roundtrip (zero rclone calls, perms kept)
+# -----------------------------------------------------------------------------
+chmod 644 "${t4_home}/.config/stack/site/index.html"
+r1_backup_bin="${TEST_ROOT}/r1-backup-bin"
+r1_backup_state="${TEST_ROOT}/r1-backup-state"
+create_mocks "$r1_backup_bin" "$r1_backup_state"
+HOME="$t4_home" PATH="${r1_backup_bin}:${PATH}" MOCK_STATE_DIR="$r1_backup_state" "$BACKUP_SCRIPT" >/dev/null
+r1_archive="$(find "${r1_backup_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r1_home="${TEST_ROOT}/r1-home"
+r1_bin="${TEST_ROOT}/r1-bin"
+r1_state="${TEST_ROOT}/r1-state"
+r1_key="${TEST_ROOT}/r1.key"
+mkdir -p "$r1_home"
+printf 'AGE-SECRET-KEY-MOCK\n' > "$r1_key"
+create_restore_mocks "$r1_bin" "$r1_state"
+
+HOME="$r1_home" PATH="${r1_bin}:${PATH}" MOCK_STATE_DIR="$r1_state" \
+  "$RESTORE_SCRIPT" "$r1_archive" "$r1_key" >/dev/null
+
+# Zero rclone calls for static-site (no OCI entries)
+assert_file_missing "${r1_state}/rclone.log" "static-site restore must not call rclone"
+assert_file_exists "${r1_home}/.config/containers/systemd/caddy.container"
+assert_file_exists "${r1_home}/.config/stack/backup.spec"
+assert_file_exists "${r1_home}/.config/stack/site/index.html"
+assert_eq "644" "$(stat -c '%a' "${r1_home}/.config/stack/site/index.html")" "static asset permissions preserved"
+assert_eq "600" "$(stat -c '%a' "${r1_home}/.config/stack/backup.spec")" "backup.spec mode 0600"
+assert_eq "600" "$(stat -c '%a' "${r1_home}/.config/stack/backup.env")" "backup.env mode 0600"
+assert_eq "600" "$(stat -c '%a' "${r1_home}/.config/stack/backup.pub")" "backup.pub mode 0600"
+assert_eq "600" "$(stat -c '%a' "${r1_home}/.config/stack/rclone.conf")" "rclone.conf mode 0600"
+assert_eq "700" "$(stat -c '%a' "${r1_home}/.local/bin/stack-backup.sh")" "stack-backup.sh mode 0700"
+assert_eq "600" "$(stat -c '%a' "${r1_home}/.cache/stack/stack-restore.log")" "stack-restore.log mode 0600"
+assert_contains "$(cat "${r1_state}/curl.log")" "[-k]" "static-site insecure=true passes -k to curl"
+assert_contains "$(cat "${r1_state}/curl.log")" "[-g]" "static-site passes -g to curl to disable URL globbing"
+assert_contains "$(cat "${r1_state}/systemctl.log")" "[enable] [--now] [stack-backup.timer]" "backup timer enabled"
+assert_contains "$(cat "${r1_state}/imported_volumes.log")" "caddydata" "caddydata volume imported"
+rpass "static-site roundtrip (zero rclone calls, permissions preserved, -k and -g passed)"
+
+# -----------------------------------------------------------------------------
+# Restore Test 2: app-db strict ordering, excluded volume, insecure=false
+# -----------------------------------------------------------------------------
+r2_home="${TEST_ROOT}/r2-home"
+r2_bin="${TEST_ROOT}/r2-bin"
+r2_state="${TEST_ROOT}/r2-state"
+mkdir -p "$r2_home"
+create_restore_mocks "$r2_bin" "$r2_state"
+
+HOME="$r2_home" PATH="${r2_bin}:${PATH}" MOCK_STATE_DIR="$r2_state" \
+  "$RESTORE_SCRIPT" "$t5_bundle" "$r1_key" >/dev/null
+
+r2_ev="${r2_state}/events.log"
+l_vol="$(line_of "$r2_ev" "podman volume import caddydata -")"
+l_db_start="$(line_of "$r2_ev" "systemctl --user start db.service")"
+l_pg_ready="$(line_of "$r2_ev" "podman exec db pg_isready")"
+l_sql_restore="$(line_of "$r2_ev" "podman exec -i db sh -c")"
+l_app_start="$(line_of "$r2_ev" "systemctl --user start api.service caddy.service")"
+l_timer="$(line_of "$r2_ev" "systemctl --user enable --now stack-backup.timer")"
+l_curl="$(line_of "$r2_ev" "curl ")"
+
+[[ -n "$l_vol" && -n "$l_db_start" && -n "$l_pg_ready" && -n "$l_sql_restore" && -n "$l_app_start" && -n "$l_timer" && -n "$l_curl" ]] \
+  || fail "app-db events missing expected step (check ${r2_ev})"
+(( l_vol < l_db_start )) || fail "expected volume import before db start"
+(( l_db_start < l_pg_ready )) || fail "expected db start before pg_isready"
+(( l_pg_ready < l_sql_restore )) || fail "expected pg_isready before SQL restore"
+(( l_sql_restore < l_app_start )) || fail "expected SQL restore before api/caddy start"
+(( l_app_start < l_timer )) || fail "expected api/caddy start before timer enable"
+(( l_timer < l_curl )) || fail "expected timer enable before healthcheck"
+
+assert_not_contains_file "${r2_state}/imported_volumes.log" "dbdata" "excluded dbdata must not be imported"
+assert_not_contains_file "${r2_state}/curl.log" "[-k]" "insecure=false must NOT pass -k to curl"
+assert_contains "$(cat "${r2_state}/last_exec_i_stdin.bin")" "MOCK-DUMP:db" "SQL dump streamed to psql stdin"
+assert_eq "600" "$(stat -c '%a' "${r2_home}/.config/stack/db.env")" "db.env mode 0600"
+assert_not_contains_file "${r2_state}/podman.log" "SUPER_SECRET_PW_12345" "secret leaked to podman.log"
+assert_not_contains_file "${r2_home}/.cache/stack/stack-restore.log" "SUPER_SECRET_PW_12345" "secret leaked to restore log"
+assert_contains "$(cat "${r2_state}/podman.log")" 'printenv "$1"' "postgres restore uses POSIX printenv"
+rpass "app-db roundtrip strict ordering, excluded volume, and insecure=false"
+
+# -----------------------------------------------------------------------------
+# Restore Test 3: command hook preserving spaces, $LITERAL, and "-" + OCI load
+# -----------------------------------------------------------------------------
+r3_src_home="${TEST_ROOT}/r3-src-home"
+r3_b_bin="${TEST_ROOT}/r3-b-bin"
+r3_b_state="${TEST_ROOT}/r3-b-state"
+setup_base_home "$r3_src_home"
+create_mocks "$r3_b_bin" "$r3_b_state"
+mkdir -p "${r3_src_home}/.config/stack/images"
+printf 'CUSTOM-OCI-BYTES\n' > "${r3_src_home}/.config/stack/images/web.tar"
+printf '# unit\n' > "${r3_src_home}/.config/containers/systemd/web.container"
+cat > "${r3_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	false
+service	web	web-ctr	localhost/web:1.0
+image_local	web	web	localhost/web:1.0	file	%h/.config/stack/images/web.tar
+unit	web.container
+db_cmd_meta	hook	web-ctr	10
+db_cmd_dump	hook	/bin/dump
+db_cmd_dump	hook	-
+db_cmd_ready	hook	/bin/check
+db_cmd_ready	hook	ready with spaces
+db_cmd_ready	hook	$LITERAL
+db_cmd_ready	hook	-
+db_cmd_restore	hook	/bin/restore
+db_cmd_restore	hook	restore with spaces
+db_cmd_restore	hook	$LITERAL
+db_cmd_restore	hook	-
+EOF
+
+LITERAL="NO_EXPAND" HOME="$r3_src_home" PATH="${r3_b_bin}:${PATH}" MOCK_STATE_DIR="$r3_b_state" "$BACKUP_SCRIPT" >/dev/null
+r3_archive="$(find "${r3_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r3_home="${TEST_ROOT}/r3-home"
+r3_bin="${TEST_ROOT}/r3-bin"
+r3_state="${TEST_ROOT}/r3-state"
+r3_ext_rclone="${TEST_ROOT}/r3-rclone.conf"
+mkdir -p "$r3_home"
+printf '[backups]\ntype = s3\n' > "$r3_ext_rclone"
+create_restore_mocks "$r3_bin" "$r3_state"
+cp -r "${r3_b_state}/remote/backups" "${r3_state}/remote/"
+
+LITERAL="NO_EXPAND" HOME="$r3_home" PATH="${r3_bin}:${PATH}" MOCK_STATE_DIR="$r3_state" \
+  "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" "$r3_ext_rclone" >/dev/null
+
+# Verify OCI fetched via rclone copyto and loaded
+assert_contains "$(cat "${r3_state}/rclone.log")" "[copyto]" "OCI fetched via rclone copyto"
+assert_contains "$(cat "${r3_state}/podman.log")" "[load] [-i]" "OCI loaded via podman load -i"
+assert_file_exists "${r3_home}/.config/stack/images/web.tar" "OCI placed at configured oci_dest"
+
+# Verify command hook ready & restore exact NUL-delimited argv
+mapfile -d '' -t r3_ready_argv < "${r3_state}/last_exec_argv.nul"
+assert_eq "6" "${#r3_ready_argv[@]}" "ready argv count"
+assert_eq "web-ctr" "${r3_ready_argv[1]}" "ready targets container_name web-ctr"
+assert_eq "ready with spaces" "${r3_ready_argv[3]}" "ready preserves spaces"
+assert_eq '$LITERAL' "${r3_ready_argv[4]}" 'ready preserves $LITERAL'
+assert_eq "-" "${r3_ready_argv[5]}" "ready preserves -"
+
+mapfile -d '' -t r3_restore_argv < "${r3_state}/last_exec_i_argv.nul"
+assert_eq "7" "${#r3_restore_argv[@]}" "restore argv count"
+assert_eq "web-ctr" "${r3_restore_argv[2]}" "restore targets container_name web-ctr"
+assert_eq "restore with spaces" "${r3_restore_argv[4]}" "restore preserves spaces"
+assert_eq '$LITERAL' "${r3_restore_argv[5]}" 'restore preserves $LITERAL'
+assert_eq "-" "${r3_restore_argv[6]}" "restore preserves -"
+assert_contains "$(cat "${r3_state}/last_exec_i_stdin.bin")" "MOCK-DUMP:web-ctr" "command dump streamed to restore stdin"
+assert_contains "$(cat "${r3_state}/systemctl.log")" "[start] [web.service]" "systemd starts web.service not web-ctr.service"
+assert_not_contains_file "${r3_state}/systemctl.log" "web-ctr.service" "must never start container_name.service"
+rpass "command hook argv fidelity + OCI fetch/verify/load + explicit 3rd-arg rclone.conf"
+
+# -----------------------------------------------------------------------------
+# Restore Test 4: custom DB container_name (service_key=db, container=pg-primary)
+# -----------------------------------------------------------------------------
+r4_src_home="${TEST_ROOT}/r4-src-home"
+r4_b_bin="${TEST_ROOT}/r4-b-bin"
+r4_b_state="${TEST_ROOT}/r4-b-state"
+setup_base_home "$r4_src_home"
+create_mocks "$r4_b_bin" "$r4_b_state"
+printf 'DB_PW=secret\n' > "${r4_src_home}/.config/stack/db.env"
+printf '# unit\n' > "${r4_src_home}/.config/containers/systemd/db.container"
+cat > "${r4_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	db	pg-primary	docker.io/library/postgres:17-alpine
+env_file	%h/.config/stack/db.env
+unit	db.container
+db_postgres	main	pg-primary	appu	appdb	DB_PW	10
+EOF
+
+HOME="$r4_src_home" PATH="${r4_b_bin}:${PATH}" MOCK_STATE_DIR="$r4_b_state" "$BACKUP_SCRIPT" >/dev/null
+r4_archive="$(find "${r4_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r4_home="${TEST_ROOT}/r4-home"
+r4_bin="${TEST_ROOT}/r4-bin"
+r4_state="${TEST_ROOT}/r4-state"
+mkdir -p "$r4_home"
+create_restore_mocks "$r4_bin" "$r4_state"
+
+HOME="$r4_home" PATH="${r4_bin}:${PATH}" MOCK_STATE_DIR="$r4_state" \
+  "$RESTORE_SCRIPT" "$r4_archive" "$r1_key" >/dev/null
+
+assert_contains "$(cat "${r4_state}/systemctl.log")" "[start] [db.service]" "starts db.service"
+assert_not_contains_file "${r4_state}/systemctl.log" "pg-primary.service" "never starts pg-primary.service"
+assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec:pg-primary:pg_isready" "pg_isready targets pg-primary"
+assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec-i:pg-primary:sh" "psql restore targets pg-primary"
+assert_not_contains_file "${r4_state}/exec_calls.log" "exec:db:" "must never podman exec db"
+rpass "custom DB container_name maps pg-primary -> db.service"
+
+# -----------------------------------------------------------------------------
+# Restore Test 5: existing Quadlet refuses overwrite without --force, works with
+# -----------------------------------------------------------------------------
+r5_home="${TEST_ROOT}/r5-home"
+r5_bin="${TEST_ROOT}/r5-bin"
+r5_state="${TEST_ROOT}/r5-state"
+mkdir -p "${r5_home}/.config/containers/systemd"
+create_restore_mocks "$r5_bin" "$r5_state"
+printf 'EXISTING=1\n' > "${r5_home}/.config/containers/systemd/caddy.container"
+
+if r5_out="$(HOME="$r5_home" PATH="${r5_bin}:${PATH}" MOCK_STATE_DIR="$r5_state" "$RESTORE_SCRIPT" "$r1_archive" "$r1_key" 2>&1)"; then
+  fail "expected restore to refuse overwriting existing Quadlet without --force"
+fi
+assert_contains "$r5_out" "--force" "overwrite error mentions --force"
+assert_eq "EXISTING=1" "$(cat "${r5_home}/.config/containers/systemd/caddy.container")" "existing Quadlet left untouched"
+
+HOME="$r5_home" PATH="${r5_bin}:${PATH}" MOCK_STATE_DIR="$r5_state" \
+  "$RESTORE_SCRIPT" --force "$r1_archive" "$r1_key" >/dev/null
+assert_contains "$(cat "${r5_home}/.config/containers/systemd/caddy.container")" "# unit caddy.container" "--force overwrites Quadlet"
+rpass "existing Quadlet overwrite refused without --force and allowed with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 6: failing healthcheck prints journalctl hint for failing service
+# -----------------------------------------------------------------------------
+r6_home="${TEST_ROOT}/r6-home"
+r6_bin="${TEST_ROOT}/r6-bin"
+r6_state="${TEST_ROOT}/r6-state"
+mkdir -p "$r6_home"
+create_restore_mocks "$r6_bin" "$r6_state"
+r6_dir="${TEST_ROOT}/r6-extract"
+mkdir -p "$r6_dir"
+tar -xf "$r1_archive" -C "$r6_dir"
+sed -i 's/\t30\tcaddy$/\t1\tcaddy/' "${r6_dir}/files/stack/backup.spec"
+rebuild_checksums "$r6_dir"
+r6_archive="${TEST_ROOT}/r6-hc.tar.age"
+tar -cf "$r6_archive" -C "$r6_dir" .
+
+r6_out="$(HOME="$r6_home" PATH="${r6_bin}:${PATH}" MOCK_STATE_DIR="$r6_state" MOCK_CURL_STATUS=503 MOCK_UNHEALTHY_CONTAINER=caddy "$RESTORE_SCRIPT" "$r6_archive" "$r1_key" 2>&1)"
+assert_contains "$r6_out" "journalctl --user -u caddy.service -n 50 --no-pager" "journalctl hint for failing caddy.service"
+rpass "healthcheck failure warns with journalctl hint for actual service key"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 7: tampered checksum rejected before any $HOME write
+# -----------------------------------------------------------------------------
+n1_dir="${TEST_ROOT}/n1-extract"
+mkdir -p "$n1_dir"
+tar -xf "$r1_archive" -C "$n1_dir"
+printf 'TAMPERED\n' >> "${n1_dir}/files/stack/Caddyfile"
+n1_archive="${TEST_ROOT}/n1-tampered.tar.age"
+tar -cf "$n1_archive" -C "$n1_dir" .
+
+n1_home="${TEST_ROOT}/n1-home"
+n1_bin="${TEST_ROOT}/n1-bin"
+n1_state="${TEST_ROOT}/n1-state"
+mkdir -p "$n1_home"
+create_restore_mocks "$n1_bin" "$n1_state"
+
+if n1_out="$(HOME="$n1_home" PATH="${n1_bin}:${PATH}" MOCK_STATE_DIR="$n1_state" "$RESTORE_SCRIPT" "$n1_archive" "$r1_key" 2>&1)"; then
+  fail "expected tampered checksum archive to fail"
+fi
+assert_contains "$n1_out" "FAILED" "checksum failure reported"
+assert_file_missing "${n1_home}/.config" "tampered archive must not write to ~/.config"
+rpass "tampered checksum rejected before any \$HOME write"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 8: malicious ../escape in outer .tar.age rejected
+# -----------------------------------------------------------------------------
+n2_stage="${TEST_ROOT}/n2-stage"
+mkdir -p "${n2_stage}/sub"
+printf 'evil\n' > "${n2_stage}/evil.txt"
+n2_archive="${TEST_ROOT}/n2-outer-escape.tar.age"
+tar -cf "$n2_archive" -P -C "${n2_stage}/sub" ../evil.txt
+
+n2_home="${TEST_ROOT}/n2-home"
+n2_bin="${TEST_ROOT}/n2-bin"
+n2_state="${TEST_ROOT}/n2-state"
+mkdir -p "$n2_home"
+create_restore_mocks "$n2_bin" "$n2_state"
+
+if n2_out="$(HOME="$n2_home" PATH="${n2_bin}:${PATH}" MOCK_STATE_DIR="$n2_state" "$RESTORE_SCRIPT" "$n2_archive" "$r1_key" 2>&1)"; then
+  fail "expected outer ../escape archive to fail"
+fi
+assert_contains "$n2_out" ".." "outer ../escape error mentions .."
+assert_file_missing "${n2_home}/.config" "outer ../escape must not write to ~/.config"
+rpass "malicious ../escape in outer archive rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 9: malicious ../escape in inner files/paths/000.tar.gz
+# -----------------------------------------------------------------------------
+n3_dir="${TEST_ROOT}/n3-extract"
+n3_stage="${TEST_ROOT}/n3-stage"
+mkdir -p "$n3_dir" "${n3_stage}/sub"
+tar -xf "$r1_archive" -C "$n3_dir"
+printf 'evil\n' > "${n3_stage}/evil.txt"
+tar -czf "${n3_dir}/files/paths/000.tar.gz" -P -C "${n3_stage}/sub" ../evil.txt
+rebuild_checksums "$n3_dir"
+n3_archive="${TEST_ROOT}/n3-inner-escape.tar.age"
+tar -cf "$n3_archive" -C "$n3_dir" .
+
+n3_home="${TEST_ROOT}/n3-home"
+n3_bin="${TEST_ROOT}/n3-bin"
+n3_state="${TEST_ROOT}/n3-state"
+mkdir -p "$n3_home"
+create_restore_mocks "$n3_bin" "$n3_state"
+
+if n3_out="$(HOME="$n3_home" PATH="${n3_bin}:${PATH}" MOCK_STATE_DIR="$n3_state" "$RESTORE_SCRIPT" "$n3_archive" "$r1_key" 2>&1)"; then
+  fail "expected inner ../escape tarball to fail"
+fi
+assert_contains "$n3_out" ".." "inner ../escape error mentions .."
+assert_file_missing "${n3_home}/.config" "inner ../escape must not write to ~/.config"
+rpass "malicious ../escape in inner files/paths/000.tar.gz rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 10: char device node in inner files/paths/000.tar.gz
+# -----------------------------------------------------------------------------
+n4_dir="${TEST_ROOT}/n4-extract"
+mkdir -p "$n4_dir"
+tar -xf "$r1_archive" -C "$n4_dir"
+create_tar_with_char_device "${n4_dir}/files/paths/000.tar.gz" "baddev"
+rebuild_checksums "$n4_dir"
+n4_archive="${TEST_ROOT}/n4-inner-dev.tar.age"
+tar -cf "$n4_archive" -C "$n4_dir" .
+
+n4_home="${TEST_ROOT}/n4-home"
+n4_bin="${TEST_ROOT}/n4-bin"
+n4_state="${TEST_ROOT}/n4-state"
+mkdir -p "$n4_home"
+create_restore_mocks "$n4_bin" "$n4_state"
+
+if n4_out="$(HOME="$n4_home" PATH="${n4_bin}:${PATH}" MOCK_STATE_DIR="$n4_state" "$RESTORE_SCRIPT" "$n4_archive" "$r1_key" 2>&1)"; then
+  fail "expected char device node in inner tarball to fail"
+fi
+assert_contains "$n4_out" "special file" "device node error reported"
+assert_file_missing "${n4_home}/.config" "device node archive must not write to ~/.config"
+rpass "char device node in inner files/paths/000.tar.gz rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 11: unwritable absolute path outside $HOME fails clearly
+# -----------------------------------------------------------------------------
+if (( EUID != 0 )); then
+  n5_ro="${TEST_ROOT}/n5-readonly"
+  mkdir -p "$n5_ro"
+  chmod 555 "$n5_ro"
+  n5_dir="${TEST_ROOT}/n5-extract"
+  mkdir -p "$n5_dir"
+  tar -xf "$r1_archive" -C "$n5_dir"
+  sed -i "s|%h/.config/stack/site|${n5_ro}/site|g" "${n5_dir}/files/stack/backup.spec" "${n5_dir}/meta/paths.tsv"
+  rebuild_checksums "$n5_dir"
+  n5_archive="${TEST_ROOT}/n5-ro-path.tar.age"
+  tar -cf "$n5_archive" -C "$n5_dir" .
+
+  n5_home="${TEST_ROOT}/n5-home"
+  n5_bin="${TEST_ROOT}/n5-bin"
+  n5_state="${TEST_ROOT}/n5-state"
+  mkdir -p "$n5_home"
+  create_restore_mocks "$n5_bin" "$n5_state"
+
+  if n5_out="$(HOME="$n5_home" PATH="${n5_bin}:${PATH}" MOCK_STATE_DIR="$n5_state" "$RESTORE_SCRIPT" "$n5_archive" "$r1_key" 2>&1)"; then
+    chmod 755 "$n5_ro"
+    fail "expected unwritable absolute path outside \$HOME to fail"
+  fi
+  chmod 755 "$n5_ro"
+  assert_contains "$n5_out" "${n5_ro}/site" "unwritable path error mentions exact target path"
+  assert_contains "$n5_out" "not writable" "unwritable path error gives clear hint"
+  assert_file_missing "${n5_home}/.config" "unwritable path must fail before writing ~/.config"
+  rpass "unwritable absolute path outside \$HOME fails clearly"
+else
+  printf 'SKIP: unwritable path test (running as root)\n'
+fi
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 12: db_postgres referencing unmapped container_name
+# -----------------------------------------------------------------------------
+n6_dir="${TEST_ROOT}/n6-extract"
+mkdir -p "$n6_dir"
+tar -xf "$r4_archive" -C "$n6_dir"
+sed -i 's/db_postgres\tmain\tpg-primary/db_postgres\tmain\tghost-pg/' "${n6_dir}/files/stack/backup.spec"
+rebuild_checksums "$n6_dir"
+n6_archive="${TEST_ROOT}/n6-unmapped-pg.tar.age"
+tar -cf "$n6_archive" -C "$n6_dir" .
+
+n6_home="${TEST_ROOT}/n6-home"
+n6_bin="${TEST_ROOT}/n6-bin"
+n6_state="${TEST_ROOT}/n6-state"
+mkdir -p "$n6_home"
+create_restore_mocks "$n6_bin" "$n6_state"
+
+if n6_out="$(HOME="$n6_home" PATH="${n6_bin}:${PATH}" MOCK_STATE_DIR="$n6_state" "$RESTORE_SCRIPT" "$n6_archive" "$r1_key" 2>&1)"; then
+  fail "expected unmapped db_postgres container_name to fail"
+fi
+assert_contains "$n6_out" "ghost-pg" "error names unmapped container"
+assert_contains "$n6_out" "unmapped container_name" "error explains unmapped container_name"
+rpass "db_postgres unmapped container_name rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 13: db_cmd_meta referencing unmapped container_name
+# -----------------------------------------------------------------------------
+n7_dir="${TEST_ROOT}/n7-extract"
+mkdir -p "$n7_dir"
+tar -xf "$r3_archive" -C "$n7_dir"
+sed -i 's/db_cmd_meta\thook\tweb-ctr/db_cmd_meta\thook\tghost-cmd/' "${n7_dir}/files/stack/backup.spec"
+rebuild_checksums "$n7_dir"
+n7_archive="${TEST_ROOT}/n7-unmapped-cmd.tar.age"
+tar -cf "$n7_archive" -C "$n7_dir" .
+
+n7_home="${TEST_ROOT}/n7-home"
+n7_bin="${TEST_ROOT}/n7-bin"
+n7_state="${TEST_ROOT}/n7-state"
+mkdir -p "$n7_home"
+create_restore_mocks "$n7_bin" "$n7_state"
+
+if n7_out="$(HOME="$n7_home" PATH="${n7_bin}:${PATH}" MOCK_STATE_DIR="$n7_state" "$RESTORE_SCRIPT" "$n7_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected unmapped db_cmd_meta container_name to fail"
+fi
+assert_contains "$n7_out" "ghost-cmd" "error names unmapped container"
+assert_contains "$n7_out" "unmapped container_name" "error explains unmapped container_name"
+rpass "db_cmd_meta unmapped container_name rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 14: legacy v0.1.x manifest.txt-only archive
+# -----------------------------------------------------------------------------
+n8_dir="${TEST_ROOT}/n8-extract"
+mkdir -p "$n8_dir"
+printf 'image_key=images/old.oci.tar.age\n' > "${n8_dir}/manifest.txt"
+n8_archive="${TEST_ROOT}/n8-legacy.tar.age"
+tar -cf "$n8_archive" -C "$n8_dir" .
+
+n8_home="${TEST_ROOT}/n8-home"
+n8_bin="${TEST_ROOT}/n8-bin"
+n8_state="${TEST_ROOT}/n8-state"
+mkdir -p "$n8_home"
+create_restore_mocks "$n8_bin" "$n8_state"
+
+if n8_out="$(HOME="$n8_home" PATH="${n8_bin}:${PATH}" MOCK_STATE_DIR="$n8_state" "$RESTORE_SCRIPT" "$n8_archive" "$r1_key" 2>&1)"; then
+  fail "expected legacy v0.1.x archive to fail"
+fi
+assert_contains "$n8_out" "v0.1.10" "legacy error mentions pinned v0.1.10 stack-restore.sh"
+rpass "legacy v0.1.x archive fails with v0.1.10 guidance"
+
+# -----------------------------------------------------------------------------
+# Restore Test 15: db_cmd_dump/db_cmd_restore before db_cmd_meta + env_file chars
+# -----------------------------------------------------------------------------
+r15_src_home="${TEST_ROOT}/r15-src-home"
+r15_b_bin="${TEST_ROOT}/r15-b-bin"
+r15_b_state="${TEST_ROOT}/r15-b-state"
+setup_base_home "$r15_src_home"
+create_mocks "$r15_b_bin" "$r15_b_state"
+printf 'SECRET=ok\n' > "${r15_src_home}/.config/stack/app@prod+1 test.env"
+cat > "${r15_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	reg	reg-c	localhost:5000/team/app:1.2
+env_file	%h/.config/stack/app@prod+1 test.env
+db_cmd_dump	hook	/bin/dump
+db_cmd_restore	hook	/bin/restore
+db_cmd_meta	hook	reg-c	10
+healthcheck	http://127.0.0.1:8080/health	false	200	3	reg
+EOF
+HOME="$r15_src_home" PATH="${r15_b_bin}:${PATH}" MOCK_STATE_DIR="$r15_b_state" "$BACKUP_SCRIPT" >/dev/null
+r15_archive="$(find "${r15_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r15_home="${TEST_ROOT}/r15-home"
+r15_bin="${TEST_ROOT}/r15-bin"
+r15_state="${TEST_ROOT}/r15-state"
+mkdir -p "$r15_home"
+create_restore_mocks "$r15_bin" "$r15_state"
+
+HOME="$r15_home" PATH="${r15_bin}:${PATH}" MOCK_STATE_DIR="$r15_state" \
+  "$RESTORE_SCRIPT" "$r15_archive" "$r1_key" >/dev/null
+assert_file_exists "${r15_home}/.config/stack/app@prod+1 test.env" "env_file with spaces/@/+ restored"
+assert_eq "600" "$(stat -c '%a' "${r15_home}/.config/stack/app@prod+1 test.env")" "special-char env_file mode 0600"
+assert_contains "$(cat "${r15_state}/curl.log")" "[--connect-timeout] [3] [--max-time] [3]" "curl timeouts clamped to timeout_secs"
+rpass "db_cmd ordering, env_file spaces/@/+, and clamped curl timeouts"
+
+# Also confirm t7b_bundle restores cleanly
+r15b_home="${TEST_ROOT}/r15b-home"
+r15b_bin="${TEST_ROOT}/r15b-bin"
+r15b_state="${TEST_ROOT}/r15b-state"
+mkdir -p "$r15b_home"
+create_restore_mocks "$r15b_bin" "$r15b_state"
+HOME="$r15b_home" PATH="${r15b_bin}:${PATH}" MOCK_STATE_DIR="$r15b_state" \
+  "$RESTORE_SCRIPT" "$t7b_bundle" "$r1_key" >/dev/null
+rpass "backup bundle with db_cmd_dump/restore before db_cmd_meta restores cleanly"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 16: load_paths_tsv rejects backslash, leading '-', '..'
+# -----------------------------------------------------------------------------
+for bad_case in 'backslash:files/env/000-bad\\name.env' 'leading_dash:files/env/-bad.env' 'dotdot:files/env/000-a..b.env'; do
+  case_name="${bad_case%%:*}"
+  bad_rel="${bad_case#*:}"
+  n16_dir="${TEST_ROOT}/n16-${case_name}"
+  mkdir -p "${n16_dir}/files/env"
+  tar -xf "$r1_archive" -C "$n16_dir"
+  printf 'X=1\n' > "${n16_dir}/files/env/placeholder.env"
+  printf '%s\tfile\t%%h/.config/stack/x.env\n' "$bad_rel" >> "${n16_dir}/meta/paths.tsv"
+  rebuild_checksums "$n16_dir"
+  n16_archive="${TEST_ROOT}/n16-${case_name}.tar.age"
+  tar -cf "$n16_archive" -C "$n16_dir" .
+
+  n16_home="${TEST_ROOT}/n16-home-${case_name}"
+  n16_bin="${TEST_ROOT}/n16-bin-${case_name}"
+  n16_state="${TEST_ROOT}/n16-state-${case_name}"
+  mkdir -p "$n16_home"
+  create_restore_mocks "$n16_bin" "$n16_state"
+  if HOME="$n16_home" PATH="${n16_bin}:${PATH}" MOCK_STATE_DIR="$n16_state" "$RESTORE_SCRIPT" "$n16_archive" "$r1_key" >/dev/null 2>&1; then
+    fail "expected load_paths_tsv to reject ${case_name}"
+  fi
+done
+rpass "load_paths_tsv rejects backslash, leading '-', and '..' in files/env/*"
+
+# -----------------------------------------------------------------------------
+# Restore Test 17: dir symlink refused without --force, unlinked with --force
+# -----------------------------------------------------------------------------
+r17_home="${TEST_ROOT}/r17-home"
+r17_bin="${TEST_ROOT}/r17-bin"
+r17_state="${TEST_ROOT}/r17-state"
+r17_decoy="${TEST_ROOT}/r17-decoy"
+mkdir -p "${r17_home}/.config/stack" "$r17_decoy"
+printf 'KEEP-ME\n' > "${r17_decoy}/index.html"
+ln -s "$r17_decoy" "${r17_home}/.config/stack/site"
+create_restore_mocks "$r17_bin" "$r17_state"
+
+if r17_out="$(HOME="$r17_home" PATH="${r17_bin}:${PATH}" MOCK_STATE_DIR="$r17_state" "$RESTORE_SCRIPT" "$r1_archive" "$r1_key" 2>&1)"; then
+  fail "expected dir symlink restore to fail without --force"
+fi
+assert_contains "$r17_out" "symlink" "dir symlink refusal mentions symlink"
+assert_eq "KEEP-ME" "$(cat "${r17_decoy}/index.html")" "decoy dir untouched without --force"
+
+HOME="$r17_home" PATH="${r17_bin}:${PATH}" MOCK_STATE_DIR="$r17_state" \
+  "$RESTORE_SCRIPT" --force "$r1_archive" "$r1_key" >/dev/null
+[[ ! -L "${r17_home}/.config/stack/site" && -d "${r17_home}/.config/stack/site" ]] \
+  || fail "expected --force to replace dir symlink with a real directory"
+assert_eq "KEEP-ME" "$(cat "${r17_decoy}/index.html")" "decoy dir untouched after --force"
+assert_contains "$(cat "${r17_home}/.config/stack/site/index.html")" "Hello" "restored index.html written to real dir"
+rpass "dir symlink refused without --force and replaced cleanly with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 18: --force replaces file symlinks without writing through
+# -----------------------------------------------------------------------------
+r18_home="${TEST_ROOT}/r18-home"
+r18_bin="${TEST_ROOT}/r18-bin"
+r18_state="${TEST_ROOT}/r18-state"
+r18_decoy="${TEST_ROOT}/r18-file-decoy"
+mkdir -p \
+  "${r18_home}/.config/containers/systemd" \
+  "${r18_home}/.config/stack" \
+  "${r18_home}/.config/systemd/user" \
+  "${r18_home}/.local/bin"
+printf 'UNTOUCHED\n' > "$r18_decoy"
+ln -s "$r18_decoy" "${r18_home}/.config/containers/systemd/caddy.container"
+ln -s "$r18_decoy" "${r18_home}/.config/stack/Caddyfile"
+ln -s "$r18_decoy" "${r18_home}/.config/systemd/user/stack-backup.service"
+ln -s "$r18_decoy" "${r18_home}/.local/bin/stack-backup.sh"
+create_restore_mocks "$r18_bin" "$r18_state"
+
+HOME="$r18_home" PATH="${r18_bin}:${PATH}" MOCK_STATE_DIR="$r18_state" \
+  "$RESTORE_SCRIPT" --force "$r1_archive" "$r1_key" >/dev/null
+for p in \
+  "${r18_home}/.config/containers/systemd/caddy.container" \
+  "${r18_home}/.config/stack/Caddyfile" \
+  "${r18_home}/.config/systemd/user/stack-backup.service" \
+  "${r18_home}/.local/bin/stack-backup.sh"; do
+  [[ ! -L "$p" && -f "$p" ]] || fail "expected --force to replace symlink with regular file: ${p}"
+done
+assert_eq "UNTOUCHED" "$(cat "$r18_decoy")" "decoy file untouched across all cp --remove-destination sites"
+
+# Also check files/env/* symlink replacement
+r18e_home="${TEST_ROOT}/r18e-home"
+r18e_bin="${TEST_ROOT}/r18e-bin"
+r18e_state="${TEST_ROOT}/r18e-state"
+r18e_decoy="${TEST_ROOT}/r18e-env-decoy"
+mkdir -p "${r18e_home}/.config/stack"
+printf 'UNTOUCHED-ENV\n' > "$r18e_decoy"
+ln -s "$r18e_decoy" "${r18e_home}/.config/stack/db.env"
+create_restore_mocks "$r18e_bin" "$r18e_state"
+HOME="$r18e_home" PATH="${r18e_bin}:${PATH}" MOCK_STATE_DIR="$r18e_state" \
+  "$RESTORE_SCRIPT" --force "$t5_bundle" "$r1_key" >/dev/null
+[[ ! -L "${r18e_home}/.config/stack/db.env" && -f "${r18e_home}/.config/stack/db.env" ]] \
+  || fail "expected --force to replace env_file symlink"
+assert_eq "UNTOUCHED-ENV" "$(cat "$r18e_decoy")" "env decoy file untouched"
+rpass "--force replaces symlinks at all 5 copy sites without writing through"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 19: custom oci_dest overwrite refused without --force
+# -----------------------------------------------------------------------------
+r19_home="${TEST_ROOT}/r19-home"
+r19_bin="${TEST_ROOT}/r19-bin"
+r19_state="${TEST_ROOT}/r19-state"
+mkdir -p "${r19_home}/.config/stack/images"
+printf 'EXISTING-OCI\n' > "${r19_home}/.config/stack/images/web.tar"
+create_restore_mocks "$r19_bin" "$r19_state"
+cp -r "${r3_b_state}/remote/backups" "${r19_state}/remote/"
+
+if r19_out="$(HOME="$r19_home" PATH="${r19_bin}:${PATH}" MOCK_STATE_DIR="$r19_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected existing custom oci_dest to be refused without --force"
+fi
+assert_contains "$r19_out" "web.tar" "oci_dest refusal names target file"
+assert_eq "EXISTING-OCI" "$(cat "${r19_home}/.config/stack/images/web.tar")" "existing oci_dest left untouched"
+rpass "existing custom oci_dest refused without --force"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 20: non-http(s) healthcheck URL rejected
+# -----------------------------------------------------------------------------
+n20_dir="${TEST_ROOT}/n20-extract"
+mkdir -p "$n20_dir"
+tar -xf "$r1_archive" -C "$n20_dir"
+sed -i 's|https://localhost:8443/|file:///etc/passwd|' "${n20_dir}/files/stack/backup.spec"
+rebuild_checksums "$n20_dir"
+n20_archive="${TEST_ROOT}/n20-bad-hc.tar.age"
+tar -cf "$n20_archive" -C "$n20_dir" .
+
+n20_home="${TEST_ROOT}/n20-home"
+n20_bin="${TEST_ROOT}/n20-bin"
+n20_state="${TEST_ROOT}/n20-state"
+mkdir -p "$n20_home"
+create_restore_mocks "$n20_bin" "$n20_state"
+if n20_out="$(HOME="$n20_home" PATH="${n20_bin}:${PATH}" MOCK_STATE_DIR="$n20_state" "$RESTORE_SCRIPT" "$n20_archive" "$r1_key" 2>&1)"; then
+  fail "expected non-http(s) healthcheck url to fail"
+fi
+assert_contains "$n20_out" "healthcheck url" "error mentions healthcheck url"
+rpass "non-http(s) healthcheck URL rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 21: checksums.sha256 missing required entry rejected
+# -----------------------------------------------------------------------------
+n21_dir="${TEST_ROOT}/n21-extract"
+mkdir -p "$n21_dir"
+tar -xf "$r1_archive" -C "$n21_dir"
+grep -vF '  files/stack/backup.spec' "${n21_dir}/meta/checksums.sha256" > "${n21_dir}/meta/checksums.sha256.new"
+mv "${n21_dir}/meta/checksums.sha256.new" "${n21_dir}/meta/checksums.sha256"
+n21_archive="${TEST_ROOT}/n21-missing-csum.tar.age"
+tar -cf "$n21_archive" -C "$n21_dir" .
+
+n21_home="${TEST_ROOT}/n21-home"
+n21_bin="${TEST_ROOT}/n21-bin"
+n21_state="${TEST_ROOT}/n21-state"
+mkdir -p "$n21_home"
+create_restore_mocks "$n21_bin" "$n21_state"
+if n21_out="$(HOME="$n21_home" PATH="${n21_bin}:${PATH}" MOCK_STATE_DIR="$n21_state" "$RESTORE_SCRIPT" "$n21_archive" "$r1_key" 2>&1)"; then
+  fail "expected checksums.sha256 missing required entry to fail"
+fi
+assert_contains "$n21_out" "missing required entry" "error reports missing checksum entry"
+rpass "checksums.sha256 missing required entry rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 22: single-file files/paths/* symlink rejected
+# -----------------------------------------------------------------------------
+n22_dir="${TEST_ROOT}/n22-extract"
+n22_stage="${TEST_ROOT}/n22-stage"
+mkdir -p "$n22_dir" "$n22_stage"
+tar -xf "$r1_archive" -C "$n22_dir"
+ln -s "relative-target" "${n22_stage}/item.txt"
+tar -czf "${n22_dir}/files/paths/000.tar.gz" -C "$n22_stage" "item.txt"
+sed -i 's|\tdir\t|\tfile\t|' "${n22_dir}/meta/paths.tsv"
+sed -i 's|%h/.config/stack/site|%h/.config/stack/item.txt|' "${n22_dir}/meta/paths.tsv"
+rebuild_checksums "$n22_dir"
+n22_archive="${TEST_ROOT}/n22-single-symlink.tar.age"
+tar -cf "$n22_archive" -C "$n22_dir" .
+
+n22_home="${TEST_ROOT}/n22-home"
+n22_bin="${TEST_ROOT}/n22-bin"
+n22_state="${TEST_ROOT}/n22-state"
+mkdir -p "$n22_home"
+create_restore_mocks "$n22_bin" "$n22_state"
+if n22_out="$(HOME="$n22_home" PATH="${n22_bin}:${PATH}" MOCK_STATE_DIR="$n22_state" "$RESTORE_SCRIPT" "$n22_archive" "$r1_key" 2>&1)"; then
+  fail "expected single-file symlink archive to fail"
+fi
+assert_contains "$n22_out" "regular file" "error insists on regular file"
+rpass "single-file files/paths/* symlink rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 23: dropping any covered file from checksums.sha256
+# with altered content is rejected before any $HOME write
+# -----------------------------------------------------------------------------
+for n23_spec in \
+  "env:${t5_bundle}:files/env/000-db.env" \
+  "paths:${r1_archive}:files/paths/000.tar.gz" \
+  "quadlet:${r1_archive}:files/quadlets/caddy.container" \
+  "systemd_user:${r1_archive}:files/systemd-user/stack-backup.service" \
+  "rclone_conf:${r1_archive}:files/stack/rclone.conf"; do
+  n23_name="${n23_spec%%:*}"
+  n23_rest="${n23_spec#*:}"
+  n23_src="${n23_rest%%:*}"
+  n23_rel="${n23_rest#*:}"
+
+  n23_dir="${TEST_ROOT}/n23-${n23_name}"
+  mkdir -p "$n23_dir"
+  tar -xf "$n23_src" -C "$n23_dir"
+  if [[ "$n23_rel" == "files/paths/000.tar.gz" ]]; then
+    n23_tar_stage="${TEST_ROOT}/n23-${n23_name}-stage"
+    mkdir -p "$n23_tar_stage"
+    printf '<h1>Tampered</h1>\n' > "${n23_tar_stage}/index.html"
+    tar -czf "${n23_dir}/${n23_rel}" -C "$n23_tar_stage" .
+  else
+    printf 'TAMPERED\n' >> "${n23_dir}/${n23_rel}"
+  fi
+  grep -vF "  ${n23_rel}" "${n23_dir}/meta/checksums.sha256" > "${n23_dir}/meta/checksums.sha256.new"
+  mv "${n23_dir}/meta/checksums.sha256.new" "${n23_dir}/meta/checksums.sha256"
+  n23_archive="${TEST_ROOT}/n23-${n23_name}.tar.age"
+  tar -cf "$n23_archive" -C "$n23_dir" .
+
+  n23_home="${TEST_ROOT}/n23-home-${n23_name}"
+  n23_bin="${TEST_ROOT}/n23-bin-${n23_name}"
+  n23_state="${TEST_ROOT}/n23-state-${n23_name}"
+  mkdir -p "$n23_home"
+  create_restore_mocks "$n23_bin" "$n23_state"
+  if n23_out="$(HOME="$n23_home" PATH="${n23_bin}:${PATH}" MOCK_STATE_DIR="$n23_state" "$RESTORE_SCRIPT" "$n23_archive" "$r1_key" 2>&1)"; then
+    fail "expected unchecksummed altered ${n23_rel} to fail"
+  fi
+  assert_contains "$n23_out" "checksums.sha256" "error cites checksums.sha256 for ${n23_rel}"
+  assert_contains "$n23_out" "$n23_rel" "error names unchecksummed file ${n23_rel}"
+  assert_file_missing "${n23_home}/.config" "unchecksummed ${n23_rel} must not write to ~/.config"
+done
+rpass "altered unchecksummed files rejected before any \$HOME write"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 24: deleting files/stack/rclone.conf when
+# include_rclone_conf=true is rejected
+# -----------------------------------------------------------------------------
+n24_dir="${TEST_ROOT}/n24-extract"
+mkdir -p "$n24_dir"
+tar -xf "$r1_archive" -C "$n24_dir"
+rm -f -- "${n24_dir}/files/stack/rclone.conf"
+rebuild_checksums "$n24_dir"
+n24_archive="${TEST_ROOT}/n24-missing-rclone.tar.age"
+tar -cf "$n24_archive" -C "$n24_dir" .
+
+n24_home="${TEST_ROOT}/n24-home"
+n24_bin="${TEST_ROOT}/n24-bin"
+n24_state="${TEST_ROOT}/n24-state"
+mkdir -p "$n24_home"
+create_restore_mocks "$n24_bin" "$n24_state"
+if n24_out="$(HOME="$n24_home" PATH="${n24_bin}:${PATH}" MOCK_STATE_DIR="$n24_state" "$RESTORE_SCRIPT" "$n24_archive" "$r1_key" 2>&1)"; then
+  fail "expected missing files/stack/rclone.conf with include_rclone_conf=true to fail"
+fi
+assert_contains "$n24_out" "files/stack/rclone.conf" "error names missing files/stack/rclone.conf"
+assert_file_missing "${n24_home}/.config" "missing rclone.conf must not write to ~/.config"
+rpass "deleted files/stack/rclone.conf rejected when include_rclone_conf=true"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 25: stack-restore.sh rejects backslash paths, 0 timeouts,
+# out-of-range expect_status, and empty db_cmd_* argv in backup.spec
+# -----------------------------------------------------------------------------
+assert_restore_spec_rejected() {
+  local name="$1"
+  local extra_lines="$2"
+  local expected_msg="$3"
+  local n25_dir="${TEST_ROOT}/n25-${name}"
+  mkdir -p "$n25_dir"
+  tar -xf "$r1_archive" -C "$n25_dir"
+  printf '%b' "$extra_lines" >> "${n25_dir}/files/stack/backup.spec"
+  rebuild_checksums "$n25_dir"
+  local n25_archive="${TEST_ROOT}/n25-${name}.tar.age"
+  tar -cf "$n25_archive" -C "$n25_dir" .
+
+  local n25_home="${TEST_ROOT}/n25-home-${name}"
+  local n25_bin="${TEST_ROOT}/n25-bin-${name}"
+  local n25_state="${TEST_ROOT}/n25-state-${name}"
+  mkdir -p "$n25_home"
+  create_restore_mocks "$n25_bin" "$n25_state"
+
+  local n25_out=""
+  if n25_out="$(HOME="$n25_home" PATH="${n25_bin}:${PATH}" MOCK_STATE_DIR="$n25_state" "$RESTORE_SCRIPT" "$n25_archive" "$r1_key" 2>&1)"; then
+    fail "expected restore to reject spec case '${name}'"
+  fi
+  assert_contains "$n25_out" "$expected_msg" "restore spec error for '${name}'"
+  assert_file_missing "${n25_home}/.config" "rejected restore spec '${name}' must not write to ~/.config"
+}
+
+assert_restore_spec_rejected "backslash_path" "path\t%h/.config/stack/a\\\\b\n" "must not contain '\\'"
+assert_restore_spec_rejected "backslash_env" "env_file\t%h/.config/stack/a\\\\b.env\n" "must not contain '\\'"
+assert_restore_spec_rejected "backslash_image_archive" "service\tapp\tapp\tlocalhost/app:1\nimage_local\tapp\tapp\tlocalhost/app:1\tfile\t%h/.config/stack/a\\\\b.tar\n" "must not contain '\\'"
+assert_restore_spec_rejected "pg_zero_timeout" "service\tdb\tdb\tpostgres\ndb_postgres\tmain\tdb\tuser\tdbname\tPOSTGRES_PASSWORD\t0\n" "expected >= 1"
+assert_restore_spec_rejected "cmd_zero_timeout" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t0\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n" "expected >= 1"
+assert_restore_spec_rejected "hc_zero_timeout" "healthcheck\thttps://example.com\tfalse\t200\t0\t-\n" "expected >= 1"
+assert_restore_spec_rejected "hc_status_99" "healthcheck\thttps://example.com\tfalse\t99\t5\t-\n" "expected 100..599"
+assert_restore_spec_rejected "hc_status_600" "healthcheck\thttps://example.com\tfalse\t600\t5\t-\n" "expected 100..599"
+assert_restore_spec_rejected "cmd_empty_dump_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\t\ndb_cmd_restore\thook\ttrue\n" "must not be empty"
+assert_restore_spec_rejected "cmd_empty_restore_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\t\n" "must not be empty"
+assert_restore_spec_rejected "cmd_empty_ready_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\ndb_cmd_ready\thook\t\n" "must not be empty"
+rpass "restore rejects backslash paths, 0 timeouts, out-of-range expect_status, and empty db_cmd_* argv"
+
+# -----------------------------------------------------------------------------
+# Restore Test 26: mode preservation under umask 077 across backup & restore
+# -----------------------------------------------------------------------------
+r26_src_home="${TEST_ROOT}/r26-src-home"
+r26_b_bin="${TEST_ROOT}/r26-b-bin"
+r26_b_state="${TEST_ROOT}/r26-b-state"
+setup_base_home "$r26_src_home"
+create_mocks "$r26_b_bin" "$r26_b_state"
+printf 'APP_SECRET=value\n' > "${r26_src_home}/.config/stack/app.env"
+printf '# unit app.container\n' > "${r26_src_home}/.config/containers/systemd/app.container"
+cat > "${r26_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	app	app	ghcr.io/example/api:1
+stack_file	Caddyfile
+env_file	%h/.config/stack/app.env
+unit	app.container
+EOF
+chmod 644 \
+  "${r26_src_home}/.config/stack/Caddyfile" \
+  "${r26_src_home}/.config/containers/systemd/app.container" \
+  "${r26_src_home}/.config/systemd/user/stack-backup.service" \
+  "${r26_src_home}/.config/systemd/user/stack-backup.timer" \
+  "${r26_src_home}/.config/stack/backup.spec" \
+  "${r26_src_home}/.config/stack/backup.pub" \
+  "${r26_src_home}/.config/stack/backup.env" \
+  "${r26_src_home}/.config/stack/rclone.conf" \
+  "${r26_src_home}/.config/stack/app.env"
+
+HOME="$r26_src_home" PATH="${r26_b_bin}:${PATH}" MOCK_STATE_DIR="$r26_b_state" "$BACKUP_SCRIPT" >/dev/null
+r26_archive="$(find "${r26_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r26_home="${TEST_ROOT}/r26-home"
+r26_bin="${TEST_ROOT}/r26-bin"
+r26_state="${TEST_ROOT}/r26-state"
+mkdir -p "$r26_home"
+create_restore_mocks "$r26_bin" "$r26_state"
+
+HOME="$r26_home" PATH="${r26_bin}:${PATH}" MOCK_STATE_DIR="$r26_state" \
+  "$RESTORE_SCRIPT" "$r26_archive" "$r1_key" >/dev/null
+
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/stack/Caddyfile")" "Caddyfile retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/containers/systemd/app.container")" "Quadlet unit retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/systemd/user/stack-backup.service")" "stack-backup.service retains 0644"
+assert_eq "644" "$(stat -c '%a' "${r26_home}/.config/systemd/user/stack-backup.timer")" "stack-backup.timer retains 0644"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.spec")" "backup.spec enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.pub")" "backup.pub enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/backup.env")" "backup.env enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/rclone.conf")" "rclone.conf enforced 0600"
+assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/app.env")" "env_file enforced 0600"
+assert_eq "700" "$(stat -c '%a' "${r26_home}/.local/bin/stack-backup.sh")" "stack-backup.sh enforced 0700"
+rpass "mode preservation roundtrip under umask 077 (0644 configs/units, 0600 secrets/spec/env, 0700 runner)"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 27: validate_tar_archive rejects unsafe symlink,
+# unsafe hardlink, FIFO, block device, and socket entries (via ustar headers)
+# -----------------------------------------------------------------------------
+assert_inner_tar_rejected() {
+  local name="$1"
+  local entry_name="$2"
+  local typeflag="$3"
+  local link_target="$4"
+  local expected_msg="$5"
+
+  local t_dir="${TEST_ROOT}/n27-${name}"
+  mkdir -p "$t_dir"
+  tar -xf "$r1_archive" -C "$t_dir"
+  create_tar_with_ustar_entry "${t_dir}/files/paths/000.tar.gz" "$entry_name" "$typeflag" "$link_target"
+  rebuild_checksums "$t_dir"
+  local t_archive="${TEST_ROOT}/n27-${name}.tar.age"
+  tar -cf "$t_archive" -C "$t_dir" .
+
+  local t_home="${TEST_ROOT}/n27-home-${name}"
+  local t_bin="${TEST_ROOT}/n27-bin-${name}"
+  local t_state="${TEST_ROOT}/n27-state-${name}"
+  mkdir -p "$t_home"
+  create_restore_mocks "$t_bin" "$t_state"
+
+  local t_out=""
+  if t_out="$(HOME="$t_home" PATH="${t_bin}:${PATH}" MOCK_STATE_DIR="$t_state" "$RESTORE_SCRIPT" "$t_archive" "$r1_key" 2>&1)"; then
+    fail "expected inner tar entry '${name}' to be rejected"
+  fi
+  assert_contains "$t_out" "$expected_msg" "validate_tar_archive error for '${name}'"
+  assert_file_missing "${t_home}/.config" "rejected inner tar '${name}' must not write to ~/.config"
+}
+
+assert_inner_tar_rejected "symlink_abs" "badsym" "2" "/etc/passwd" "Unsafe symlink target"
+assert_inner_tar_rejected "symlink_dotdot" "badsym" "2" "a/../secret" "Unsafe symlink target"
+# Note: GNU tar -tvf (without -P) strips leading '/', '../', and 'a/../' from
+# hardlink targets; embedding ' link to /etc/passwd' exercises the 'h)' guard.
+assert_inner_tar_rejected "hardlink_abs" "badhl" "1" "foo link to /etc/passwd" "Unsafe hardlink target"
+assert_inner_tar_rejected "hardlink_dotdot" "badhl" "1" "foo link to ../secret" "Unsafe hardlink target"
+assert_inner_tar_rejected "fifo" "badfifo" "6" "" "Forbidden special file type 'p'"
+assert_inner_tar_rejected "block_dev" "badblk" "4" "" "Forbidden special file type 'b'"
+assert_inner_tar_rejected "socket" "badsock" "s" "" "Unsupported tar entry type '?'"
+rpass "validate_tar_archive rejects unsafe symlink, unsafe hardlink, FIFO, block device, and socket entries"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 28: missing rclone.conf when include_rclone_conf=false,
+# archive has an oci image, and no 3rd CLI arg is passed
+# -----------------------------------------------------------------------------
+n28_home="${TEST_ROOT}/n28-home"
+n28_bin="${TEST_ROOT}/n28-bin"
+n28_state="${TEST_ROOT}/n28-state"
+mkdir -p "$n28_home"
+create_restore_mocks "$n28_bin" "$n28_state"
+if n28_out="$(HOME="$n28_home" PATH="${n28_bin}:${PATH}" MOCK_STATE_DIR="$n28_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" 2>&1)"; then
+  fail "expected missing rclone.conf with include_rclone_conf=false and OCI image to fail"
+fi
+assert_contains "$n28_out" "Missing rclone config required for OCI image download" "missing rclone.conf error"
+rpass "missing rclone.conf rejected when include_rclone_conf=false and archive has OCI image"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 29: Step 4 OCI SHA-256 mismatch failure
+# -----------------------------------------------------------------------------
+n29_home="${TEST_ROOT}/n29-home"
+n29_bin="${TEST_ROOT}/n29-bin"
+n29_state="${TEST_ROOT}/n29-state"
+mkdir -p "$n29_home"
+create_restore_mocks "$n29_bin" "$n29_state"
+cp -r "${r3_b_state}/remote/backups" "${n29_state}/remote/"
+while IFS= read -r -d '' oci_obj; do
+  printf 'CORRUPTED-OCI-BYTES\n' > "$oci_obj"
+done < <(find "${n29_state}/remote/backups/test-bucket/images" -type f -name '*.oci.tar.age' -print0)
+
+if n29_out="$(HOME="$n29_home" PATH="${n29_bin}:${PATH}" MOCK_STATE_DIR="$n29_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected Step 4 OCI SHA-256 mismatch to fail"
+fi
+assert_contains "$n29_out" "FAILED" "OCI sha256sum mismatch reported"
+if [[ -f "${n29_state}/podman.log" ]]; then
+  assert_not_contains_file "${n29_state}/podman.log" "[load] [-i]" "corrupted OCI image must not be loaded"
+fi
+rpass "Step 4 OCI SHA-256 mismatch rejected before podman load"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 30: format_version and spec_version mismatches
+# -----------------------------------------------------------------------------
+for n30_case in "format_version:99" "spec_version:99"; do
+  n30_field="${n30_case%%:*}"
+  n30_bad="${n30_case#*:}"
+  n30_dir="${TEST_ROOT}/n30-${n30_field}"
+  mkdir -p "$n30_dir"
+  tar -xf "$r1_archive" -C "$n30_dir"
+  sed -i "s/^${n30_field}=.*/${n30_field}=${n30_bad}/" "${n30_dir}/meta/format.txt"
+  n30_archive="${TEST_ROOT}/n30-${n30_field}.tar.age"
+  tar -cf "$n30_archive" -C "$n30_dir" .
+
+  n30_home="${TEST_ROOT}/n30-home-${n30_field}"
+  n30_bin="${TEST_ROOT}/n30-bin-${n30_field}"
+  n30_state="${TEST_ROOT}/n30-state-${n30_field}"
+  mkdir -p "$n30_home"
+  create_restore_mocks "$n30_bin" "$n30_state"
+  if n30_out="$(HOME="$n30_home" PATH="${n30_bin}:${PATH}" MOCK_STATE_DIR="$n30_state" "$RESTORE_SCRIPT" "$n30_archive" "$r1_key" 2>&1)"; then
+    fail "expected meta/format.txt ${n30_field}=${n30_bad} to fail"
+  fi
+  assert_contains "$n30_out" "Unsupported backup ${n30_field}='${n30_bad}'" "format.txt mismatch error for ${n30_field}"
+  assert_file_missing "${n30_home}/.config" "mismatched ${n30_field} must not write to ~/.config"
+done
+rpass "format_version and spec_version mismatches in meta/format.txt rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 31: Postgres and ready_cmd timeout failure paths
+# -----------------------------------------------------------------------------
+n31p_dir="${TEST_ROOT}/n31-pg"
+mkdir -p "$n31p_dir"
+tar -xf "$t5_bundle" -C "$n31p_dir"
+sed -i 's/\(db_postgres\t.*\t\)[0-9][0-9]*$/\11/' "${n31p_dir}/files/stack/backup.spec"
+rebuild_checksums "$n31p_dir"
+n31p_archive="${TEST_ROOT}/n31-pg.tar.age"
+tar -cf "$n31p_archive" -C "$n31p_dir" .
+
+n31p_home="${TEST_ROOT}/n31p-home"
+n31p_bin="${TEST_ROOT}/n31p-bin"
+n31p_state="${TEST_ROOT}/n31p-state"
+mkdir -p "$n31p_home"
+create_restore_mocks "$n31p_bin" "$n31p_state"
+if n31p_out="$(HOME="$n31p_home" PATH="${n31p_bin}:${PATH}" MOCK_STATE_DIR="$n31p_state" MOCK_FAIL_PG_READY=1 "$RESTORE_SCRIPT" "$n31p_archive" "$r1_key" 2>&1)"; then
+  fail "expected Postgres readiness timeout to fail"
+fi
+assert_contains "$n31p_out" "pg_isready: simulated timeout" "postgres timeout output surfaced"
+
+n31c_dir="${TEST_ROOT}/n31-cmd"
+mkdir -p "$n31c_dir"
+tar -xf "$r3_archive" -C "$n31c_dir"
+sed -i 's/\(db_cmd_meta\t.*\t\)[0-9][0-9]*$/\11/' "${n31c_dir}/files/stack/backup.spec"
+rebuild_checksums "$n31c_dir"
+n31c_archive="${TEST_ROOT}/n31-cmd.tar.age"
+tar -cf "$n31c_archive" -C "$n31c_dir" .
+
+n31c_home="${TEST_ROOT}/n31c-home"
+n31c_bin="${TEST_ROOT}/n31c-bin"
+n31c_state="${TEST_ROOT}/n31c-state"
+mkdir -p "$n31c_home"
+create_restore_mocks "$n31c_bin" "$n31c_state"
+cp -r "${r3_b_state}/remote/backups" "${n31c_state}/remote/"
+if n31c_out="$(HOME="$n31c_home" PATH="${n31c_bin}:${PATH}" MOCK_STATE_DIR="$n31c_state" MOCK_FAIL_CMD_READY=1 "$RESTORE_SCRIPT" "$n31c_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected ready_cmd timeout to fail"
+fi
+assert_contains "$n31c_out" "ready_cmd: simulated timeout" "ready_cmd timeout output surfaced"
+rpass "Postgres and ready_cmd timeout failure paths abort cleanly"
+
+# -----------------------------------------------------------------------------
+# Restore Test 32: -v / --verbose mode on stack-restore.sh
+# -----------------------------------------------------------------------------
+for vflag in -v --verbose; do
+  r32_name="${vflag#-}"
+  r32_name="${r32_name#-}"
+  r32_home="${TEST_ROOT}/r32-home-${r32_name}"
+  r32_bin="${TEST_ROOT}/r32-bin-${r32_name}"
+  r32_state="${TEST_ROOT}/r32-state-${r32_name}"
+  mkdir -p "$r32_home"
+  create_restore_mocks "$r32_bin" "$r32_state"
+
+  r32_out="$(HOME="$r32_home" PATH="${r32_bin}:${PATH}" MOCK_STATE_DIR="$r32_state" "$RESTORE_SCRIPT" "$vflag" "$r1_archive" "$r1_key" 2>&1)"
+  assert_contains "$r32_out" "==> [1/7]" "restore ${vflag} prints step 1 header"
+  assert_contains "$r32_out" "==> [7/7]" "restore ${vflag} prints step 7 header"
+  assert_file_missing "${r32_home}/.cache/stack/stack-restore.log" "restore ${vflag} skips log file"
+done
+rpass "-v and --verbose mode stream steps without creating stack-restore.log"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 33: remaining checksums.sha256 omission cases
+# -----------------------------------------------------------------------------
+for n33_spec in \
+  "images_tsv:${r1_archive}:meta/images.tsv" \
+  "paths_tsv:${r1_archive}:meta/paths.tsv" \
+  "backup_pub:${r1_archive}:files/stack/backup.pub" \
+  "backup_env:${r1_archive}:files/stack/backup.env" \
+  "runner:${r1_archive}:bin/stack-backup.sh" \
+  "caddyfile:${r1_archive}:files/stack/Caddyfile" \
+  "volume:${r1_archive}:volumes/caddydata.tar.gz" \
+  "pg_dump:${t5_bundle}:databases/main.sql.gz" \
+  "cmd_dump:${t7b_bundle}:databases/hook.dump.gz"; do
+  n33_name="${n33_spec%%:*}"
+  n33_rest="${n33_spec#*:}"
+  n33_src="${n33_rest%%:*}"
+  n33_rel="${n33_rest#*:}"
+
+  n33_dir="${TEST_ROOT}/n33-${n33_name}"
+  mkdir -p "$n33_dir"
+  tar -xf "$n33_src" -C "$n33_dir"
+  grep -vF "  ${n33_rel}" "${n33_dir}/meta/checksums.sha256" > "${n33_dir}/meta/checksums.sha256.new"
+  mv "${n33_dir}/meta/checksums.sha256.new" "${n33_dir}/meta/checksums.sha256"
+  n33_archive="${TEST_ROOT}/n33-${n33_name}.tar.age"
+  tar -cf "$n33_archive" -C "$n33_dir" .
+
+  n33_home="${TEST_ROOT}/n33-home-${n33_name}"
+  n33_bin="${TEST_ROOT}/n33-bin-${n33_name}"
+  n33_state="${TEST_ROOT}/n33-state-${n33_name}"
+  mkdir -p "$n33_home"
+  create_restore_mocks "$n33_bin" "$n33_state"
+  if n33_out="$(HOME="$n33_home" PATH="${n33_bin}:${PATH}" MOCK_STATE_DIR="$n33_state" "$RESTORE_SCRIPT" "$n33_archive" "$r1_key" 2>&1)"; then
+    fail "expected checksums.sha256 omitting ${n33_rel} to fail"
+  fi
+  assert_contains "$n33_out" "checksums.sha256" "omission error cites checksums.sha256 for ${n33_rel}"
+  assert_contains "$n33_out" "$n33_rel" "omission error names ${n33_rel}"
+  assert_file_missing "${n33_home}/.config" "omitted ${n33_rel} must not write to ~/.config"
+done
+rpass "remaining checksums.sha256 omission cases rejected before any \$HOME write"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 34: default OCI destination writability pre-check
+# -----------------------------------------------------------------------------
+n34_dir="${TEST_ROOT}/n34-extract"
+mkdir -p "$n34_dir"
+tar -xf "$r3_archive" -C "$n34_dir"
+awk -F'\t' 'BEGIN{OFS="\t"} $3=="oci"{$6="-"} {print}' "${n34_dir}/meta/images.tsv" > "${n34_dir}/meta/images.tsv.new"
+mv "${n34_dir}/meta/images.tsv.new" "${n34_dir}/meta/images.tsv"
+rebuild_checksums "$n34_dir"
+n34_archive="${TEST_ROOT}/n34-default-oci.tar.age"
+tar -cf "$n34_archive" -C "$n34_dir" .
+
+n34_home="${TEST_ROOT}/n34-home"
+n34_bin="${TEST_ROOT}/n34-bin"
+n34_state="${TEST_ROOT}/n34-state"
+mkdir -p "${n34_home}/.local/share/stack/images/web.oci.tar"
+create_restore_mocks "$n34_bin" "$n34_state"
+if n34_out="$(HOME="$n34_home" PATH="${n34_bin}:${PATH}" MOCK_STATE_DIR="$n34_state" "$RESTORE_SCRIPT" --force "$n34_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected unwritable/conflicting default OCI destination to fail in Step 3"
+fi
+assert_contains "$n34_out" "OCI image destination (web)" "error names OCI image destination"
+assert_file_missing "${n34_home}/.config" "default OCI writability failure must not write to ~/.config"
+rpass "default OCI destination writability pre-checked before any \$HOME write"
+
+printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
