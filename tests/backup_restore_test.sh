@@ -363,6 +363,17 @@ assert_spec_rejected "dup_container_name" "schema\t1\nremote\tbackups\nservice\t
 assert_spec_rejected "caddy_container_collision" "schema\t1\nremote\tbackups\nservice\tproxy\tcaddy\talpine\ncaddy_image\tdocker.io/library/caddy:2-alpine\n"
 assert_spec_rejected "cmd_missing_restore" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\n"
 assert_spec_rejected "bad_healthcheck_scheme" "schema\t1\nremote\tbackups\nhealthcheck\tfile:///etc/passwd\tfalse\t200\t5\t-\n"
+assert_spec_rejected "backslash_path" "schema\t1\nremote\tbackups\npath\t%h/.config/stack/a\\\\b\n"
+assert_spec_rejected "backslash_env" "schema\t1\nremote\tbackups\nenv_file\t%h/.config/stack/a\\\\b.env\n"
+assert_spec_rejected "backslash_image_archive" "schema\t1\nremote\tbackups\nservice\tapp\tapp\tlocalhost/app:1\nimage_local\tapp\tapp\tlocalhost/app:1\tfile\t%h/.config/stack/a\\\\b.tar\n"
+assert_spec_rejected "pg_zero_timeout" "schema\t1\nremote\tbackups\nservice\tdb\tdb\tpostgres\ndb_postgres\tmain\tdb\tuser\tdbname\tPOSTGRES_PASSWORD\t0\n"
+assert_spec_rejected "cmd_zero_timeout" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t0\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "hc_zero_timeout" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t200\t0\t-\n"
+assert_spec_rejected "hc_status_99" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t99\t5\t-\n"
+assert_spec_rejected "hc_status_600" "schema\t1\nremote\tbackups\nhealthcheck\thttps://example.com\tfalse\t600\t5\t-\n"
+assert_spec_rejected "cmd_empty_dump_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\t\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "cmd_empty_restore_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\t\n"
+assert_spec_rejected "cmd_empty_ready_arg" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\ndb_cmd_ready\thook\t\n"
 pass "invalid specs rejected"
 
 # -----------------------------------------------------------------------------
@@ -1665,5 +1676,48 @@ fi
 assert_contains "$n24_out" "files/stack/rclone.conf" "error names missing files/stack/rclone.conf"
 assert_file_missing "${n24_home}/.config" "missing rclone.conf must not write to ~/.config"
 rpass "deleted files/stack/rclone.conf rejected when include_rclone_conf=true"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 25: stack-restore.sh rejects backslash paths, 0 timeouts,
+# out-of-range expect_status, and empty db_cmd_* argv in backup.spec
+# -----------------------------------------------------------------------------
+assert_restore_spec_rejected() {
+  local name="$1"
+  local extra_lines="$2"
+  local expected_msg="$3"
+  local n25_dir="${TEST_ROOT}/n25-${name}"
+  mkdir -p "$n25_dir"
+  tar -xf "$r1_archive" -C "$n25_dir"
+  printf '%b' "$extra_lines" >> "${n25_dir}/files/stack/backup.spec"
+  rebuild_checksums "$n25_dir"
+  local n25_archive="${TEST_ROOT}/n25-${name}.tar.age"
+  tar -cf "$n25_archive" -C "$n25_dir" .
+
+  local n25_home="${TEST_ROOT}/n25-home-${name}"
+  local n25_bin="${TEST_ROOT}/n25-bin-${name}"
+  local n25_state="${TEST_ROOT}/n25-state-${name}"
+  mkdir -p "$n25_home"
+  create_restore_mocks "$n25_bin" "$n25_state"
+
+  local n25_out=""
+  if n25_out="$(HOME="$n25_home" PATH="${n25_bin}:${PATH}" MOCK_STATE_DIR="$n25_state" "$RESTORE_SCRIPT" "$n25_archive" "$r1_key" 2>&1)"; then
+    fail "expected restore to reject spec case '${name}'"
+  fi
+  assert_contains "$n25_out" "$expected_msg" "restore spec error for '${name}'"
+  assert_file_missing "${n25_home}/.config" "rejected restore spec '${name}' must not write to ~/.config"
+}
+
+assert_restore_spec_rejected "backslash_path" "path\t%h/.config/stack/a\\\\b\n" "must not contain '\\'"
+assert_restore_spec_rejected "backslash_env" "env_file\t%h/.config/stack/a\\\\b.env\n" "must not contain '\\'"
+assert_restore_spec_rejected "backslash_image_archive" "service\tapp\tapp\tlocalhost/app:1\nimage_local\tapp\tapp\tlocalhost/app:1\tfile\t%h/.config/stack/a\\\\b.tar\n" "must not contain '\\'"
+assert_restore_spec_rejected "pg_zero_timeout" "service\tdb\tdb\tpostgres\ndb_postgres\tmain\tdb\tuser\tdbname\tPOSTGRES_PASSWORD\t0\n" "expected >= 1"
+assert_restore_spec_rejected "cmd_zero_timeout" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t0\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n" "expected >= 1"
+assert_restore_spec_rejected "hc_zero_timeout" "healthcheck\thttps://example.com\tfalse\t200\t0\t-\n" "expected >= 1"
+assert_restore_spec_rejected "hc_status_99" "healthcheck\thttps://example.com\tfalse\t99\t5\t-\n" "expected 100..599"
+assert_restore_spec_rejected "hc_status_600" "healthcheck\thttps://example.com\tfalse\t600\t5\t-\n" "expected 100..599"
+assert_restore_spec_rejected "cmd_empty_dump_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\t\ndb_cmd_restore\thook\ttrue\n" "must not be empty"
+assert_restore_spec_rejected "cmd_empty_restore_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\t\n" "must not be empty"
+assert_restore_spec_rejected "cmd_empty_ready_arg" "service\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\ndb_cmd_ready\thook\t\n" "must not be empty"
+rpass "restore rejects backslash paths, 0 timeouts, out-of-range expect_status, and empty db_cmd_* argv"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

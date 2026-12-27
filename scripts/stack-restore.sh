@@ -245,6 +245,29 @@ validate_uint() {
   fi
 }
 
+validate_uint_min() {
+  local field="$1"
+  local val="$2"
+  local min="$3"
+  local ctx="$4"
+  validate_uint "$field" "$val" "$ctx"
+  if (( 10#$val < min )); then
+    die "${ctx}: invalid ${field} (expected >= ${min}): ${val}"
+  fi
+}
+
+validate_uint_range() {
+  local field="$1"
+  local val="$2"
+  local min="$3"
+  local max="$4"
+  local ctx="$5"
+  validate_uint "$field" "$val" "$ctx"
+  if (( 10#$val < min || 10#$val > max )); then
+    die "${ctx}: invalid ${field} (expected ${min}..${max}): ${val}"
+  fi
+}
+
 has_dotdot_segment() {
   local p="$1"
   [[ "/${p}/" == *"/../"* ]]
@@ -256,6 +279,9 @@ validate_path_spec() {
   local ctx="$3"
   if [[ -z "$val" ]]; then
     die "${ctx}: ${field} must not be empty"
+  fi
+  if [[ "$val" == *\\* ]]; then
+    die "${ctx}: ${field} must not contain '\\': ${val}"
   fi
   if [[ "$val" != /* && "$val" != %h/* ]]; then
     die "${ctx}: ${field} must be absolute or start with %h/: ${val}"
@@ -740,7 +766,7 @@ load_backup_spec() {
         validate_id "db_postgres user" "${COLS[3]}" "$ctx"
         validate_id "db_postgres database" "${COLS[4]}" "$ctx"
         validate_env_name "db_postgres password_env" "${COLS[5]}" "$ctx"
-        validate_uint "db_postgres ready_timeout" "${COLS[6]}" "$ctx"
+        validate_uint_min "db_postgres ready_timeout" "${COLS[6]}" 1 "$ctx"
         if [[ -n "${DB_ALL_IDS[${COLS[1]}]+x}" ]]; then
           die "${ctx}: duplicate database id '${COLS[1]}'"
         fi
@@ -756,7 +782,7 @@ load_backup_spec() {
         require_cols "$tag" 4 "$ctx"
         validate_id "db_cmd_meta id" "${COLS[1]}" "$ctx"
         validate_id "db_cmd_meta container" "${COLS[2]}" "$ctx"
-        validate_uint "db_cmd_meta ready_timeout" "${COLS[3]}" "$ctx"
+        validate_uint_min "db_cmd_meta ready_timeout" "${COLS[3]}" 1 "$ctx"
         if [[ -n "${DB_ALL_IDS[${COLS[1]}]+x}" ]]; then
           die "${ctx}: duplicate database id '${COLS[1]}'"
         fi
@@ -769,6 +795,7 @@ load_backup_spec() {
       db_cmd_dump)
         require_cols "$tag" 3 "$ctx"
         validate_id "db_cmd_dump id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_dump arg" "${COLS[2]}" "$ctx"
         DB_CMD_REF_IDS+=("${COLS[1]}")
         DB_CMD_REF_LINES+=("$lineno")
         DB_CMD_DUMP_COUNT["${COLS[1]}"]=$(( ${DB_CMD_DUMP_COUNT["${COLS[1]}"]:-0} + 1 ))
@@ -776,6 +803,7 @@ load_backup_spec() {
       db_cmd_restore)
         require_cols "$tag" 3 "$ctx"
         validate_id "db_cmd_restore id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_restore arg" "${COLS[2]}" "$ctx"
         DB_CMD_RESTORE_IDS+=("${COLS[1]}")
         DB_CMD_RESTORE_ARGS+=("${COLS[2]}")
         DB_CMD_REF_IDS+=("${COLS[1]}")
@@ -785,6 +813,7 @@ load_backup_spec() {
       db_cmd_ready)
         require_cols "$tag" 3 "$ctx"
         validate_id "db_cmd_ready id" "${COLS[1]}" "$ctx"
+        validate_non_empty "db_cmd_ready arg" "${COLS[2]}" "$ctx"
         DB_CMD_READY_IDS+=("${COLS[1]}")
         DB_CMD_READY_ARGS+=("${COLS[2]}")
         DB_CMD_REF_IDS+=("${COLS[1]}")
@@ -800,8 +829,8 @@ load_backup_spec() {
           die "${ctx}: healthcheck url must not contain whitespace or control characters"
         fi
         validate_bool "healthcheck insecure" "${COLS[2]}" "$ctx"
-        validate_uint "healthcheck expect_status" "${COLS[3]}" "$ctx"
-        validate_uint "healthcheck timeout_secs" "${COLS[4]}" "$ctx"
+        validate_uint_range "healthcheck expect_status" "${COLS[3]}" 100 599 "$ctx"
+        validate_uint_min "healthcheck timeout_secs" "${COLS[4]}" 1 "$ctx"
         if [[ "${COLS[5]}" != "-" ]]; then
           validate_id "healthcheck service" "${COLS[5]}" "$ctx"
         fi

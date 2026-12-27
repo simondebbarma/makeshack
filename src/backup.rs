@@ -259,6 +259,9 @@ fn validate_env_var_name(field: &str, value: &str) -> Result<(), String> {
 
 fn validate_backup_path(field: &str, value: &str) -> Result<(), String> {
     validate_spec_non_empty(field, value)?;
+    if value.contains('\\') {
+        return Err(format!("{field} '{value}': must not contain '\\'"));
+    }
     let prefix_ok = value.starts_with('/')
         || value
             .strip_prefix("%h/")
@@ -309,12 +312,24 @@ fn validate_cmd_argv(field: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_path_for_match(path: &str) -> &str {
-    if path == "/" {
-        "/"
-    } else {
-        path.trim_end_matches('/')
+fn normalize_path_for_match(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
     }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
 }
 
 fn resolve_postgres_field(
@@ -371,7 +386,25 @@ pub(crate) fn lower_backup(
     for path in &cfg.paths {
         validate_backup_path("[backup].paths", path)?;
         let norm = normalize_path_for_match(path);
-        if explicit_path_norms.insert(norm.to_string()) {
+        match norm.as_str() {
+            "%h/.config/stack" => {
+                return Err(format!(
+                    "[backup].paths '{path}': must not include %h/.config/stack (duplicates files/stack/*; list specific subdirectories instead)"
+                ));
+            }
+            "%h/.config" | "%h" => {
+                return Err(format!(
+                    "[backup].paths '{path}': must not include {norm} (sweeps $HOME and duplicates files/stack/*)"
+                ));
+            }
+            "/" => {
+                return Err(format!(
+                    "[backup].paths '{path}': must not include '/' (sweeps the entire root filesystem)"
+                ));
+            }
+            _ => {}
+        }
+        if explicit_path_norms.insert(norm) {
             explicit_paths.insert(path.clone());
         }
     }
@@ -379,7 +412,7 @@ pub(crate) fn lower_backup(
     let mut excluded_path_norms: BTreeSet<String> = BTreeSet::new();
     for path in &cfg.exclude_paths {
         validate_backup_path("[backup].exclude_paths", path)?;
-        excluded_path_norms.insert(normalize_path_for_match(path).to_string());
+        excluded_path_norms.insert(normalize_path_for_match(path));
     }
 
     let mut notes = Vec::new();
@@ -630,15 +663,21 @@ pub(crate) fn lower_backup(
         }
         validate_spec_non_empty(&format!("{owner}.volumes"), src)?;
         let norm = normalize_path_for_match(src);
-        if norm == "%h/.config/stack/Caddyfile" || excluded_path_norms.contains(norm) {
+        if excluded_path_norms.contains(&norm) || norm == "%h/.config/stack/Caddyfile" {
             return Ok(());
         }
-        if src.starts_with("%h/.config/stack/") {
+        if norm == "%h/.config/stack" {
+            warnings.push(format!(
+                "bind mount '{src}' ({owner}) targets %h/.config/stack — skipping auto-discovery (files/stack/* are already backed up separately; add '%h/.config/stack' to [backup].exclude_paths to suppress this warning)"
+            ));
+            return Ok(());
+        }
+        if norm.starts_with("%h/.config/stack/") {
             validate_backup_path(&format!("{owner}.volumes"), src)?;
-            if included_path_norms.insert(norm.to_string()) {
+            if included_path_norms.insert(norm) {
                 paths_set.insert(src.to_string());
             }
-        } else if !explicit_path_norms.contains(norm) {
+        } else if !explicit_path_norms.contains(&norm) {
             warnings.push(format!(
                 "external bind mount '{src}' ({owner}) is not under %h/.config/stack/ — add it to [backup].paths or [backup].exclude_paths"
             ));
@@ -1486,14 +1525,146 @@ schema_version = "0.2.0"
 
 [services.app]
 image = "alpine"
-volumes = ["%h/.config/stack/site/:/srv/static:ro"]
+volumes = [
+  "%h/.config/stack/site/:/srv/static:ro",
+  "%h/.config/stack//site:/srv/static2:ro",
+  "%h/.config/stack//extra:/srv/extra:ro",
+  "%h/.config/stack/extra/:/srv/extra2:ro",
+]
 
 [backup]
-paths = ["%h/.config/stack/site", "%h/.config/stack/site/"]
+paths = ["%h/.config/stack/site", "%h/.config/stack/site/", "%h/.config/stack//site"]
 "#;
         let ir = parse_stack(raw).unwrap();
         let b = ir.backup.as_ref().unwrap();
-        assert_eq!(b.paths, vec!["%h/.config/stack/site".to_string()]);
+        assert_eq!(
+            b.paths,
+            vec![
+                "%h/.config/stack//extra".to_string(),
+                "%h/.config/stack/site".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_stack_root_and_ancestors_in_backup_paths() {
+        for bad_path in [
+            "%h/.config/stack",
+            "%h/.config/stack/",
+            "%h/.config/stack//",
+            "%h/.config",
+            "%h/.config/",
+            "%h//",
+            "/",
+            "//",
+        ] {
+            let raw = format!(
+                r#"
+schema_version = "0.2.0"
+
+[backup]
+include_rclone_conf = true
+paths = ["{bad_path}"]
+"#
+            );
+            let err = parse_stack(&raw).unwrap_err();
+            assert!(
+                err.contains("[backup].paths"),
+                "expected [backup].paths error for {bad_path}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn warns_on_stack_root_and_ancestor_mounts_without_failing() {
+        let raw = r#"
+schema_version = "0.2.0"
+
+[services.app]
+image = "alpine"
+volumes = [
+  "%h/.config/stack:/stack:ro",
+  "%h/.config/stack/:/stack2:ro",
+  "%h/.config:/cfg:ro",
+  "%h/.config/stack//Caddyfile:/etc/caddy/Caddyfile:ro",
+]
+
+[backup]
+"#;
+        let ir = parse_stack(raw).unwrap();
+        let b = ir.backup.as_ref().unwrap();
+        assert!(
+            b.paths.is_empty(),
+            "stack root, ancestor, and Caddyfile must not be auto-discovered: {:?}",
+            b.paths
+        );
+        assert_eq!(b.warnings.len(), 3, "unexpected warnings: {:?}", b.warnings);
+        assert!(
+            b.warnings
+                .iter()
+                .filter(|w| w.contains("skipping auto-discovery") && w.contains("%h/.config/stack"))
+                .count()
+                == 2
+        );
+        assert!(b
+            .warnings
+            .iter()
+            .any(|w| w.contains("external bind mount '%h/.config'")));
+
+        let suppressed = r#"
+schema_version = "0.2.0"
+
+[services.app]
+image = "alpine"
+volumes = [
+  "%h/.config/stack:/stack:ro",
+  "%h/.config/stack/:/stack2:ro",
+  "%h/.config:/cfg:ro",
+]
+
+[backup]
+exclude_paths = ["%h/.config/stack", "%h/.config"]
+"#;
+        let ir_sup = parse_stack(suppressed).unwrap();
+        let b_sup = ir_sup.backup.as_ref().unwrap();
+        assert!(b_sup.paths.is_empty());
+        assert!(
+            b_sup.warnings.is_empty(),
+            "expected exclude_paths to suppress warnings, got: {:?}",
+            b_sup.warnings
+        );
+    }
+
+    #[test]
+    fn rejects_backslash_in_backup_paths() {
+        for (label, raw) in [
+            (
+                "paths",
+                "schema_version = \"0.2.0\"\n[backup]\npaths = [\"%h/.config/stack/a\\\\b\"]\n",
+            ),
+            (
+                "exclude_paths",
+                "schema_version = \"0.2.0\"\n[backup]\nexclude_paths = [\"/srv/a\\\\b\"]\n",
+            ),
+            (
+                "env_files",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"alpine\"\nenv_files = [\"%h/.config/stack/a\\\\b.env\"]\n[backup]\n",
+            ),
+            (
+                "image archive",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"localhost/app:1\"\n[backup.images.app]\nservice = \"app\"\nstrategy = \"file\"\narchive = \"%h/.config/stack/a\\\\b.tar\"\n",
+            ),
+            (
+                "auto-discovered bind mount",
+                "schema_version = \"0.2.0\"\n[services.app]\nimage = \"alpine\"\nvolumes = [\"%h/.config/stack/a\\\\b:/data\"]\n[backup]\n",
+            ),
+        ] {
+            let err = parse_stack(raw).unwrap_err();
+            assert!(
+                err.contains('\\'),
+                "expected backslash rejection error for {label}, got: {err}"
+            );
+        }
     }
 
     #[cfg(unix)]
