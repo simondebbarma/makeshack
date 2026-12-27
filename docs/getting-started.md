@@ -42,7 +42,7 @@ What `setup-host.sh` does:
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Or pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.1.11/scripts/install.sh | MAKESHACK_VERSION=v0.1.11 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.2.0/scripts/install.sh | MAKESHACK_VERSION=v0.2.0 bash
 ```
 
 If `~/.local/bin` isn't on your `PATH`, add it as printed at the end of the script.
