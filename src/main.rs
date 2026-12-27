@@ -49,9 +49,9 @@ commands:
   check    Check host prerequisites and backup readiness
   init     Scaffold makeshack.toml (and welcome page for static-site)
   status   Show status of configured containers
-  apply    Render Quadlets and Caddyfile from makeshack.toml
+  apply    Render Quadlets, Caddyfile, and backup units/spec from makeshack.toml
   eject    Remove `# managed-by: makeshack` headers with no restarts
-  backup   Trigger stack-backup.service
+  backup   Trigger stack-backup.service (or ~/.local/bin/stack-backup.sh if not installed)
 
 options:
   -h, --help     Print help
@@ -98,9 +98,9 @@ options:
       --config <path>            Path to makeshack.toml (default: makeshack.toml)
       --systemd-dir <path>       Output directory for Quadlet units (requires --stack-dir; disables reload)
       --stack-dir <path>         Output directory for stack config files (requires --systemd-dir)
-      --user-systemd-dir <path>  Output directory for backup user units (requires --systemd-dir and --stack-dir; disables reload)
+      --user-systemd-dir <path>  Output directory for backup user units (requires --systemd-dir and --stack-dir; required with [backup]; disables reload)
       --dry-run                  Show planned changes without writing files
-      --force                    Overwrite unmanaged files
+      --force                    Overwrite unmanaged files or symlinks
       --no-reload                Do not run systemctl --user daemon-reload
   -h, --help                     Print help";
 

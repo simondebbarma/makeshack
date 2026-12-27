@@ -17,7 +17,7 @@ curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 less setup-host.sh
-bash setup-host.sh                    # Add --set-low-ports to allow rootless :80/:443
+bash setup-host.sh                    # Add --set-low-ports for :80/:443 or --fix-pasta-apparmor on Ubuntu 26.04.1
 ```
 
 To inspect host readiness without installing packages or changing `sysctl`:
@@ -30,6 +30,7 @@ What `setup-host.sh` does:
 - Installs `podman`, `passt`, `uidmap`, `age`, and `rclone` (via `apt-get`; warns on other distros)
 - Enables systemd user lingering (`loginctl enable-linger`)
 - Optionally writes `/etc/sysctl.d/99-makeshack-ports.conf` with `net.ipv4.ip_unprivileged_port_start=80` when `--set-low-ports` is passed
+- Optionally adds `signal (receive) peer=podman,` to `/etc/apparmor.d/usr.bin.pasta` and reloads it (with brace-depth checks and rollback on `apparmor_parser` failure) when `--fix-pasta-apparmor` is passed
 - Checks that installed `podman` is `>= 5.4.0`
 
 ## 2. Install `makeshack`
@@ -100,7 +101,7 @@ curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 less setup-backup.sh
-bash setup-backup.sh
+bash setup-backup.sh                  # Add --version <tag> to pin remote stack-backup.sh
 ```
 
 See [Backups and Restore](backups-and-restore.md) for `age` key handling, R2/B2 quirks, `v0.1.10` → `v0.2.0` migration, and archive layout.

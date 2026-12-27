@@ -46,6 +46,8 @@ sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta
 
 4. Re-run `makeshack check` to verify `podman unshare --rootless-netns true` passes.
 
+Alternatively, `scripts/setup-host.sh --fix-pasta-apparmor` applies this edit automatically with brace-depth validation and restores the original profile if `apparmor_parser -r` fails. (It cannot be combined with `--check-only`.)
+
 This fix survives reboots, but a future `passt` package upgrade can overwrite `/etc/apparmor.d/usr.bin.pasta`—re-run `makeshack check` after upgrades.
 
 If `podman unshare --rootless-netns true` fails with a different error, adjust or install the AppArmor userns profile for your host before expecting containers to start.
@@ -91,7 +93,7 @@ Note that the generated `caddy.container` always mounts `%h/.config/stack/Caddyf
 - `makeshack eject` only strips the header from regular managed files. It skips symlinks, temp files, and unmanaged files (such as `.env` secrets), and never restarts containers.
 
 ### `makeshack check` warns on backups, never fails
-Missing `backup.pub`, `rclone.conf`, `backup.env`, or an inactive `stack-backup.timer` emit `WARN` rather than `FAIL`, so fresh hosts without backups configured still pass core runtime checks.
+Missing `backup.pub`, `rclone.conf`, `backup.env`, a missing/mismatched/symlinked `stack-backup.sh` (`--spec-version`, refusing to execute symlinks or non-regular files), a malformed/symlinked `backup.spec` (when present), or an inactive `stack-backup.timer` emit `WARN` rather than `FAIL`, so fresh hosts without backups configured still pass core runtime checks.
 
 ### `makeshack apply` rejects `services.caddy` with top-level `[caddy]`
 Both target `caddy.container`, so defining `[services.caddy]` (or `container_name = "caddy"`) alongside top-level `[caddy]` is rejected as an error.

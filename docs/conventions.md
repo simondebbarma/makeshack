@@ -33,18 +33,18 @@ Scripts that touch `sudo`, secrets, or systemd units (`setup-host.sh`, `setup-ba
 
 ## Safety and file ownership
 
-- **Managed header:** `makeshack apply` prefixes generated units and `Caddyfile` with `# managed-by: makeshack` and refuses to overwrite unmanaged files or symlinks without `--force`. By contrast, `makeshack init` creates **user-owned** files (`makeshack.toml`, `index.html`) without `# managed-by: makeshack`.
+- **Managed header:** `makeshack apply` prefixes generated units, `Caddyfile`, `backup.spec` (`0600`), and `stack-backup.{service,timer}` with `# managed-by: makeshack` and refuses to overwrite unmanaged files or symlinks without `--force`. By contrast, `makeshack init` creates **user-owned** files (`makeshack.toml`, `index.html`) without `# managed-by: makeshack`.
 - **Atomic writes:** generated files (and `eject` updates) write to a sibling temp file and rename into place.
-- **No auto-deletion:** stale managed units emit warnings instead of being deleted.
+- **No auto-deletion:** stale managed units and stale managed backup files emit warnings instead of being deleted.
 - **No secrets in git or logs:** never commit real keys, `.env` files, or unredacted `podman inspect` output. Interactive secret prompts use `read -r -s` and `umask 077` (`0600` files).
 - **Quiet-by-default UX:** interactive TTYs show concise status lines with ANSI color and Unicode symbols (`✓` / `!` / `✗`). Non-TTY output, `NO_COLOR`, and `TERM=dumb` fall back to plain ASCII with no ANSI escapes or `\r` overwrites. Helper scripts capture detailed step output under `~/.cache/stack/*.log` (`0600`, never `~/.cache/makeshack/`), dump the tail on failure, and support `-v` / `--verbose` (`MAKESHACK_VERBOSE=1`).
 
 ## Determinism and fixtures
 
 - Keyed tables (`networks`, `volumes`, `services`, inline `env`) use `BTreeMap` so output matches byte-for-byte across runs and architectures.
-- Expected Quadlet, `Caddyfile`, and TOML outputs live under `tests/fixtures/` (`demo`, `generalized`, `static_site`, and redacted `podman_inspect_5x.json`).
+- Expected Quadlet, `Caddyfile`, backup, and TOML outputs live under `tests/fixtures/` (`demo`, `generalized`, `static_site`, `backup_static_site`, `backup_app_db`, `backup_multi_app`, and redacted `podman_inspect_5x.json`).
 - Define fixture changes before changing `src/`, and treat `tests/fixtures/demo/` parity as a hard regression check.
-- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and `shellcheck scripts/*.sh`.
+- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `shellcheck scripts/*.sh`, `bash tests/backup_restore_test.sh`, and `bash tests/setup_backup_test.sh`.
 
 ## Documentation habits
 
