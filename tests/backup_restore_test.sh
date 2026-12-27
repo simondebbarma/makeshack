@@ -263,6 +263,10 @@ shift
 case "$cmd" in
   lsf)
     # rclone lsf --files-only --include <name> <remote:bucket/images/>
+    if [[ -n "${MOCK_RCLONE_LSF_EXIT:-}" ]]; then
+      printf 'simulated rclone lsf error (%s)\n' "$MOCK_RCLONE_LSF_EXIT" >&2
+      exit "$MOCK_RCLONE_LSF_EXIT"
+    fi
     if [[ "${1:-}" != "--files-only" || "${2:-}" != "--include" ]]; then
       printf 'unexpected rclone lsf args: %s\n' "$*" >&2
       exit 2
@@ -638,6 +642,51 @@ fi
 assert_contains "$t8_out" "simulated volume export failure" "failure tail dumped to stderr"
 pass "failure dumps stack-backup.log tail"
 
+# -----------------------------------------------------------------------------
+# Test 9: Non-0/non-3 rclone lsf failure aborts stack-backup.sh
+# -----------------------------------------------------------------------------
+t9_home="${TEST_ROOT}/t9-home"
+t9_bin="${TEST_ROOT}/t9-bin"
+t9_state="${TEST_ROOT}/t9-state"
+setup_base_home "$t9_home"
+create_mocks "$t9_bin" "$t9_state"
+cat > "${t9_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	blog	blog	localhost/blog:local
+image_local	blog	blog	localhost/blog:local	save	-
+EOF
+
+if t9_out="$(HOME="$t9_home" PATH="${t9_bin}:${PATH}" MOCK_STATE_DIR="$t9_state" MOCK_RCLONE_LSF_EXIT=5 "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected failure when rclone lsf exits 5"
+fi
+assert_contains "$t9_out" "rclone lsf failed (exit 5)" "non-0/non-3 lsf exit reported"
+pass "non-0/non-3 rclone lsf failure aborts backup"
+
+# -----------------------------------------------------------------------------
+# Test 10: -v / --verbose mode on stack-backup.sh streams steps without log file
+# -----------------------------------------------------------------------------
+for vflag in -v --verbose; do
+  t10_name="${vflag#-}"
+  t10_name="${t10_name#-}"
+  t10_home="${TEST_ROOT}/t10-home-${t10_name}"
+  t10_bin="${TEST_ROOT}/t10-bin-${t10_name}"
+  t10_state="${TEST_ROOT}/t10-state-${t10_name}"
+  setup_base_home "$t10_home"
+  create_mocks "$t10_bin" "$t10_state"
+  cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t10_home}/.config/stack/backup.spec"
+  mkdir -p "${t10_home}/.config/stack/site"
+  printf '<h1>Hello</h1>\n' > "${t10_home}/.config/stack/site/index.html"
+
+  t10_out="$(HOME="$t10_home" PATH="${t10_bin}:${PATH}" MOCK_STATE_DIR="$t10_state" "$BACKUP_SCRIPT" "$vflag" 2>&1)"
+  assert_contains "$t10_out" "==> [1/4]" "backup ${vflag} prints step 1 header"
+  assert_contains "$t10_out" "==> [4/4]" "backup ${vflag} prints step 4 header"
+  assert_file_missing "${t10_home}/.cache/stack/stack-backup.log" "backup ${vflag} skips log file"
+done
+pass "-v and --verbose mode stream steps without creating stack-backup.log"
+
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
 # =============================================================================
@@ -757,6 +806,14 @@ case "${1:-}" in
         printf '%s\0' "$arg"
       done > "${state}/last_exec_argv.nul"
       printf 'exec:%s:%s\n' "$ctr" "${3:-}" >> "${state}/exec_calls.log"
+      if [[ "${MOCK_FAIL_PG_READY:-0}" == "1" && "${3:-}" == "pg_isready" ]]; then
+        printf 'pg_isready: simulated timeout\n' >&2
+        exit 1
+      fi
+      if [[ "${MOCK_FAIL_CMD_READY:-0}" == "1" && "${3:-}" == "/bin/check" ]]; then
+        printf 'ready_cmd: simulated timeout\n' >&2
+        exit 1
+      fi
     fi
     ;;
   *)
@@ -899,13 +956,14 @@ rebuild_checksums() {
   ) > "${dir}/meta/checksums.sha256"
 }
 
-# Create a minimal valid tar containing a single char device entry (no root needed)
-create_tar_with_char_device() {
+# Create a minimal valid ustar tar.gz containing a single synthetic entry (no root needed)
+create_tar_with_ustar_entry() {
   local out_gz="$1"
-  local dev_name="$2"
+  local entry_name="$2"
+  local typeflag="$3"
+  local link_target="${4:-}"
   local out_tar="${out_gz%.gz}"
-  awk -v name="$dev_name" 'BEGIN {
-    # Build 512-byte ustar header with typeflag "3" (char device)
+  awk -v name="$entry_name" -v tf="$typeflag" -v link="$link_target" 'BEGIN {
     for (i = 0; i < 512; i++) b[i] = 0
     for (i = 0; i < length(name); i++) b[i] = ord_byte(substr(name, i + 1, 1))
     put_str(100, "0000600")
@@ -914,11 +972,14 @@ create_tar_with_char_device() {
     put_str(124, "00000000000")
     put_str(136, "00000000000")
     for (i = 148; i < 156; i++) b[i] = 32
-    b[156] = 51 # ASCII "3" = char device
+    b[156] = ord_byte(tf)
+    for (i = 0; i < length(link); i++) b[157 + i] = ord_byte(substr(link, i + 1, 1))
     put_str(257, "ustar")
     put_str(263, "00")
-    put_str(329, "0000001")
-    put_str(337, "0000003")
+    if (tf == "3" || tf == "4") {
+      put_str(329, "0000001")
+      put_str(337, "0000003")
+    }
     sum = 0
     for (i = 0; i < 512; i++) sum += b[i]
     csum = sprintf("%06o", sum)
@@ -938,6 +999,11 @@ create_tar_with_char_device() {
     return 0
   }' > "$out_tar"
   gzip -f "$out_tar"
+}
+
+# Create a minimal valid tar containing a single char device entry (no root needed)
+create_tar_with_char_device() {
+  create_tar_with_ustar_entry "$1" "$2" "3"
 }
 
 # Helper to find line number of first occurrence of pattern in file
@@ -1774,5 +1840,212 @@ assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/rclone.conf")" "rclon
 assert_eq "600" "$(stat -c '%a' "${r26_home}/.config/stack/app.env")" "env_file enforced 0600"
 assert_eq "700" "$(stat -c '%a' "${r26_home}/.local/bin/stack-backup.sh")" "stack-backup.sh enforced 0700"
 rpass "mode preservation roundtrip under umask 077 (0644 configs/units, 0600 secrets/spec/env, 0700 runner)"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 27: validate_tar_archive rejects unsafe symlink,
+# unsafe hardlink, FIFO, block device, and socket entries (via ustar headers)
+# -----------------------------------------------------------------------------
+assert_inner_tar_rejected() {
+  local name="$1"
+  local entry_name="$2"
+  local typeflag="$3"
+  local link_target="$4"
+  local expected_msg="$5"
+
+  local t_dir="${TEST_ROOT}/n27-${name}"
+  mkdir -p "$t_dir"
+  tar -xf "$r1_archive" -C "$t_dir"
+  create_tar_with_ustar_entry "${t_dir}/files/paths/000.tar.gz" "$entry_name" "$typeflag" "$link_target"
+  rebuild_checksums "$t_dir"
+  local t_archive="${TEST_ROOT}/n27-${name}.tar.age"
+  tar -cf "$t_archive" -C "$t_dir" .
+
+  local t_home="${TEST_ROOT}/n27-home-${name}"
+  local t_bin="${TEST_ROOT}/n27-bin-${name}"
+  local t_state="${TEST_ROOT}/n27-state-${name}"
+  mkdir -p "$t_home"
+  create_restore_mocks "$t_bin" "$t_state"
+
+  local t_out=""
+  if t_out="$(HOME="$t_home" PATH="${t_bin}:${PATH}" MOCK_STATE_DIR="$t_state" "$RESTORE_SCRIPT" "$t_archive" "$r1_key" 2>&1)"; then
+    fail "expected inner tar entry '${name}' to be rejected"
+  fi
+  assert_contains "$t_out" "$expected_msg" "validate_tar_archive error for '${name}'"
+  assert_file_missing "${t_home}/.config" "rejected inner tar '${name}' must not write to ~/.config"
+}
+
+assert_inner_tar_rejected "symlink_abs" "badsym" "2" "/etc/passwd" "Unsafe symlink target"
+assert_inner_tar_rejected "symlink_dotdot" "badsym" "2" "a/../secret" "Unsafe symlink target"
+# Note: GNU tar -tvf (without -P) strips leading '/', '../', and 'a/../' from
+# hardlink targets; embedding ' link to /etc/passwd' exercises the 'h)' guard.
+assert_inner_tar_rejected "hardlink_abs" "badhl" "1" "foo link to /etc/passwd" "Unsafe hardlink target"
+assert_inner_tar_rejected "hardlink_dotdot" "badhl" "1" "foo link to ../secret" "Unsafe hardlink target"
+assert_inner_tar_rejected "fifo" "badfifo" "6" "" "Forbidden special file type 'p'"
+assert_inner_tar_rejected "block_dev" "badblk" "4" "" "Forbidden special file type 'b'"
+assert_inner_tar_rejected "socket" "badsock" "s" "" "Unsupported tar entry type '?'"
+rpass "validate_tar_archive rejects unsafe symlink, unsafe hardlink, FIFO, block device, and socket entries"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 28: missing rclone.conf when include_rclone_conf=false,
+# archive has an oci image, and no 3rd CLI arg is passed
+# -----------------------------------------------------------------------------
+n28_home="${TEST_ROOT}/n28-home"
+n28_bin="${TEST_ROOT}/n28-bin"
+n28_state="${TEST_ROOT}/n28-state"
+mkdir -p "$n28_home"
+create_restore_mocks "$n28_bin" "$n28_state"
+if n28_out="$(HOME="$n28_home" PATH="${n28_bin}:${PATH}" MOCK_STATE_DIR="$n28_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" 2>&1)"; then
+  fail "expected missing rclone.conf with include_rclone_conf=false and OCI image to fail"
+fi
+assert_contains "$n28_out" "Missing rclone config required for OCI image download" "missing rclone.conf error"
+rpass "missing rclone.conf rejected when include_rclone_conf=false and archive has OCI image"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 29: Step 4 OCI SHA-256 mismatch failure
+# -----------------------------------------------------------------------------
+n29_home="${TEST_ROOT}/n29-home"
+n29_bin="${TEST_ROOT}/n29-bin"
+n29_state="${TEST_ROOT}/n29-state"
+mkdir -p "$n29_home"
+create_restore_mocks "$n29_bin" "$n29_state"
+cp -r "${r3_b_state}/remote/backups" "${n29_state}/remote/"
+while IFS= read -r -d '' oci_obj; do
+  printf 'CORRUPTED-OCI-BYTES\n' > "$oci_obj"
+done < <(find "${n29_state}/remote/backups/test-bucket/images" -type f -name '*.oci.tar.age' -print0)
+
+if n29_out="$(HOME="$n29_home" PATH="${n29_bin}:${PATH}" MOCK_STATE_DIR="$n29_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected Step 4 OCI SHA-256 mismatch to fail"
+fi
+assert_contains "$n29_out" "FAILED" "OCI sha256sum mismatch reported"
+if [[ -f "${n29_state}/podman.log" ]]; then
+  assert_not_contains_file "${n29_state}/podman.log" "[load] [-i]" "corrupted OCI image must not be loaded"
+fi
+rpass "Step 4 OCI SHA-256 mismatch rejected before podman load"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 30: format_version and spec_version mismatches
+# -----------------------------------------------------------------------------
+for n30_case in "format_version:99" "spec_version:99"; do
+  n30_field="${n30_case%%:*}"
+  n30_bad="${n30_case#*:}"
+  n30_dir="${TEST_ROOT}/n30-${n30_field}"
+  mkdir -p "$n30_dir"
+  tar -xf "$r1_archive" -C "$n30_dir"
+  sed -i "s/^${n30_field}=.*/${n30_field}=${n30_bad}/" "${n30_dir}/meta/format.txt"
+  n30_archive="${TEST_ROOT}/n30-${n30_field}.tar.age"
+  tar -cf "$n30_archive" -C "$n30_dir" .
+
+  n30_home="${TEST_ROOT}/n30-home-${n30_field}"
+  n30_bin="${TEST_ROOT}/n30-bin-${n30_field}"
+  n30_state="${TEST_ROOT}/n30-state-${n30_field}"
+  mkdir -p "$n30_home"
+  create_restore_mocks "$n30_bin" "$n30_state"
+  if n30_out="$(HOME="$n30_home" PATH="${n30_bin}:${PATH}" MOCK_STATE_DIR="$n30_state" "$RESTORE_SCRIPT" "$n30_archive" "$r1_key" 2>&1)"; then
+    fail "expected meta/format.txt ${n30_field}=${n30_bad} to fail"
+  fi
+  assert_contains "$n30_out" "Unsupported backup ${n30_field}='${n30_bad}'" "format.txt mismatch error for ${n30_field}"
+  assert_file_missing "${n30_home}/.config" "mismatched ${n30_field} must not write to ~/.config"
+done
+rpass "format_version and spec_version mismatches in meta/format.txt rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 31: Postgres and ready_cmd timeout failure paths
+# -----------------------------------------------------------------------------
+n31p_dir="${TEST_ROOT}/n31-pg"
+mkdir -p "$n31p_dir"
+tar -xf "$t5_bundle" -C "$n31p_dir"
+sed -i 's/\(db_postgres\t.*\t\)[0-9][0-9]*$/\11/' "${n31p_dir}/files/stack/backup.spec"
+rebuild_checksums "$n31p_dir"
+n31p_archive="${TEST_ROOT}/n31-pg.tar.age"
+tar -cf "$n31p_archive" -C "$n31p_dir" .
+
+n31p_home="${TEST_ROOT}/n31p-home"
+n31p_bin="${TEST_ROOT}/n31p-bin"
+n31p_state="${TEST_ROOT}/n31p-state"
+mkdir -p "$n31p_home"
+create_restore_mocks "$n31p_bin" "$n31p_state"
+if n31p_out="$(HOME="$n31p_home" PATH="${n31p_bin}:${PATH}" MOCK_STATE_DIR="$n31p_state" MOCK_FAIL_PG_READY=1 "$RESTORE_SCRIPT" "$n31p_archive" "$r1_key" 2>&1)"; then
+  fail "expected Postgres readiness timeout to fail"
+fi
+assert_contains "$n31p_out" "pg_isready: simulated timeout" "postgres timeout output surfaced"
+
+n31c_dir="${TEST_ROOT}/n31-cmd"
+mkdir -p "$n31c_dir"
+tar -xf "$r3_archive" -C "$n31c_dir"
+sed -i 's/\(db_cmd_meta\t.*\t\)[0-9][0-9]*$/\11/' "${n31c_dir}/files/stack/backup.spec"
+rebuild_checksums "$n31c_dir"
+n31c_archive="${TEST_ROOT}/n31-cmd.tar.age"
+tar -cf "$n31c_archive" -C "$n31c_dir" .
+
+n31c_home="${TEST_ROOT}/n31c-home"
+n31c_bin="${TEST_ROOT}/n31c-bin"
+n31c_state="${TEST_ROOT}/n31c-state"
+mkdir -p "$n31c_home"
+create_restore_mocks "$n31c_bin" "$n31c_state"
+cp -r "${r3_b_state}/remote/backups" "${n31c_state}/remote/"
+if n31c_out="$(HOME="$n31c_home" PATH="${n31c_bin}:${PATH}" MOCK_STATE_DIR="$n31c_state" MOCK_FAIL_CMD_READY=1 "$RESTORE_SCRIPT" "$n31c_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected ready_cmd timeout to fail"
+fi
+assert_contains "$n31c_out" "ready_cmd: simulated timeout" "ready_cmd timeout output surfaced"
+rpass "Postgres and ready_cmd timeout failure paths abort cleanly"
+
+# -----------------------------------------------------------------------------
+# Restore Test 32: -v / --verbose mode on stack-restore.sh
+# -----------------------------------------------------------------------------
+for vflag in -v --verbose; do
+  r32_name="${vflag#-}"
+  r32_name="${r32_name#-}"
+  r32_home="${TEST_ROOT}/r32-home-${r32_name}"
+  r32_bin="${TEST_ROOT}/r32-bin-${r32_name}"
+  r32_state="${TEST_ROOT}/r32-state-${r32_name}"
+  mkdir -p "$r32_home"
+  create_restore_mocks "$r32_bin" "$r32_state"
+
+  r32_out="$(HOME="$r32_home" PATH="${r32_bin}:${PATH}" MOCK_STATE_DIR="$r32_state" "$RESTORE_SCRIPT" "$vflag" "$r1_archive" "$r1_key" 2>&1)"
+  assert_contains "$r32_out" "==> [1/7]" "restore ${vflag} prints step 1 header"
+  assert_contains "$r32_out" "==> [7/7]" "restore ${vflag} prints step 7 header"
+  assert_file_missing "${r32_home}/.cache/stack/stack-restore.log" "restore ${vflag} skips log file"
+done
+rpass "-v and --verbose mode stream steps without creating stack-restore.log"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 33: remaining checksums.sha256 omission cases
+# -----------------------------------------------------------------------------
+for n33_spec in \
+  "images_tsv:${r1_archive}:meta/images.tsv" \
+  "paths_tsv:${r1_archive}:meta/paths.tsv" \
+  "backup_pub:${r1_archive}:files/stack/backup.pub" \
+  "backup_env:${r1_archive}:files/stack/backup.env" \
+  "runner:${r1_archive}:bin/stack-backup.sh" \
+  "caddyfile:${r1_archive}:files/stack/Caddyfile" \
+  "volume:${r1_archive}:volumes/caddydata.tar.gz" \
+  "pg_dump:${t5_bundle}:databases/main.sql.gz" \
+  "cmd_dump:${t7b_bundle}:databases/hook.dump.gz"; do
+  n33_name="${n33_spec%%:*}"
+  n33_rest="${n33_spec#*:}"
+  n33_src="${n33_rest%%:*}"
+  n33_rel="${n33_rest#*:}"
+
+  n33_dir="${TEST_ROOT}/n33-${n33_name}"
+  mkdir -p "$n33_dir"
+  tar -xf "$n33_src" -C "$n33_dir"
+  grep -vF "  ${n33_rel}" "${n33_dir}/meta/checksums.sha256" > "${n33_dir}/meta/checksums.sha256.new"
+  mv "${n33_dir}/meta/checksums.sha256.new" "${n33_dir}/meta/checksums.sha256"
+  n33_archive="${TEST_ROOT}/n33-${n33_name}.tar.age"
+  tar -cf "$n33_archive" -C "$n33_dir" .
+
+  n33_home="${TEST_ROOT}/n33-home-${n33_name}"
+  n33_bin="${TEST_ROOT}/n33-bin-${n33_name}"
+  n33_state="${TEST_ROOT}/n33-state-${n33_name}"
+  mkdir -p "$n33_home"
+  create_restore_mocks "$n33_bin" "$n33_state"
+  if n33_out="$(HOME="$n33_home" PATH="${n33_bin}:${PATH}" MOCK_STATE_DIR="$n33_state" "$RESTORE_SCRIPT" "$n33_archive" "$r1_key" 2>&1)"; then
+    fail "expected checksums.sha256 omitting ${n33_rel} to fail"
+  fi
+  assert_contains "$n33_out" "checksums.sha256" "omission error cites checksums.sha256 for ${n33_rel}"
+  assert_contains "$n33_out" "$n33_rel" "omission error names ${n33_rel}"
+  assert_file_missing "${n33_home}/.config" "omitted ${n33_rel} must not write to ~/.config"
+done
+rpass "remaining checksums.sha256 omission cases rejected before any \$HOME write"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

@@ -1061,6 +1061,33 @@ mod tests {
     }
 
     #[test]
+    fn backup_examples_match_fixtures() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (ex, fix) in [
+            (
+                "examples/makeshack.backup-static-site.toml",
+                "tests/fixtures/backup_static_site/makeshack.toml",
+            ),
+            (
+                "examples/makeshack.backup-app-db.toml",
+                "tests/fixtures/backup_app_db/makeshack.toml",
+            ),
+            (
+                "examples/makeshack.backup-multi-app.toml",
+                "tests/fixtures/backup_multi_app/makeshack.toml",
+            ),
+        ] {
+            let example_raw = fs::read_to_string(root.join(ex)).unwrap();
+            let stripped = example_raw
+                .strip_prefix("# ")
+                .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+                .unwrap_or_else(|| panic!("{ex} missing leading '# ' comment line"));
+            let fixture_raw = fs::read_to_string(root.join(fix)).unwrap();
+            assert_eq!(stripped, fixture_raw, "{ex} drifted from {fix}");
+        }
+    }
+
+    #[test]
     fn omitted_or_disabled_backup_renders_empty() {
         let omitted = parse_stack("schema_version = \"0.2.0\"\n").unwrap();
         assert!(omitted.backup.is_none());

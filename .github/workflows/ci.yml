@@ -44,3 +44,6 @@ jobs:
 
       - name: Run backup and restore tests
         run: bash tests/backup_restore_test.sh
+
+      - name: Run setup-backup tests
+        run: bash tests/setup_backup_test.sh
