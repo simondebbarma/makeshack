@@ -286,6 +286,7 @@ CADDY_IMAGE=""
 
 declare -a SVC_KEYS=()
 declare -A SVC_CONTAINERS=()
+declare -A CONTAINER_TO_SVC=()
 declare -A SVC_IMAGES=()
 
 declare -a VOL_KEYS=()
@@ -313,6 +314,7 @@ declare -a DB_CMD_IDS=()
 declare -a DB_CMD_CONTAINERS=()
 declare -A DB_CMD_DECLARED=()
 declare -A DB_CMD_DUMP_COUNT=()
+declare -A DB_CMD_RESTORE_COUNT=()
 declare -a DB_CMD_DUMP_IDS=()
 declare -a DB_CMD_DUMP_ARGS=()
 declare -a DB_CMD_REF_IDS=()
@@ -321,7 +323,7 @@ declare -A DB_ALL_IDS=()
 
 load_backup_spec() {
   local spec_file="$1"
-  local line lineno=0 tag i db_id svc_key
+  local line lineno=0 tag i db_id svc_key container
 
   if [[ ! -f "$spec_file" ]]; then
     die "Missing ${spec_file} — run 'makeshack apply' with [backup] configured (or create ${spec_file}) before running stack-backup.sh"
@@ -388,8 +390,12 @@ load_backup_spec() {
         if [[ -n "${SVC_CONTAINERS[${COLS[1]}]+x}" ]]; then
           die "backup.spec:${lineno}: duplicate service '${COLS[1]}'"
         fi
+        if [[ -n "${CONTAINER_TO_SVC[${COLS[2]}]+x}" ]]; then
+          die "backup.spec:${lineno}: duplicate container_name '${COLS[2]}' (mapped to '${CONTAINER_TO_SVC[${COLS[2]}]}' and '${COLS[1]}')"
+        fi
         SVC_KEYS+=("${COLS[1]}")
         SVC_CONTAINERS["${COLS[1]}"]="${COLS[2]}"
+        CONTAINER_TO_SVC["${COLS[2]}"]="${COLS[1]}"
         SVC_IMAGES["${COLS[1]}"]="${COLS[3]}"
         ;;
       caddy_image)
@@ -500,7 +506,6 @@ load_backup_spec() {
         fi
         DB_ALL_IDS["${COLS[1]}"]=1
         DB_CMD_DECLARED["${COLS[1]}"]=1
-        DB_CMD_DUMP_COUNT["${COLS[1]}"]=0
         DB_CMD_IDS+=("${COLS[1]}")
         DB_CMD_CONTAINERS+=("${COLS[2]}")
         ;;
@@ -513,7 +518,14 @@ load_backup_spec() {
         DB_CMD_REF_LINES+=("$lineno")
         DB_CMD_DUMP_COUNT["${COLS[1]}"]=$(( ${DB_CMD_DUMP_COUNT["${COLS[1]}"]:-0} + 1 ))
         ;;
-      db_cmd_restore|db_cmd_ready)
+      db_cmd_restore)
+        require_cols "$tag" 3 "$lineno"
+        validate_id "db_cmd_restore id" "${COLS[1]}" "$lineno"
+        DB_CMD_REF_IDS+=("${COLS[1]}")
+        DB_CMD_REF_LINES+=("$lineno")
+        DB_CMD_RESTORE_COUNT["${COLS[1]}"]=$(( ${DB_CMD_RESTORE_COUNT["${COLS[1]}"]:-0} + 1 ))
+        ;;
+      db_cmd_ready)
         require_cols "$tag" 3 "$lineno"
         validate_id "${tag} id" "${COLS[1]}" "$lineno"
         DB_CMD_REF_IDS+=("${COLS[1]}")
@@ -522,6 +534,12 @@ load_backup_spec() {
       healthcheck)
         require_cols "$tag" 6 "$lineno"
         validate_non_empty "healthcheck url" "${COLS[1]}" "$lineno"
+        if [[ ! "${COLS[1]}" =~ ^https?://[^[:space:][:cntrl:]/]+ ]]; then
+          die "backup.spec:${lineno}: invalid healthcheck url (expected http:// or https://): ${COLS[1]}"
+        fi
+        if [[ "${COLS[1]}" =~ [[:space:][:cntrl:]] ]]; then
+          die "backup.spec:${lineno}: healthcheck url must not contain whitespace or control characters"
+        fi
         validate_bool "healthcheck insecure" "${COLS[2]}" "$lineno"
         validate_uint "healthcheck expect_status" "${COLS[3]}" "$lineno"
         validate_uint "healthcheck timeout_secs" "${COLS[4]}" "$lineno"
@@ -549,9 +567,12 @@ load_backup_spec() {
     fi
   done
 
-  # Disallow service id 'caddy' colliding with caddy_image row in meta/images.tsv
+  # Disallow service id or container_name 'caddy' colliding with caddy_image row in meta/images.tsv
   if [[ -n "$CADDY_IMAGE" && -n "${SVC_CONTAINERS[caddy]+x}" ]]; then
     die "backup.spec: service id 'caddy' conflicts with caddy_image"
+  fi
+  if [[ -n "$CADDY_IMAGE" && -n "${CONTAINER_TO_SVC[caddy]+x}" ]]; then
+    die "backup.spec: container_name 'caddy' (service '${CONTAINER_TO_SVC[caddy]}') conflicts with caddy_image"
   fi
 
   # Ensure every image_local references a declared service
@@ -569,10 +590,30 @@ load_backup_spec() {
     fi
   done
 
-  # Ensure every db_cmd_meta has at least one dump argument
+  # Ensure every db_cmd_meta has at least one dump and restore argument
   for db_id in "${DB_CMD_IDS[@]}"; do
     if (( ${DB_CMD_DUMP_COUNT[$db_id]:-0} == 0 )); then
       die "backup.spec: db_cmd_meta '${db_id}' has no db_cmd_dump arguments"
+    fi
+    if (( ${DB_CMD_RESTORE_COUNT[$db_id]:-0} == 0 )); then
+      die "backup.spec: db_cmd_meta '${db_id}' has no db_cmd_restore arguments"
+    fi
+  done
+
+  # Strictly verify every db_postgres and db_cmd_meta container_name maps to a declared service
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    container="${DB_PG_CONTAINERS[$i]}"
+    if [[ -z "${CONTAINER_TO_SVC[$container]+x}" ]]; then
+      die "backup.spec: db_postgres '${db_id}' references unmapped container_name '${container}' (no matching service record)"
+    fi
+  done
+
+  for i in "${!DB_CMD_IDS[@]}"; do
+    db_id="${DB_CMD_IDS[$i]}"
+    container="${DB_CMD_CONTAINERS[$i]}"
+    if [[ -z "${CONTAINER_TO_SVC[$container]+x}" ]]; then
+      die "backup.spec: db_cmd_meta '${db_id}' references unmapped container_name '${container}' (no matching service record)"
     fi
   done
 }

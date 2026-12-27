@@ -357,6 +357,12 @@ assert_spec_rejected "unknown_tag" "schema\t1\nremote\tbackups\nbogus\tfoo\n"
 assert_spec_rejected "vol_and_exclude" "schema\t1\nremote\tbackups\nvolume\tdata\tdata\nexclude_volume\tdata\texplicit\n"
 assert_spec_rejected "cmd_before_meta" "schema\t1\nremote\tbackups\ndb_cmd_dump\thook\techo\n"
 assert_spec_rejected "cr_line" "schema\t1\r\nremote\tbackups\n"
+assert_spec_rejected "unmapped_pg_container" "schema\t1\nremote\tbackups\nservice\tapi\tapi\tghcr.io/example/api:1\ndb_postgres\tmain\tghost-pg\tuser\tdbname\tPOSTGRES_PASSWORD\t30\n"
+assert_spec_rejected "unmapped_cmd_container" "schema\t1\nremote\tbackups\nservice\tapi\tapi\tghcr.io/example/api:1\ndb_cmd_meta\thook\tghost-cmd\t30\ndb_cmd_dump\thook\ttrue\ndb_cmd_restore\thook\ttrue\n"
+assert_spec_rejected "dup_container_name" "schema\t1\nremote\tbackups\nservice\ta\tshared\talpine\nservice\tb\tshared\talpine\n"
+assert_spec_rejected "caddy_container_collision" "schema\t1\nremote\tbackups\nservice\tproxy\tcaddy\talpine\ncaddy_image\tdocker.io/library/caddy:2-alpine\n"
+assert_spec_rejected "cmd_missing_restore" "schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine\ndb_cmd_meta\thook\tapp\t30\ndb_cmd_dump\thook\ttrue\n"
+assert_spec_rejected "bad_healthcheck_scheme" "schema\t1\nremote\tbackups\nhealthcheck\tfile:///etc/passwd\tfalse\t200\t5\t-\n"
 pass "invalid specs rejected"
 
 # -----------------------------------------------------------------------------
@@ -555,6 +561,7 @@ db_cmd_dump	hook	/bin/sh
 db_cmd_dump	hook	echo with spaces
 db_cmd_dump	hook	$LITERAL
 db_cmd_dump	hook	-
+db_cmd_restore	hook	/bin/true
 EOF
 
 LITERAL="SHOULD_NOT_EXPAND" HOME="$t7_home" PATH="${t7_bin}:${PATH}" MOCK_STATE_DIR="$t7_state" "$BACKUP_SCRIPT" >/dev/null
@@ -578,6 +585,29 @@ assert_valid_images_tsv "${t7_extract}/meta/images.tsv"
 assert_contains "$(cat "${t7_extract}/meta/images.tsv")" $'reg\tlocalhost:5000/team/app:1.2\tdigest\tlocalhost:5000/team/app@sha256:4444444444444444444444444444444444444444444444444444444444444444\t-\t-' "registry :5000 digest pin accepted"
 assert_valid_checksums "$t7_extract"
 pass "command hook argv fidelity and registry :5000 digest pin"
+
+# -----------------------------------------------------------------------------
+# Test 7b: db_cmd_dump and db_cmd_restore placed before db_cmd_meta
+# -----------------------------------------------------------------------------
+t7b_home="${TEST_ROOT}/t7b-home"
+t7b_bin="${TEST_ROOT}/t7b-bin"
+t7b_state="${TEST_ROOT}/t7b-state"
+setup_base_home "$t7b_home"
+create_mocks "$t7b_bin" "$t7b_state"
+cat > "${t7b_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	reg	reg-c	localhost:5000/team/app:1.2
+db_cmd_dump	hook	/bin/dump
+db_cmd_restore	hook	/bin/restore
+db_cmd_meta	hook	reg-c	10
+EOF
+
+HOME="$t7b_home" PATH="${t7b_bin}:${PATH}" MOCK_STATE_DIR="$t7b_state" "$BACKUP_SCRIPT" >/dev/null
+t7b_bundle="$(find "${t7b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+pass "db_cmd_dump/db_cmd_restore before db_cmd_meta accepted by stack-backup.sh"
 
 # -----------------------------------------------------------------------------
 # Test 8: Failure dumps last 25 lines of stack-backup.log
@@ -1332,5 +1362,238 @@ if n8_out="$(HOME="$n8_home" PATH="${n8_bin}:${PATH}" MOCK_STATE_DIR="$n8_state"
 fi
 assert_contains "$n8_out" "v0.1.10" "legacy error mentions pinned v0.1.10 stack-restore.sh"
 rpass "legacy v0.1.x archive fails with v0.1.10 guidance"
+
+# -----------------------------------------------------------------------------
+# Restore Test 15: db_cmd_dump/db_cmd_restore before db_cmd_meta + env_file chars
+# -----------------------------------------------------------------------------
+r15_src_home="${TEST_ROOT}/r15-src-home"
+r15_b_bin="${TEST_ROOT}/r15-b-bin"
+r15_b_state="${TEST_ROOT}/r15-b-state"
+setup_base_home "$r15_src_home"
+create_mocks "$r15_b_bin" "$r15_b_state"
+printf 'SECRET=ok\n' > "${r15_src_home}/.config/stack/app@prod+1 test.env"
+cat > "${r15_src_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	reg	reg-c	localhost:5000/team/app:1.2
+env_file	%h/.config/stack/app@prod+1 test.env
+db_cmd_dump	hook	/bin/dump
+db_cmd_restore	hook	/bin/restore
+db_cmd_meta	hook	reg-c	10
+healthcheck	http://127.0.0.1:8080/health	false	200	3	reg
+EOF
+HOME="$r15_src_home" PATH="${r15_b_bin}:${PATH}" MOCK_STATE_DIR="$r15_b_state" "$BACKUP_SCRIPT" >/dev/null
+r15_archive="$(find "${r15_b_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r15_home="${TEST_ROOT}/r15-home"
+r15_bin="${TEST_ROOT}/r15-bin"
+r15_state="${TEST_ROOT}/r15-state"
+mkdir -p "$r15_home"
+create_restore_mocks "$r15_bin" "$r15_state"
+
+HOME="$r15_home" PATH="${r15_bin}:${PATH}" MOCK_STATE_DIR="$r15_state" \
+  "$RESTORE_SCRIPT" "$r15_archive" "$r1_key" >/dev/null
+assert_file_exists "${r15_home}/.config/stack/app@prod+1 test.env" "env_file with spaces/@/+ restored"
+assert_eq "600" "$(stat -c '%a' "${r15_home}/.config/stack/app@prod+1 test.env")" "special-char env_file mode 0600"
+assert_contains "$(cat "${r15_state}/curl.log")" "[--connect-timeout] [3] [--max-time] [3]" "curl timeouts clamped to timeout_secs"
+rpass "db_cmd ordering, env_file spaces/@/+, and clamped curl timeouts"
+
+# Also confirm t7b_bundle restores cleanly
+r15b_home="${TEST_ROOT}/r15b-home"
+r15b_bin="${TEST_ROOT}/r15b-bin"
+r15b_state="${TEST_ROOT}/r15b-state"
+mkdir -p "$r15b_home"
+create_restore_mocks "$r15b_bin" "$r15b_state"
+HOME="$r15b_home" PATH="${r15b_bin}:${PATH}" MOCK_STATE_DIR="$r15b_state" \
+  "$RESTORE_SCRIPT" "$t7b_bundle" "$r1_key" >/dev/null
+rpass "backup bundle with db_cmd_dump/restore before db_cmd_meta restores cleanly"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 16: load_paths_tsv rejects backslash, leading '-', '..'
+# -----------------------------------------------------------------------------
+for bad_case in 'backslash:files/env/000-bad\\name.env' 'leading_dash:files/env/-bad.env' 'dotdot:files/env/000-a..b.env'; do
+  case_name="${bad_case%%:*}"
+  bad_rel="${bad_case#*:}"
+  n16_dir="${TEST_ROOT}/n16-${case_name}"
+  mkdir -p "${n16_dir}/files/env"
+  tar -xf "$r1_archive" -C "$n16_dir"
+  printf 'X=1\n' > "${n16_dir}/files/env/placeholder.env"
+  printf '%s\tfile\t%%h/.config/stack/x.env\n' "$bad_rel" >> "${n16_dir}/meta/paths.tsv"
+  rebuild_checksums "$n16_dir"
+  n16_archive="${TEST_ROOT}/n16-${case_name}.tar.age"
+  tar -cf "$n16_archive" -C "$n16_dir" .
+
+  n16_home="${TEST_ROOT}/n16-home-${case_name}"
+  n16_bin="${TEST_ROOT}/n16-bin-${case_name}"
+  n16_state="${TEST_ROOT}/n16-state-${case_name}"
+  mkdir -p "$n16_home"
+  create_restore_mocks "$n16_bin" "$n16_state"
+  if HOME="$n16_home" PATH="${n16_bin}:${PATH}" MOCK_STATE_DIR="$n16_state" "$RESTORE_SCRIPT" "$n16_archive" "$r1_key" >/dev/null 2>&1; then
+    fail "expected load_paths_tsv to reject ${case_name}"
+  fi
+done
+rpass "load_paths_tsv rejects backslash, leading '-', and '..' in files/env/*"
+
+# -----------------------------------------------------------------------------
+# Restore Test 17: dir symlink refused without --force, unlinked with --force
+# -----------------------------------------------------------------------------
+r17_home="${TEST_ROOT}/r17-home"
+r17_bin="${TEST_ROOT}/r17-bin"
+r17_state="${TEST_ROOT}/r17-state"
+r17_decoy="${TEST_ROOT}/r17-decoy"
+mkdir -p "${r17_home}/.config/stack" "$r17_decoy"
+printf 'KEEP-ME\n' > "${r17_decoy}/index.html"
+ln -s "$r17_decoy" "${r17_home}/.config/stack/site"
+create_restore_mocks "$r17_bin" "$r17_state"
+
+if r17_out="$(HOME="$r17_home" PATH="${r17_bin}:${PATH}" MOCK_STATE_DIR="$r17_state" "$RESTORE_SCRIPT" "$r1_archive" "$r1_key" 2>&1)"; then
+  fail "expected dir symlink restore to fail without --force"
+fi
+assert_contains "$r17_out" "symlink" "dir symlink refusal mentions symlink"
+assert_eq "KEEP-ME" "$(cat "${r17_decoy}/index.html")" "decoy dir untouched without --force"
+
+HOME="$r17_home" PATH="${r17_bin}:${PATH}" MOCK_STATE_DIR="$r17_state" \
+  "$RESTORE_SCRIPT" --force "$r1_archive" "$r1_key" >/dev/null
+[[ ! -L "${r17_home}/.config/stack/site" && -d "${r17_home}/.config/stack/site" ]] \
+  || fail "expected --force to replace dir symlink with a real directory"
+assert_eq "KEEP-ME" "$(cat "${r17_decoy}/index.html")" "decoy dir untouched after --force"
+assert_contains "$(cat "${r17_home}/.config/stack/site/index.html")" "Hello" "restored index.html written to real dir"
+rpass "dir symlink refused without --force and replaced cleanly with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 18: --force replaces file symlinks without writing through
+# -----------------------------------------------------------------------------
+r18_home="${TEST_ROOT}/r18-home"
+r18_bin="${TEST_ROOT}/r18-bin"
+r18_state="${TEST_ROOT}/r18-state"
+r18_decoy="${TEST_ROOT}/r18-file-decoy"
+mkdir -p \
+  "${r18_home}/.config/containers/systemd" \
+  "${r18_home}/.config/stack" \
+  "${r18_home}/.config/systemd/user" \
+  "${r18_home}/.local/bin"
+printf 'UNTOUCHED\n' > "$r18_decoy"
+ln -s "$r18_decoy" "${r18_home}/.config/containers/systemd/caddy.container"
+ln -s "$r18_decoy" "${r18_home}/.config/stack/Caddyfile"
+ln -s "$r18_decoy" "${r18_home}/.config/systemd/user/stack-backup.service"
+ln -s "$r18_decoy" "${r18_home}/.local/bin/stack-backup.sh"
+create_restore_mocks "$r18_bin" "$r18_state"
+
+HOME="$r18_home" PATH="${r18_bin}:${PATH}" MOCK_STATE_DIR="$r18_state" \
+  "$RESTORE_SCRIPT" --force "$r1_archive" "$r1_key" >/dev/null
+for p in \
+  "${r18_home}/.config/containers/systemd/caddy.container" \
+  "${r18_home}/.config/stack/Caddyfile" \
+  "${r18_home}/.config/systemd/user/stack-backup.service" \
+  "${r18_home}/.local/bin/stack-backup.sh"; do
+  [[ ! -L "$p" && -f "$p" ]] || fail "expected --force to replace symlink with regular file: ${p}"
+done
+assert_eq "UNTOUCHED" "$(cat "$r18_decoy")" "decoy file untouched across all cp --remove-destination sites"
+
+# Also check files/env/* symlink replacement
+r18e_home="${TEST_ROOT}/r18e-home"
+r18e_bin="${TEST_ROOT}/r18e-bin"
+r18e_state="${TEST_ROOT}/r18e-state"
+r18e_decoy="${TEST_ROOT}/r18e-env-decoy"
+mkdir -p "${r18e_home}/.config/stack"
+printf 'UNTOUCHED-ENV\n' > "$r18e_decoy"
+ln -s "$r18e_decoy" "${r18e_home}/.config/stack/db.env"
+create_restore_mocks "$r18e_bin" "$r18e_state"
+HOME="$r18e_home" PATH="${r18e_bin}:${PATH}" MOCK_STATE_DIR="$r18e_state" \
+  "$RESTORE_SCRIPT" --force "$t5_bundle" "$r1_key" >/dev/null
+[[ ! -L "${r18e_home}/.config/stack/db.env" && -f "${r18e_home}/.config/stack/db.env" ]] \
+  || fail "expected --force to replace env_file symlink"
+assert_eq "UNTOUCHED-ENV" "$(cat "$r18e_decoy")" "env decoy file untouched"
+rpass "--force replaces symlinks at all 5 copy sites without writing through"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 19: custom oci_dest overwrite refused without --force
+# -----------------------------------------------------------------------------
+r19_home="${TEST_ROOT}/r19-home"
+r19_bin="${TEST_ROOT}/r19-bin"
+r19_state="${TEST_ROOT}/r19-state"
+mkdir -p "${r19_home}/.config/stack/images"
+printf 'EXISTING-OCI\n' > "${r19_home}/.config/stack/images/web.tar"
+create_restore_mocks "$r19_bin" "$r19_state"
+cp -r "${r3_b_state}/remote/backups" "${r19_state}/remote/"
+
+if r19_out="$(HOME="$r19_home" PATH="${r19_bin}:${PATH}" MOCK_STATE_DIR="$r19_state" "$RESTORE_SCRIPT" "$r3_archive" "$r1_key" "$r3_ext_rclone" 2>&1)"; then
+  fail "expected existing custom oci_dest to be refused without --force"
+fi
+assert_contains "$r19_out" "web.tar" "oci_dest refusal names target file"
+assert_eq "EXISTING-OCI" "$(cat "${r19_home}/.config/stack/images/web.tar")" "existing oci_dest left untouched"
+rpass "existing custom oci_dest refused without --force"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 20: non-http(s) healthcheck URL rejected
+# -----------------------------------------------------------------------------
+n20_dir="${TEST_ROOT}/n20-extract"
+mkdir -p "$n20_dir"
+tar -xf "$r1_archive" -C "$n20_dir"
+sed -i 's|https://localhost:8443/|file:///etc/passwd|' "${n20_dir}/files/stack/backup.spec"
+rebuild_checksums "$n20_dir"
+n20_archive="${TEST_ROOT}/n20-bad-hc.tar.age"
+tar -cf "$n20_archive" -C "$n20_dir" .
+
+n20_home="${TEST_ROOT}/n20-home"
+n20_bin="${TEST_ROOT}/n20-bin"
+n20_state="${TEST_ROOT}/n20-state"
+mkdir -p "$n20_home"
+create_restore_mocks "$n20_bin" "$n20_state"
+if n20_out="$(HOME="$n20_home" PATH="${n20_bin}:${PATH}" MOCK_STATE_DIR="$n20_state" "$RESTORE_SCRIPT" "$n20_archive" "$r1_key" 2>&1)"; then
+  fail "expected non-http(s) healthcheck url to fail"
+fi
+assert_contains "$n20_out" "healthcheck url" "error mentions healthcheck url"
+rpass "non-http(s) healthcheck URL rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 21: checksums.sha256 missing required entry rejected
+# -----------------------------------------------------------------------------
+n21_dir="${TEST_ROOT}/n21-extract"
+mkdir -p "$n21_dir"
+tar -xf "$r1_archive" -C "$n21_dir"
+grep -vF '  files/stack/backup.spec' "${n21_dir}/meta/checksums.sha256" > "${n21_dir}/meta/checksums.sha256.new"
+mv "${n21_dir}/meta/checksums.sha256.new" "${n21_dir}/meta/checksums.sha256"
+n21_archive="${TEST_ROOT}/n21-missing-csum.tar.age"
+tar -cf "$n21_archive" -C "$n21_dir" .
+
+n21_home="${TEST_ROOT}/n21-home"
+n21_bin="${TEST_ROOT}/n21-bin"
+n21_state="${TEST_ROOT}/n21-state"
+mkdir -p "$n21_home"
+create_restore_mocks "$n21_bin" "$n21_state"
+if n21_out="$(HOME="$n21_home" PATH="${n21_bin}:${PATH}" MOCK_STATE_DIR="$n21_state" "$RESTORE_SCRIPT" "$n21_archive" "$r1_key" 2>&1)"; then
+  fail "expected checksums.sha256 missing required entry to fail"
+fi
+assert_contains "$n21_out" "missing required entry" "error reports missing checksum entry"
+rpass "checksums.sha256 missing required entry rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Test 22: single-file files/paths/* symlink rejected
+# -----------------------------------------------------------------------------
+n22_dir="${TEST_ROOT}/n22-extract"
+n22_stage="${TEST_ROOT}/n22-stage"
+mkdir -p "$n22_dir" "$n22_stage"
+tar -xf "$r1_archive" -C "$n22_dir"
+ln -s "relative-target" "${n22_stage}/item.txt"
+tar -czf "${n22_dir}/files/paths/000.tar.gz" -C "$n22_stage" "item.txt"
+sed -i 's|\tdir\t|\tfile\t|' "${n22_dir}/meta/paths.tsv"
+sed -i 's|%h/.config/stack/site|%h/.config/stack/item.txt|' "${n22_dir}/meta/paths.tsv"
+rebuild_checksums "$n22_dir"
+n22_archive="${TEST_ROOT}/n22-single-symlink.tar.age"
+tar -cf "$n22_archive" -C "$n22_dir" .
+
+n22_home="${TEST_ROOT}/n22-home"
+n22_bin="${TEST_ROOT}/n22-bin"
+n22_state="${TEST_ROOT}/n22-state"
+mkdir -p "$n22_home"
+create_restore_mocks "$n22_bin" "$n22_state"
+if n22_out="$(HOME="$n22_home" PATH="${n22_bin}:${PATH}" MOCK_STATE_DIR="$n22_state" "$RESTORE_SCRIPT" "$n22_archive" "$r1_key" 2>&1)"; then
+  fail "expected single-file symlink archive to fail"
+fi
+assert_contains "$n22_out" "regular file" "error insists on regular file"
+rpass "single-file files/paths/* symlink rejected"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

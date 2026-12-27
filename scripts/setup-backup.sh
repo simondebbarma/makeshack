@@ -684,10 +684,24 @@ EOF
 
   if [[ -f "$BACKUP_SERVICE" && -f "$BACKUP_TIMER" ]]; then
     UNITS_PRESENT=true
-    log "Keeping existing ${BACKUP_SERVICE} and ${BACKUP_TIMER}."
+    local unmanaged_service=false unmanaged_timer=false
+    if ! is_managed_unit "$BACKUP_SERVICE"; then
+      unmanaged_service=true
+    fi
+    if ! is_managed_unit "$BACKUP_TIMER"; then
+      unmanaged_timer=true
+    fi
+    if [[ "$unmanaged_service" == true || "$unmanaged_timer" == true ]]; then
+      warn "Existing systemd backup unit(s) lack '# managed-by: makeshack' (keeping them unchanged):"
+      [[ "$unmanaged_service" == true ]] && printf '    - %s\n' "$BACKUP_SERVICE" >&2
+      [[ "$unmanaged_timer" == true ]] && printf '    - %s\n' "$BACKUP_TIMER" >&2
+      printf '  To adopt manifest-driven units, inspect/remove them and run %s apply.\n' "$MAKESHACK_HINT" >&2
+    else
+      log "Keeping existing ${BACKUP_SERVICE} and ${BACKUP_TIMER}."
+    fi
 
     if command -v systemctl >/dev/null 2>&1; then
-      if prompt_yes_no "Reload systemd and enable daily stack-backup.timer? [Y/n]: " "y"; then
+      if prompt_yes_no "Reload systemd and enable stack-backup.timer? [Y/n]: " "y"; then
         if systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer; then
           log "Enabled and started stack-backup.timer."
         else

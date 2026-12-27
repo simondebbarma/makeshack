@@ -380,7 +380,19 @@ check_dir_writability() {
   local label="$2"
   local probe
 
-  if [[ -e "$target" || -L "$target" ]]; then
+  if [[ -L "$target" ]]; then
+    # When --force replaces a symlink with a directory, we only need write access to its parent.
+    probe="$(dirname -- "$target")"
+    while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+      probe="$(dirname -- "$probe")"
+    done
+    if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+      die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  if [[ -e "$target" ]]; then
     if [[ ! -d "$target" ]]; then
       die "Cannot restore ${label}: ${target} exists and is not a directory"
     fi
@@ -404,7 +416,19 @@ check_file_writability() {
   local label="$2"
   local probe
 
-  if [[ -e "$target" || -L "$target" ]]; then
+  if [[ -L "$target" ]]; then
+    # Replacing a symlink via cp --remove-destination or mv -f only needs write access to its parent.
+    probe="$(dirname -- "$target")"
+    while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+      probe="$(dirname -- "$probe")"
+    done
+    if [[ ! -d "$probe" || ! -w "$probe" || ! -x "$probe" ]]; then
+      die "Cannot restore ${label}: parent directory is not writable by current user: ${probe} for target ${target} (create/chown it first or run as the owning user)"
+    fi
+    return 0
+  fi
+
+  if [[ -e "$target" ]]; then
     if [[ -d "$target" ]]; then
       die "Cannot restore ${label}: ${target} exists and is a directory"
     fi
@@ -736,8 +760,6 @@ load_backup_spec() {
         fi
         DB_ALL_IDS["${COLS[1]}"]=1
         DB_CMD_DECLARED["${COLS[1]}"]=1
-        DB_CMD_DUMP_COUNT["${COLS[1]}"]=0
-        DB_CMD_RESTORE_COUNT["${COLS[1]}"]=0
         DB_CMD_IDS+=("${COLS[1]}")
         DB_CMD_CONTAINERS+=("${COLS[2]}")
         DB_CMD_TIMEOUTS+=("${COLS[3]}")
@@ -769,6 +791,12 @@ load_backup_spec() {
       healthcheck)
         require_cols "$tag" 6 "$ctx"
         validate_non_empty "healthcheck url" "${COLS[1]}" "$ctx"
+        if [[ ! "${COLS[1]}" =~ ^https?://[^[:space:][:cntrl:]/]+ ]]; then
+          die "${ctx}: invalid healthcheck url (expected http:// or https://): ${COLS[1]}"
+        fi
+        if [[ "${COLS[1]}" =~ [[:space:][:cntrl:]] ]]; then
+          die "${ctx}: healthcheck url must not contain whitespace or control characters"
+        fi
         validate_bool "healthcheck insecure" "${COLS[2]}" "$ctx"
         validate_uint "healthcheck expect_status" "${COLS[3]}" "$ctx"
         validate_uint "healthcheck timeout_secs" "${COLS[4]}" "$ctx"
@@ -921,7 +949,7 @@ load_images_tsv() {
 
 load_paths_tsv() {
   local paths_file="$1"
-  local line lineno=0 ctx rel kind spec resolved
+  local line lineno=0 ctx rel rel_base kind spec resolved
 
   validate_regular_file "$paths_file" "meta/paths.tsv"
 
@@ -940,7 +968,12 @@ load_paths_tsv() {
     kind="${COLS[1]}"
     spec="${COLS[2]}"
 
-    if [[ ! "$rel" =~ ^files/(env|paths)/[A-Za-z0-9._-]+$ ]] || has_dotdot_segment "$rel"; then
+    if [[ "$rel" == files/env/* ]]; then
+      rel_base="${rel#files/env/}"
+      if [[ -z "$rel_base" || "$rel_base" == */* || "$rel_base" == -* || "$rel_base" == *".."* || "$rel_base" == *"\\"* || "$rel_base" =~ [[:cntrl:]] ]]; then
+        die "${ctx}: invalid archive path: ${rel}"
+      fi
+    elif [[ ! "$rel" =~ ^files/paths/[A-Za-z0-9._-]+$ ]] || has_dotdot_segment "$rel"; then
       die "${ctx}: invalid archive path: ${rel}"
     fi
     if [[ "$kind" != "file" && "$kind" != "dir" ]]; then
@@ -964,7 +997,7 @@ load_paths_tsv() {
 }
 
 check_no_overwrites() {
-  local f base target i rel kind dest
+  local f base target i rel kind dest oci_dest
 
   if [[ "$FORCE" == true ]]; then
     return 0
@@ -1003,6 +1036,17 @@ check_no_overwrites() {
     if [[ "$kind" == "file" ]]; then
       if [[ -s "$dest" || -L "$dest" ]]; then
         die "Refusing to overwrite non-empty target file without --force: ${dest} (from ${rel})"
+      fi
+    elif [[ -L "$dest" ]]; then
+      die "Refusing to extract directory through symlink without --force: ${dest} (from ${rel})"
+    fi
+  done
+
+  for i in "${!IMG_IDS[@]}"; do
+    if [[ "${IMG_KINDS[$i]}" == "oci" && "${IMG_DESTS[$i]}" != "-" ]]; then
+      oci_dest="$(resolve_path_spec "${IMG_DESTS[$i]}" "meta/images.tsv:${IMG_IDS[$i]}")"
+      if [[ -s "$oci_dest" || -L "$oci_dest" ]]; then
+        die "Refusing to overwrite non-empty OCI image target without --force: ${oci_dest}"
       fi
     fi
   done
@@ -1070,7 +1114,8 @@ step_decrypt_validate_outer() {
 # -----------------------------------------------------------------------------
 step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
-  local line lineno=0 csum_path sf i vol_key db_id
+  local line lineno=0 csum_path sf i vol_key db_id req_rel
+  local -A csum_seen=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -1082,9 +1127,22 @@ step_verify_checksums_and_spec() {
     if [[ "$csum_path" == /* ]] || has_dotdot_segment "$csum_path"; then
       die "meta/checksums.sha256:${lineno}: unsafe path '${csum_path}'"
     fi
+    csum_seen["$csum_path"]=1
   done < "$csum_file"
 
   (cd "$EXTRACT" && sha256sum -c meta/checksums.sha256) || return $?
+
+  for req_rel in \
+    meta/images.tsv \
+    meta/paths.tsv \
+    files/stack/backup.spec \
+    files/stack/backup.pub \
+    files/stack/backup.env \
+    bin/stack-backup.sh; do
+    if [[ -z "${csum_seen[$req_rel]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry '${req_rel}'"
+    fi
+  done
 
   load_backup_spec "${EXTRACT}/files/stack/backup.spec"
   load_images_tsv "${EXTRACT}/meta/images.tsv"
@@ -1096,18 +1154,30 @@ step_verify_checksums_and_spec() {
 
   for sf in "${STACK_FILES[@]}"; do
     validate_regular_file "${EXTRACT}/files/stack/${sf}" "files/stack/${sf}"
+    if [[ -z "${csum_seen[files/stack/${sf}]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'files/stack/${sf}'"
+    fi
   done
   for i in "${!VOL_KEYS[@]}"; do
     vol_key="${VOL_KEYS[$i]}"
     validate_regular_file "${EXTRACT}/volumes/${vol_key}.tar.gz" "volumes/${vol_key}.tar.gz"
+    if [[ -z "${csum_seen[volumes/${vol_key}.tar.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'volumes/${vol_key}.tar.gz'"
+    fi
   done
   for i in "${!DB_PG_IDS[@]}"; do
     db_id="${DB_PG_IDS[$i]}"
     validate_regular_file "${EXTRACT}/databases/${db_id}.sql.gz" "databases/${db_id}.sql.gz"
+    if [[ -z "${csum_seen[databases/${db_id}.sql.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'databases/${db_id}.sql.gz'"
+    fi
   done
   for i in "${!DB_CMD_IDS[@]}"; do
     db_id="${DB_CMD_IDS[$i]}"
     validate_regular_file "${EXTRACT}/databases/${db_id}.dump.gz" "databases/${db_id}.dump.gz"
+    if [[ -z "${csum_seen[databases/${db_id}.dump.gz]+x}" ]]; then
+      die "meta/checksums.sha256: missing required entry 'databases/${db_id}.dump.gz'"
+    fi
   done
 
   check_no_overwrites
@@ -1144,6 +1214,14 @@ step_restore_files() {
         if (( entry_count != 1 )); then
           die "Single-file archive ${rel} expected 1 entry, got ${entry_count}"
         fi
+        tar -tvzf "$src" > "${WORK}/single-verb.tmp" || die "Failed to inspect ${rel}"
+        while IFS= read -r entry; do
+          [[ -n "$entry" ]] || continue
+          if [[ "${entry:0:1}" != "-" ]]; then
+            die "Single-file archive ${rel} must contain a regular file, got entry '${entry}'"
+          fi
+        done < "${WORK}/single-verb.tmp"
+        rm -f -- "${WORK}/single-verb.tmp"
       fi
     fi
 
@@ -1175,7 +1253,7 @@ step_restore_files() {
     shopt -s nullglob
     for f in "${EXTRACT}/files/quadlets/"*; do
       [[ -f "$f" && ! -L "$f" ]] || continue
-      cp -- "$f" "${HOME}/.config/containers/systemd/" || return $?
+      cp --remove-destination -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
     done
     shopt -u nullglob
   fi
@@ -1184,7 +1262,7 @@ step_restore_files() {
   shopt -s nullglob
   for f in "${EXTRACT}/files/stack/"*; do
     [[ -f "$f" && ! -L "$f" ]] || continue
-    cp -- "$f" "${HOME}/.config/stack/" || return $?
+    cp --remove-destination -- "$f" "${HOME}/.config/stack/$(basename -- "$f")" || return $?
   done
   shopt -u nullglob
 
@@ -1198,9 +1276,12 @@ step_restore_files() {
     if [[ "$rel" == files/env/* ]]; then
       dest_dir="$(dirname -- "$dest")"
       mkdir -p "$dest_dir" || return $?
-      cp -- "$src" "$dest" || return $?
+      cp --remove-destination -- "$src" "$dest" || return $?
       env_dests+=("$dest")
     elif [[ "$kind" == "dir" ]]; then
+      if [[ "$FORCE" == true && -L "$dest" ]]; then
+        rm -f -- "$dest" || return $?
+      fi
       mkdir -p "$dest" || return $?
       tar --no-same-owner -xzpf "$src" -C "$dest" || return $?
     else
@@ -1211,7 +1292,7 @@ step_restore_files() {
   done
 
   # 6. Restore bin/stack-backup.sh (0700)
-  cp -- "${EXTRACT}/bin/stack-backup.sh" "${HOME}/.local/bin/stack-backup.sh" || return $?
+  cp --remove-destination -- "${EXTRACT}/bin/stack-backup.sh" "${HOME}/.local/bin/stack-backup.sh" || return $?
   chmod 700 "${HOME}/.local/bin/stack-backup.sh" || return $?
 
   # 7. Restore files/systemd-user/*
@@ -1219,7 +1300,7 @@ step_restore_files() {
     shopt -s nullglob
     for f in "${EXTRACT}/files/systemd-user/"*; do
       [[ -f "$f" && ! -L "$f" ]] || continue
-      cp -- "$f" "${HOME}/.config/systemd/user/" || return $?
+      cp --remove-destination -- "$f" "${HOME}/.config/systemd/user/$(basename -- "$f")" || return $?
     done
     shopt -u nullglob
   fi
@@ -1567,8 +1648,17 @@ if (( ${#HC_URLS[@]} > 0 )); then
 
       hc_ok=false
       last_code="none"
-      for (( n = 0; n < hc_attempts; n++ )); do
-        code="$(curl "${curl_args[@]}" "$hc_url" 2>/dev/null || true)"
+      deadline=$((SECONDS + hc_attempts))
+      while true; do
+        remaining=$((deadline - SECONDS))
+        if (( remaining < 1 )); then
+          break
+        fi
+        connect_timeout=5
+        if (( remaining < connect_timeout )); then
+          connect_timeout="$remaining"
+        fi
+        code="$(curl "${curl_args[@]}" --connect-timeout "$connect_timeout" --max-time "$remaining" "$hc_url" 2>/dev/null || true)"
         if [[ -n "$code" ]]; then
           last_code="$code"
         fi
@@ -1576,9 +1666,10 @@ if (( ${#HC_URLS[@]} > 0 )); then
           hc_ok=true
           break
         fi
-        if (( n + 1 < hc_attempts )); then
-          sleep 1
+        if (( SECONDS >= deadline )); then
+          break
         fi
+        sleep 1
       done
 
       if [[ "$USE_FANCY" == true ]]; then
