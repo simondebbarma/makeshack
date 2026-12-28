@@ -1145,10 +1145,10 @@ HOME="$r2_home" PATH="${r2_bin}:${PATH}" MOCK_STATE_DIR="$r2_state" \
 
 r2_ev="${r2_state}/events.log"
 l_vol="$(line_of "$r2_ev" "podman volume import caddydata -")"
-l_db_start="$(line_of "$r2_ev" "systemctl --user start db.service")"
+l_db_start="$(line_of "$r2_ev" "systemctl --user restart db.service")"
 l_pg_ready="$(line_of "$r2_ev" "podman exec db pg_isready")"
 l_sql_restore="$(line_of "$r2_ev" "podman exec -i db sh -c")"
-l_app_start="$(line_of "$r2_ev" "systemctl --user start api.service caddy.service")"
+l_app_start="$(line_of "$r2_ev" "systemctl --user restart api.service caddy.service")"
 l_timer="$(line_of "$r2_ev" "systemctl --user enable --now stack-backup.timer")"
 l_curl="$(line_of "$r2_ev" "curl ")"
 
@@ -1237,7 +1237,7 @@ assert_eq "restore with spaces" "${r3_restore_argv[4]}" "restore preserves space
 assert_eq '$LITERAL' "${r3_restore_argv[5]}" 'restore preserves $LITERAL'
 assert_eq "-" "${r3_restore_argv[6]}" "restore preserves -"
 assert_contains "$(cat "${r3_state}/last_exec_i_stdin.bin")" "MOCK-DUMP:web-ctr" "command dump streamed to restore stdin"
-assert_contains "$(cat "${r3_state}/systemctl.log")" "[start] [web.service]" "systemd starts web.service not web-ctr.service"
+assert_contains "$(cat "${r3_state}/systemctl.log")" "[restart] [web.service]" "systemd starts web.service not web-ctr.service"
 assert_not_contains_file "${r3_state}/systemctl.log" "web-ctr.service" "must never start container_name.service"
 rpass "command hook argv fidelity + OCI fetch/verify/load + explicit 3rd-arg rclone.conf"
 
@@ -1274,7 +1274,7 @@ create_restore_mocks "$r4_bin" "$r4_state"
 HOME="$r4_home" PATH="${r4_bin}:${PATH}" MOCK_STATE_DIR="$r4_state" \
   "$RESTORE_SCRIPT" "$r4_archive" "$r1_key" >/dev/null
 
-assert_contains "$(cat "${r4_state}/systemctl.log")" "[start] [db.service]" "starts db.service"
+assert_contains "$(cat "${r4_state}/systemctl.log")" "[restart] [db.service]" "starts db.service"
 assert_not_contains_file "${r4_state}/systemctl.log" "pg-primary.service" "never starts pg-primary.service"
 assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec:pg-primary:pg_isready" "pg_isready targets pg-primary"
 assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec-i:pg-primary:sh" "psql restore targets pg-primary"
@@ -2508,7 +2508,7 @@ rpass "raw Postgres volume at a custom path skipped in favour of its dump"
 r40_home="${TEST_ROOT}/r40-home"
 mkdir -p "$r40_home"
 create_restore_mocks "${r40_home}-bin" "${r40_home}-state"
-sed -i '2i [[ "$*" != "--user start "* ]] || exit 5' "${r40_home}-bin/systemctl"
+sed -i '2i [[ "$*" != "--user restart "* || "$*" == *-volume.service ]] || exit 5' "${r40_home}-bin/systemctl"
 for r40_flag in "" --verbose; do
   rm -rf -- "${r40_home:?}/.config" "${r40_home:?}/.local"
   if r40_out="$(HOME="$r40_home" PATH="${r40_home}-bin:${PATH}" MOCK_STATE_DIR="${r40_home}-state" \

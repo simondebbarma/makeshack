@@ -2099,9 +2099,11 @@ step_restore_databases() {
   done
 
   mapfile -t db_svc_keys < <(printf '%s\n' "${db_svc_keys[@]}" | LC_ALL=C sort)
+  # Restart, so a service that is already running picks up the restored files.
+  # One call, so services that depend on each other restart only once.
+  printf 'Starting database/command services: %s\n' "${db_svc_keys[*]}"
+  systemctl --user restart "${db_svc_keys[@]/%/.service}" || return $?
   for svc_key in "${db_svc_keys[@]}"; do
-    printf 'Starting database/command service %s.service\n' "$svc_key"
-    systemctl --user start "${svc_key}.service" || return $?
     STARTED_SERVICES["$svc_key"]=1
   done
 
@@ -2219,7 +2221,8 @@ step_start_remaining_services() {
 
   if (( ${#start_units[@]} > 0 )); then
     printf 'Starting remaining services: %s\n' "${start_units[*]}"
-    systemctl --user start "${start_units[@]}" || return $?
+    # As above: 'start' would leave a running container on its old settings
+    systemctl --user restart "${start_units[@]}" || return $?
   else
     printf 'All declared services already started\n'
   fi

@@ -48,7 +48,7 @@ What `stack-restore.sh` does:
 - Pulls pinned image digests (re-tagging to the expected service tags, except for images your Quadlets already pin by digest, `image@<algorithm>:<digest>`) or downloads, decrypts, checksum-verifies, and loads `oci` archives from object storage.
   - The 3rd `[rclone-conf]` argument is **optional** when the backup contains zero `oci` archives, or when `files/stack/rclone.conf` was embedded in the archive (`include_rclone_conf = true`). There is no implicit `/tmp/rclone.conf` fallback.
 - Imports volumes, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
-  - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first.
+  - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first, then restarts every declared service so it uses the restored files.
   - `stack-restore.sh` **exits `0`** (with warnings and targeted `journalctl` hints) when post-start HTTP healthchecks fail or containers appear unhealthy/not running after restore, so automated callers should inspect output/logs or run their own readiness check.
 - Writes logs to `~/.cache/stack/stack-restore.log` (`0600`); pass `-v` / `--verbose` to stream output directly.
 
