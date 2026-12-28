@@ -635,6 +635,9 @@ create_mocks "$t8_bin" "$t8_state"
 cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t8_home}/.config/stack/backup.spec"
 mkdir -p "${t8_home}/.config/stack/site"
 printf '<h1>Hello</h1>\n' > "${t8_home}/.config/stack/site/index.html"
+for u in caddy.container caddydata.volume web.network; do
+  printf '# unit %s\n' "$u" > "${t8_home}/.config/containers/systemd/${u}"
+done
 
 if t8_out="$(HOME="$t8_home" PATH="${t8_bin}:${PATH}" MOCK_STATE_DIR="$t8_state" MOCK_FAIL_VOLUME_EXPORT=1 "$BACKUP_SCRIPT" 2>&1)"; then
   fail "expected failure when volume export fails"
@@ -679,6 +682,9 @@ for vflag in -v --verbose; do
   cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t10_home}/.config/stack/backup.spec"
   mkdir -p "${t10_home}/.config/stack/site"
   printf '<h1>Hello</h1>\n' > "${t10_home}/.config/stack/site/index.html"
+  for u in caddy.container caddydata.volume web.network; do
+    printf '# unit %s\n' "$u" > "${t10_home}/.config/containers/systemd/${u}"
+  done
 
   t10_out="$(HOME="$t10_home" PATH="${t10_bin}:${PATH}" MOCK_STATE_DIR="$t10_state" "$BACKUP_SCRIPT" "$vflag" 2>&1)"
   assert_contains "$t10_out" "==> [1/4]" "backup ${vflag} prints step 1 header"
@@ -686,6 +692,24 @@ for vflag in -v --verbose; do
   assert_file_missing "${t10_home}/.cache/stack/stack-backup.log" "backup ${vflag} skips log file"
 done
 pass "-v and --verbose mode stream steps without creating stack-backup.log"
+
+# -----------------------------------------------------------------------------
+# Test 11: A Quadlet declared in backup.spec but missing on disk aborts early
+# -----------------------------------------------------------------------------
+t11_home="${TEST_ROOT}/t11-home"
+t11_bin="${TEST_ROOT}/t11-bin"
+t11_state="${TEST_ROOT}/t11-state"
+setup_base_home "$t11_home"
+create_mocks "$t11_bin" "$t11_state"
+printf 'schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine:3\nunit\tapp.container\n' \
+  > "${t11_home}/.config/stack/backup.spec"
+
+if t11_out="$(HOME="$t11_home" PATH="${t11_bin}:${PATH}" MOCK_STATE_DIR="$t11_state" "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected backup to fail when a declared Quadlet is missing"
+fi
+assert_contains "$t11_out" "Missing Quadlet declared in backup.spec: ${t11_home}/.config/containers/systemd/app.container" "missing Quadlet reported"
+assert_file_missing "${t11_state}/uploads.log" "missing Quadlet must not upload a backup"
+pass "missing declared Quadlet aborts backup before any upload"
 
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
@@ -1842,7 +1866,7 @@ assert_eq "700" "$(stat -c '%a' "${r26_home}/.local/bin/stack-backup.sh")" "stac
 rpass "mode preservation roundtrip under umask 077 (0644 configs/units, 0600 secrets/spec/env, 0700 runner)"
 
 # -----------------------------------------------------------------------------
-# Restore Negative Test 27: validate_tar_archive rejects unsafe symlink,
+# Restore Negative Test 27: validate_tar_archive rejects root symlink,
 # unsafe hardlink, FIFO, block device, and socket entries (via ustar headers)
 # -----------------------------------------------------------------------------
 assert_inner_tar_rejected() {
@@ -1874,8 +1898,7 @@ assert_inner_tar_rejected() {
   assert_file_missing "${t_home}/.config" "rejected inner tar '${name}' must not write to ~/.config"
 }
 
-assert_inner_tar_rejected "symlink_abs" "badsym" "2" "/etc/passwd" "Unsafe symlink target"
-assert_inner_tar_rejected "symlink_dotdot" "badsym" "2" "a/../secret" "Unsafe symlink target"
+assert_inner_tar_rejected "symlink_root" "./" "2" "/etc" "Unsafe symlink at archive root"
 # Note: GNU tar -tvf (without -P) strips leading '/', '../', and 'a/../' from
 # hardlink targets; embedding ' link to /etc/passwd' exercises the 'h)' guard.
 assert_inner_tar_rejected "hardlink_abs" "badhl" "1" "foo link to /etc/passwd" "Unsafe hardlink target"
@@ -1883,7 +1906,7 @@ assert_inner_tar_rejected "hardlink_dotdot" "badhl" "1" "foo link to ../secret" 
 assert_inner_tar_rejected "fifo" "badfifo" "6" "" "Forbidden special file type 'p'"
 assert_inner_tar_rejected "block_dev" "badblk" "4" "" "Forbidden special file type 'b'"
 assert_inner_tar_rejected "socket" "badsock" "s" "" "Unsupported tar entry type '?'"
-rpass "validate_tar_archive rejects unsafe symlink, unsafe hardlink, FIFO, block device, and socket entries"
+rpass "validate_tar_archive rejects root symlink, unsafe hardlink, FIFO, block device, and socket entries"
 
 # -----------------------------------------------------------------------------
 # Restore Negative Test 28: missing rclone.conf when include_rclone_conf=false,
@@ -2151,5 +2174,99 @@ assert_eq "3" "$(cat "${t_dedup_state}/save_counter")" "dedup run 4 re-saves whe
 assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 4 uploads new OCI + bundle"
 assert_eq "600" "$(stat -c '%a' "${t_dedup_home}/.cache/stack/oci-save-cache.tsv")" "OCI save cache mode is 0600"
 pass "strategy=\"save\" deduplicates non-deterministic podman save archives by image ID"
+
+# -----------------------------------------------------------------------------
+# Restore Test 35: directories holding absolute and '../' symlinks roundtrip
+# -----------------------------------------------------------------------------
+r35_src="${TEST_ROOT}/r35-src"
+cp -a -- "$t4_home" "$r35_src"
+r35_site="${r35_src}/.config/stack/site"
+mkdir -p "${r35_site}/live"
+ln -s /etc/hostname "${r35_site}/abs"
+ln -s ../../shared/logo.png "${r35_site}/live/outside"
+ln -s index.html "${r35_site}/odd ] \$(name) -> x"
+r35_bbin="${TEST_ROOT}/r35-bbin"
+r35_bstate="${TEST_ROOT}/r35-bstate"
+create_mocks "$r35_bbin" "$r35_bstate"
+HOME="$r35_src" PATH="${r35_bbin}:${PATH}" MOCK_STATE_DIR="$r35_bstate" "$BACKUP_SCRIPT" >/dev/null
+r35_archive="$(find "${r35_bstate}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r35_home="${TEST_ROOT}/r35-home"
+r35_bin="${TEST_ROOT}/r35-bin"
+r35_state="${TEST_ROOT}/r35-state"
+mkdir -p "$r35_home"
+create_restore_mocks "$r35_bin" "$r35_state"
+HOME="$r35_home" PATH="${r35_bin}:${PATH}" MOCK_STATE_DIR="$r35_state" "$RESTORE_SCRIPT" "$r35_archive" "$r1_key" >/dev/null
+r35_out="${r35_home}/.config/stack/site"
+assert_eq "/etc/hostname" "$(readlink "${r35_out}/abs")" "absolute symlink restored"
+assert_eq "../../shared/logo.png" "$(readlink "${r35_out}/live/outside")" "'../' symlink restored"
+assert_eq "index.html" "$(readlink "${r35_out}/odd ] \$(name) -> x")" "oddly named symlink restored"
+rpass "directories holding absolute and '../' symlinks roundtrip"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Tests 36-37: symlinks cannot redirect writes, and the outer
+# archive still rejects unsafe symlink targets
+# -----------------------------------------------------------------------------
+r36_victim="${TEST_ROOT}/r36-victim"
+r36_tar="${TEST_ROOT}/r36.tar"
+mkdir -p "$r36_victim" "${TEST_ROOT}/r36-a" "${TEST_ROOT}/r36-b/evil"
+ln -s "$r36_victim" "${TEST_ROOT}/r36-a/evil"
+printf 'pwned\n' > "${TEST_ROOT}/r36-b/evil/pwned"
+tar -cf "$r36_tar" -C "${TEST_ROOT}/r36-a" ./evil
+tar -rf "$r36_tar" -C "${TEST_ROOT}/r36-b" ./evil/pwned
+gzip "$r36_tar"
+
+for case_name in inner outer; do
+  r36_dir="${TEST_ROOT}/r36-${case_name}"
+  mkdir -p "$r36_dir"
+  tar -xf "$r1_archive" -C "$r36_dir"
+  if [[ "$case_name" == inner ]]; then
+    cp -- "${r36_tar}.gz" "${r36_dir}/files/paths/000.tar.gz"
+    r36_expect="Unsafe entry below symlink 'evil'"
+  else
+    ln -s "$r36_victim" "${r36_dir}/files/evil"
+    r36_expect="Unsafe symlink target"
+  fi
+  rebuild_checksums "$r36_dir"
+  tar -cf "${r36_dir}.tar.age" -C "$r36_dir" .
+  r36_home="${TEST_ROOT}/r36-home-${case_name}"
+  mkdir -p "$r36_home"
+  create_restore_mocks "${r36_dir}-bin" "${r36_dir}-state"
+  if r36_out="$(HOME="$r36_home" PATH="${r36_dir}-bin:${PATH}" MOCK_STATE_DIR="${r36_dir}-state" "$RESTORE_SCRIPT" "${r36_dir}.tar.age" "$r1_key" 2>&1)"; then
+    fail "expected ${case_name} symlink attack to be rejected"
+  fi
+  assert_contains "$r36_out" "$r36_expect" "${case_name} symlink attack error"
+  assert_file_missing "${r36_home}/.config" "${case_name} symlink attack must not write to ~/.config"
+  assert_file_missing "${r36_victim}/pwned" "${case_name} symlink attack must not write through link"
+done
+rpass "writes through archived symlinks and unsafe outer symlinks rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Test 38: digest-pinned images are pulled by digest and never tagged;
+# archives missing a declared Quadlet still restore, with a warning
+# -----------------------------------------------------------------------------
+r38_dir="${TEST_ROOT}/r38-extract"
+r38_home="${TEST_ROOT}/r38-home"
+r38_digest="sha256:$(printf '5%.0s' {1..64})"
+mkdir -p "$r38_dir" "$r38_home"
+tar -xf "$r1_archive" -C "$r38_dir"
+{
+  printf 'app\tregistry.example:5000/team/app@%s\tnone\t-\t-\t-\n' "$r38_digest"
+  printf 'caddy\tdocker.io/library/caddy:2-alpine@%s\tdigest\tdocker.io/library/caddy@sha256:%s\t-\t-\n' \
+    "$r38_digest" "$(printf '1%.0s' {1..64})"
+} > "${r38_dir}/meta/images.tsv"
+rm -- "${r38_dir}/files/quadlets/web.network"
+rebuild_checksums "$r38_dir"
+tar -cf "${r38_dir}.tar.age" -C "$r38_dir" .
+create_restore_mocks "${r38_dir}-bin" "${r38_dir}-state"
+r38_out="$(HOME="$r38_home" PATH="${r38_dir}-bin:${PATH}" MOCK_STATE_DIR="${r38_dir}-state" "$RESTORE_SCRIPT" "${r38_dir}.tar.age" "$r1_key" 2>&1)" \
+  || fail "digest-pinned restore failed: ${r38_out}"
+r38_log="$(cat "${r38_dir}-state/podman.log")"
+assert_contains "$r38_log" "[pull] [docker.io/library/caddy@${r38_digest}]" "tag+digest image pulled by its pinned digest"
+assert_contains "$r38_log" "[pull] [registry.example:5000/team/app@${r38_digest}]" "registry port kept in pinned pull"
+assert_not_contains "$r38_log" "[tag]" "digest-pinned images must not be tagged"
+assert_not_contains "$r38_out" "mutable tag" "digest-pinned image is not reported as mutable"
+assert_contains "$r38_out" "Quadlet 'web.network' is declared in backup.spec but missing" "missing Quadlet warning"
+rpass "digest-pinned images restore without tagging; missing Quadlet warns"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

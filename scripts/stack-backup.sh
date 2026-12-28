@@ -833,6 +833,11 @@ for svc_key in "${SVC_KEYS[@]}"; do
   fi
 done
 
+# A backup without a declared Quadlet cannot restore that service
+for unit in "${UNITS[@]}"; do
+  [[ -f "${QUADLET_DIR}/${unit}" ]] || die "Missing Quadlet declared in backup.spec: ${QUADLET_DIR}/${unit} (run 'makeshack apply' to regenerate units and backup.spec)"
+done
+
 mkdir -p "${HOME}/.cache"
 if [[ "$VERBOSE" != true ]]; then
   init_log
@@ -1056,9 +1061,7 @@ step_export_volumes_and_configs() {
 
   # files/quadlets/
   for unit in "${UNITS[@]}"; do
-    if [[ -f "${QUADLET_DIR}/${unit}" ]]; then
-      cp -p -- "${QUADLET_DIR}/${unit}" "${PAYLOAD}/files/quadlets/${unit}" || return $?
-    fi
+    cp -p -- "${QUADLET_DIR}/${unit}" "${PAYLOAD}/files/quadlets/${unit}" || return $?
   done
 
   # files/systemd-user/

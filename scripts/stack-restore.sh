@@ -329,16 +329,32 @@ validate_regular_file() {
   fi
 }
 
-# Pre-validate a tar archive (.tar or .tar.gz) before extraction
+normalize_entry_name() {
+  local p="/$1/"
+  while [[ "$p" == *"/./"* ]]; do p="${p//\/.\//\/}"; done
+  while [[ "$p" == *"//"* ]]; do p="${p//\/\//\/}"; done
+  p="${p#/}"
+  NORMALIZED_ENTRY="${p%/}"
+}
+
+# Pre-validate a tar archive (.tar or .tar.gz) before extraction.
+#
+# With links=any, symlinks may point anywhere, because backed-up directories
+# legitimately contain absolute and '../' links. That is safe only because no
+# entry may be extracted *through* a symlink from the same archive (checked
+# below), so a link can never redirect a write outside the destination.
 validate_tar_archive() {
   local archive="$1"
   local mode="$2"
   local label="$3"
+  local links="${4:-strict}"
   local list_flag="-tf"
   local verb_flag="-tvf"
   local list_tmp="${WORK}/tar-list.tmp"
   local verb_tmp="${WORK}/tar-verb.tmp"
-  local entry line ftype target rest
+  local entry line ftype target rest ancestor i=0
+  local -a entries=()
+  local -A symlinks=()
 
   if [[ "$mode" == "gzip" ]]; then
     list_flag="-tzf"
@@ -355,15 +371,30 @@ validate_tar_archive() {
     if has_dotdot_segment "$entry"; then
       die "Unsafe '..' path component in ${label}: ${entry}"
     fi
+    normalize_entry_name "$entry"
+    entries+=("$NORMALIZED_ENTRY")
   done < "$list_tmp"
 
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     ftype="${line:0:1}"
+    # Both listings print one line per entry in the same order.
+    if (( i >= ${#entries[@]} )); then
+      die "Inconsistent tar listings for ${label}"
+    fi
+    entry="${entries[$i]}"
+    i=$((i + 1))
     case "$ftype" in
       -|d)
         ;;
       l)
+        if [[ -z "$entry" ]]; then
+          die "Unsafe symlink at archive root in ${label}: ${line}"
+        fi
+        symlinks["$entry"]=1
+        if [[ "$links" == "any" ]]; then
+          continue
+        fi
         if [[ "$line" != *" -> "* ]]; then
           die "Malformed symlink entry in ${label}: ${line}"
         fi
@@ -397,6 +428,21 @@ validate_tar_archive() {
         ;;
     esac
   done < "$verb_tmp"
+
+  if (( i != ${#entries[@]} )); then
+    die "Inconsistent tar listings for ${label}"
+  fi
+  if (( ${#symlinks[@]} > 0 )); then
+    for entry in "${entries[@]}"; do
+      ancestor="$entry"
+      while [[ "$ancestor" == */* ]]; do
+        ancestor="${ancestor%/*}"
+        if [[ -n "${symlinks[$ancestor]+x}" ]]; then
+          die "Unsafe entry below symlink '${ancestor}' in ${label}: ${entry}"
+        fi
+      done
+    done
+  fi
 
   rm -f -- "$list_tmp" "$verb_tmp"
 }
@@ -566,6 +612,7 @@ RCLONE_CONF=""
 BACKUP_BUCKET=""
 declare -A STARTED_SERVICES=()
 declare -a NONE_IMAGE_WARNINGS=()
+declare -a MISSING_UNIT_WARNINGS=()
 
 validate_format_txt() {
   local format_file="$1"
@@ -1147,7 +1194,7 @@ step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
   local find_list="${WORK}/extracted-files.nul"
   local bad_list="${WORK}/extracted-unexpected.nul"
-  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit
   local -A csum_seen=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
@@ -1243,6 +1290,14 @@ step_verify_checksums_and_spec() {
     fi
   done
 
+  # Archives from older runners may lack a declared Quadlet. Warn rather than
+  # refuse, so the data in them can still be recovered.
+  for unit in "${UNITS[@]}"; do
+    if [[ ! -f "${EXTRACT}/files/quadlets/${unit}" ]]; then
+      MISSING_UNIT_WARNINGS+=("Quadlet '${unit}' is declared in backup.spec but missing from this archive; recreate it in ~/.config/containers/systemd")
+    fi
+  done
+
   check_no_overwrites
 }
 
@@ -1262,7 +1317,7 @@ step_restore_files() {
     src="${EXTRACT}/${rel}"
 
     if [[ "$rel" == files/paths/* ]]; then
-      validate_tar_archive "$src" gzip "$rel"
+      validate_tar_archive "$src" gzip "$rel" any
       if [[ "$kind" == "file" ]]; then
         expected_base="$(basename -- "$dest")"
         entry_count=0
@@ -1451,6 +1506,19 @@ step_fetch_load_images() {
     ref="${IMG_REFS[$i]}"
     sha="${IMG_SHAS[$i]}"
     dest_spec="${IMG_DESTS[$i]}"
+
+    # Digest-pinned service images: pull exactly that digest. Podman refuses to
+    # tag a digest reference, and the Quadlet resolves it without a tag.
+    if [[ "$kind" != "oci" && "$expected_tag" == *@sha256:* ]]; then
+      ref="${expected_tag%%@*}"
+      if [[ "${ref##*/}" == *:* ]]; then
+        ref="${ref%:*}"
+      fi
+      ref="${ref}@${expected_tag#*@}"
+      printf 'Pulling digest-pinned image %s: %s\n' "$img_id" "$ref"
+      podman pull "$ref" || return $?
+      continue
+    fi
 
     case "$kind" in
       oci)
@@ -1707,7 +1775,7 @@ run_step "[5/7] Restoring named volumes" step_restore_volumes
 run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
 run_step "[7/7] Starting remaining services and enabling backup timer" step_start_remaining_services
 
-for w in "${NONE_IMAGE_WARNINGS[@]}"; do
+for w in "${MISSING_UNIT_WARNINGS[@]}" "${NONE_IMAGE_WARNINGS[@]}"; do
   print_warn "$w"
 done
 
