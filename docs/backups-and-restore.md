@@ -1,90 +1,97 @@
 # Backups and Restore
 
-Makeshack treats backups as plain, encrypted POSIX archives pushed to S3-compatible object storage—with zero dependency on the `makeshack` binary for recovery.
+Plain, encrypted POSIX archives pushed to S3-compatible object storage—with zero dependency on the `makeshack` binary for recovery.
 
 ## Trust model
 
-- **Public key on the server, private key offline.** Only `~/.config/stack/backup.pub` (`age1...`) belongs on the host. Your `age` private key (`AGE-SECRET-KEY-...`) stays offline in a password manager, encrypted USB, or paper copy.
-- **Compromised server ≠ compromised backup history.** Combined with Object Lock / immutability on the bucket, an attacker with root on the server can neither decrypt past backups nor delete locked archives.
-- **Independent recovery.** A blank host needs only stock Linux tools (`podman`, `passt`, `uidmap`, `age`, `rclone`), your offline `age` private key, and (when restoring OCI archives) bucket read credentials.
+- **Public key on the server, private key offline:** only `~/.config/stack/backup.pub` (`age1...`) lives on the host; `AGE-SECRET-KEY-...` stays offline.
+- **Compromised server ≠ compromised history:** combined with Object Lock / immutability, root on the host can neither decrypt past backups nor delete locked archives.
+- **Independent recovery:** a blank host needs only stock Linux tools (`podman`, `passt`, `uidmap`, `age`, `rclone`), your offline `age` key, and (when restoring external OCI archives) bucket read credentials.
+
+---
 
 ## Manifest-driven workflow (`v0.2.0`)
 
-Backups are declared under `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`):
+Declare `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`), then run two steps:
 
 1. **`makeshack apply`** renders three `# managed-by: makeshack` files:
-   - `~/.config/stack/backup.spec` — deterministic TSV manifest (`schema\t1`) listing remote settings, units, env files, paths, volumes, database hooks, image strategies, and healthchecks.
-   - `~/.config/systemd/user/stack-backup.service` — `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh`.
-   - `~/.config/systemd/user/stack-backup.timer` — daily (or custom `OnCalendar=`) user timer driven by `schedule`, `persistent`, and `randomized_delay`.
-2. **`scripts/setup-backup.sh`** sets up credentials and installs the generic runner:
-   - Creates `~/.config/stack/backup.pub`, `rclone.conf`, and `backup.env` (`0600`).
-   - When `~/.config/stack/backup.spec` exists, installs the generic `stack-backup.sh` to `~/.local/bin/stack-backup.sh` (`0700`, from the local clone or verified against `SHA256SUMS.txt` on GitHub Releases). It never overwrites existing `stack-backup.{service,timer}` files (managed or unmanaged).
-   - When both unit files exist **and are managed** (regular files starting with `# managed-by: makeshack`, not symlinks), offers `[Y/n]` to run `systemctl --user daemon-reload && systemctl --user enable --now stack-backup.timer`; otherwise warns and skips the prompt.
-   - When `backup.spec` does **not** exist, keeps existing credentials, skips installing `stack-backup.sh` and units (legacy demo templates are no longer installed), and warns if unmanaged `v0.1.10` `stack-backup.{service,timer}` files are present.
 
-See the [Schema Reference](schema.md#backup-schema_version--020) and opt-in examples:
+   | File | Mode | Role |
+   | :--- | :--- | :--- |
+   | `~/.config/stack/backup.spec` | `0600` | Deterministic TSV manifest (`schema\t1`) of remotes, units, paths, volumes, DB hooks, images, and healthchecks |
+   | `~/.config/systemd/user/stack-backup.service` | `0644` | `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh` |
+   | `~/.config/systemd/user/stack-backup.timer` | `0644` | User timer driven by `schedule`, `persistent`, and `randomized_delay` |
 
-- [`examples/makeshack.backup-static-site.toml`](../examples/makeshack.backup-static-site.toml)
-- [`examples/makeshack.backup-app-db.toml`](../examples/makeshack.backup-app-db.toml)
-- [`examples/makeshack.backup-multi-app.toml`](../examples/makeshack.backup-multi-app.toml)
+2. **`scripts/setup-backup.sh`** writes credentials and installs the runner:
+   - Creates `backup.pub`, `rclone.conf`, and `backup.env` (`0600`).
+   - When `backup.spec` exists, installs `stack-backup.sh` (`0700`, verified against `SHA256SUMS.txt` when fetched remotely). Never overwrites existing unit files.
+   - When both unit files exist **and are managed** (regular files starting with `# managed-by: makeshack`, not symlinks), offers `[Y/n]` to enable and start `stack-backup.timer`.
+   - When `backup.spec` does **not** exist, keeps credentials, skips installing `stack-backup.sh`/units, and warns if unmanaged `v0.1.10` units are present.
+
+See [Schema Reference](schema.md#backup-schema_version--020) and examples:
+[`backup-static-site`](../examples/makeshack.backup-static-site.toml) · [`backup-app-db`](../examples/makeshack.backup-app-db.toml) · [`backup-multi-app`](../examples/makeshack.backup-multi-app.toml)
+
+---
 
 ## Guided setup (`scripts/setup-backup.sh`)
 
-Run `scripts/setup-backup.sh` to create the three credential/config files that `makeshack check` probes:
-
-- `~/.config/stack/backup.pub` (`0600`) — `age` public key only
-- `~/.config/stack/rclone.conf` (`0600`) — S3-compatible `[backups]` remote
-- `~/.config/stack/backup.env` (`0600`) — `BACKUP_BUCKET=<bucket>`
+Creates the three files probed by `makeshack check`: `~/.config/stack/backup.pub`, `rclone.conf`, and `backup.env` (all `0600`; `backup.env` holds `BACKUP_BUCKET=<bucket>`).
 
 ### `age` key modes
 
-1. **Paste an existing `age1...` public key (recommended default).** Generate the keypair offline on your own machine (`age-keygen -o makeshack-backup.key`) and paste only the public key. The private key never touches the server. You can even paste an `age1...` key directly at the `[1/2]` menu prompt—`setup-backup.sh` detects and validates it automatically.
-2. **Generate a new keypair on this host.** `age-keygen` runs strictly in memory (never written to disk), prints the private key once, warns about terminal scrollback / SSH / tmux logs, and requires `[y/N]` confirmation before writing `backup.pub`. Answering anything other than `y` aborts without writing any file.
+| Mode | Behavior |
+| :--- | :--- |
+| **1. Paste existing `age1...` public key *(recommended)*** | Generate offline (`age-keygen -o makeshack-backup.key`) and paste only the public key. Can be pasted directly at the `[1/2]` menu prompt. |
+| **2. Generate on this host** | Runs `age-keygen` strictly in memory, prints the private key once with a scrollback/tmux warning, and requires `[y/N]` confirmation before writing `backup.pub`. |
 
-Both modes verify the public key with `printf '' | age -r "$PUBKEY" >/dev/null`. Invalid menu selections retry inline instead of aborting.
+Both modes validate the key with `printf '' | age -r "$PUBKEY" >/dev/null`. Invalid menu selections retry inline.
 
 ### Storage providers
 
-`setup-backup.sh` always configures the remote header as `[backups]` using `type = s3` and `env_auth = false` (if you customize `[backup].remote` in `makeshack.toml`—for example `remote = "offsite"` or `remote = "b2-prod"`—rename `[backups]` to `[<remote>]` in `~/.config/stack/rclone.conf` and in any `/tmp/rclone.conf` used during restore):
+`setup-backup.sh` writes the remote header as `[backups]` with `type = s3` and `env_auth = false`. *(If you customize `[backup].remote` in `makeshack.toml`, rename `[backups]` to `[<remote>]` in `rclone.conf`.)*
 
-- **Cloudflare R2 (default):** `provider = Cloudflare`, `region = auto`, `acl = private`, `endpoint = https://<account-id>.r2.cloudflarestorage.com`. If you paste an endpoint with a trailing `/<bucket>` path, `setup-backup.sh` offers to strip it automatically.
-- **Backblaze B2 (S3-compatible API):** `provider = Other`, `endpoint = https://s3.<region>.backblazeb2.com`.
-- **Generic S3-compatible (MinIO, Wasabi, Hetzner, etc.):** `provider = Other`, optional `region`, custom `http://` or `https://` endpoint.
+| Provider | Key settings written |
+| :--- | :--- |
+| **Cloudflare R2 *(default)*** | `provider = Cloudflare`, `region = auto`, `acl = private`, `endpoint = https://<account-id>.r2.cloudflarestorage.com` *(offers to strip trailing `/<bucket>`)* |
+| **Backblaze B2 (S3 API)** | `provider = Other`, `endpoint = https://s3.<region>.backblazeb2.com` |
+| **Generic S3** *(MinIO, Wasabi, Hetzner, …)* | `provider = Other`, optional `region`, custom `http://` or `https://` endpoint |
 
-Secrets are entered with `read -r -s` (no echo). Before writing `rclone.conf` and `backup.env`, `setup-backup.sh` prints a summary (with the secret hidden) and asks for `[Y/n]` confirmation; answering `n` lets you re-enter the fields without exiting. When using a bucket-scoped token (default `Y`), `no_check_bucket = true` is added so `rclone` doesn't fail on missing account-level bucket creation/check permissions.
+Secrets are read with `read -r -s` (no echo). Before writing, `setup-backup.sh` prints a summary (secret hidden) and asks `[Y/n]` (answering `n` lets you re-enter fields). Bucket-scoped tokens (default `Y`) add `no_check_bucket = true`.
 
 > **Verification status:** Real-bucket compatibility of `provider = Cloudflare` and `no_check_bucket = true` on Ubuntu 26.04's `rclone v1.60.1-DEV` is **verified against Cloudflare R2** (smoke test, backup upload, and restore download, including `strategy = "save"` OCI archives and Postgres dump/restore). Backblaze B2 and generic S3 testing on `rclone v1.60.1-DEV` remain **pending**.
 
-At the end of remote setup, `setup-backup.sh` offers an optional connectivity smoke test:
+At the end, `setup-backup.sh` offers a smoke test (keeping config files on failure, since strictly write-only tokens may fail listing while uploads succeed):
 
 ```bash
 rclone --config ~/.config/stack/rclone.conf lsf --max-depth 1 "backups:<bucket>"
 ```
 
-If the test fails, your config files are kept (strictly write-only tokens may fail listing while uploads still work).
+---
 
 ## Migrating from `v0.1.10` to `v0.2.0`
 
 1. **Bump `schema_version = "0.2.0"` and add `[backup]`** to `makeshack.toml`.
-   - `makeshack apply` intentionally does **not** read `env_files` during validation/rendering. If `POSTGRES_USER` or `POSTGRES_DB` lives only inside a `.env` file rather than inline `[services.<svc>].env`, set `user` and `database` explicitly under `[backup.databases.<id>]`.
-   - Review any warnings about external bind mounts (cover them with `paths` or `exclude_paths`) or `localhost/*` images (declare them under `[backup.images.<id>]`).
-2. **Inspect and remove the old unmanaged `v0.1.10` demo units** before running `makeshack apply`:
+   - `makeshack apply` does **not** read `env_files`. If `POSTGRES_USER` or `POSTGRES_DB` lives only in `.env`, set `user` and `database` explicitly under `[backup.databases.<id>]`.
+   - Review warnings about external bind mounts (`paths` / `exclude_paths`) or `localhost/*` images (`[backup.images.<id>]`).
+2. **Remove the old unmanaged `v0.1.10` demo units:**
    ```bash
    rm -f ~/.config/systemd/user/stack-backup.service ~/.config/systemd/user/stack-backup.timer
    ```
-   Prefer targeted removal of those two files over `makeshack apply --force`, because `--force` applies globally to **all** target files—including `Caddyfile` and Quadlets. If you do use `--force`, run `makeshack apply --dry-run` first to review every file it would replace.
+   > Prefer targeted removal over `makeshack apply --force`, because `--force` applies globally to `Caddyfile` and Quadlets too.
 3. **Apply and install the generic runner:**
    ```bash
    makeshack apply
    bash scripts/setup-backup.sh
    ```
-   (On fresh logins where `~/.local/bin` is not yet on `PATH`, run `~/.local/bin/makeshack apply`.)
+   *(If `~/.local/bin` isn't on `PATH` yet, run `~/.local/bin/makeshack apply`.)*
 
-Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-restore.sh`—see [RESTORE.md](../RESTORE.md).
+Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-restore.sh` — see [RESTORE.md](../RESTORE.md).
+
+---
 
 ## SQLite in `v0.2.0`
 
-First-class `kind = "sqlite"` is planned for `v0.2.1` and is currently rejected during schema validation. In `v0.2.0`, use `kind = "command"` with a WAL-safe backup into a cleaned-up temp file (avoid `.backup '/dev/stdout'`, since SQLite's `.backup` expects a seekable file path on many builds) or use `.dump` for SQL text:
+First-class `kind = "sqlite"` is planned for `v0.2.1` and rejected during schema validation. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
 
 ```toml
 [backup.databases.app_sqlite]
@@ -94,20 +101,21 @@ dump_cmd = ["sh", "-c", "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT && sqlite3 
 restore_cmd = ["sh", "-c", "tmp=$(mktemp /data/.app.db.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && cat > \"$tmp\" && rm -f /data/app.db-wal /data/app.db-shm && mv -f \"$tmp\" /data/app.db"]
 ```
 
-> **WAL & volume ordering caveat:**
-> - Either stop the writer before dumping or use a WAL-safe online backup mechanism (`.backup`), so the dump is consistent with active `-wal`/`-shm` sidecar files.
-> - Remember that `volumes/` snapshots happen alongside `databases/` dumps. If the SQLite database lives inside a backed-up named volume, raw database and `-wal`/`-shm` files restored from that volume can **shadow** the logical dump restored by `restore_cmd`. Either exclude that volume (`exclude_volumes`) when it holds only the SQLite DB, or ensure `restore_cmd` replaces/removes stale `-wal` and `-shm` files cleanly.
+> **WAL & volume ordering caveat:** Stop writers or use `.backup` for consistency with `-wal`/`-shm` sidecars. Named volume snapshots restore alongside logical dumps, so stale volume files can shadow `restore_cmd` output—either exclude a DB-only volume with `exclude_volumes` or remove `-wal`/`-shm` in `restore_cmd`.
+
+---
 
 ## Bucket layout and archive structure
 
-Object storage uses two distinct prefixes:
+| Prefix | Contents |
+| :--- | :--- |
+| `backups/stack-<timestamp>.tar.age` | Encrypted data bundle (`format_version=2`, `spec_version=1`) |
+| `images/<service_key>-<sha256>.oci.tar.age` | Content-addressed OCI archive uploaded **before** the data bundle and deduplicated via `rclone lsf` (`<service_key>` is the `[services.<key>]` key) |
 
-- `backups/stack-<timestamp>.tar.age` — encrypted data bundle (`format_version=2`, `spec_version=1`).
-- `images/<service_key>-<sha256>.oci.tar.age` — content-addressed OCI archive uploaded **before** the data bundle and deduplicated via `rclone lsf`. `<service_key>` is the `[services.<key>]` key (not `[backup.images.<key>]` if those differ).
+> **Critical retention rule:** Scope lifecycle expiry (e.g. 30–90 days) **strictly to `backups/`**. Expiring `images/` breaks restores of older backups. On Cloudflare R2, keep the **Default Multipart Abort Rule** enabled.
 
-> **Critical retention rule:** Scope any age-based lifecycle expiry (e.g. 30–90 days) **strictly to the `backups/` prefix**. Never expire `images/` on the same schedule, or older backups will point to missing OCI archives. On Cloudflare R2, keep the **Default Multipart Abort Rule** enabled.
-
-Inside a decrypted `v0.2.0` bundle:
+<details>
+<summary>Decrypted archive layout</summary>
 
 ```text
 meta/
@@ -130,33 +138,39 @@ bin/
   stack-backup.sh       # copy of the runner script that produced the archive
 ```
 
-## Restore safety checks and clean-room recovery
+</details>
 
-Follow the standalone runbook at the repository root when restoring onto a blank host:
+---
 
-- [**RESTORE.md**](../RESTORE.md) — zero dependency on the `makeshack` binary.
+## Restore safety checks & clean-room recovery
 
-Before writing anything to `$HOME` or external paths, `stack-restore.sh` enforces:
+Follow [**RESTORE.md**](../RESTORE.md) on a blank host (zero dependency on `makeshack`). Before writing anything, `stack-restore.sh` enforces:
 
-- **Checksum verification:** validates `meta/checksums.sha256` against every file under `databases/`, `volumes/`, `files/`, and `bin/` plus `meta/images.tsv` and `meta/paths.tsv` (excluding `meta/format.txt`, which is validated separately, and `meta/checksums.sha256` itself), and verifies required entries (`meta/images.tsv`, `meta/paths.tsv`, `files/stack/backup.spec`, `files/stack/backup.pub`, `files/stack/backup.env`, `bin/stack-backup.sh`, `files/stack/rclone.conf` when `include_rclone_conf = true`, and declared stack/volume/database files) are listed before restoration starts.
-- **Outer and inner tarball checks:** rejects absolute paths (`/*`), `..` traversal components, unsafe symlink/hardlink targets, and forbidden special file types (block/char devices, FIFOs, sockets). Single-file `files/paths/*` archives must contain exactly one matching regular file entry.
-- **Rootless writability pre-check:** verifies every target directory, file, and OCI destination (both custom `archive` paths for `strategy = "file"` and default `~/.local/share/stack/images/<service_key>.oci.tar` for `strategy = "save"`, including absolute `paths` outside `$HOME`) is writable by the unprivileged user before modifying the filesystem.
-- **File modes, no silent overwrites, and symlink traversal:** restores `0600` on `backup.spec`, `backup.pub`, `backup.env`, `rclone.conf`, and `files/env/*`, `0700` on `stack-backup.sh`, and preserves original modes (e.g. `0644`) on `Caddyfile`, Quadlets, systemd-user units, and `files/paths/*` via `cp -p` / `tar -xzpf` under `umask 077`. Without `--force`, Quadlets refuse any existing file or symlink (`-e` / `-L`, including 0-byte files); stack files, env files, file-kind `paths`, systemd-user units, custom `oci_dest` targets (`strategy = "file"`), and `stack-backup.sh` refuse non-empty files or symlinks (`-s` / `-L`); and directory targets refuse symlinks (`-L`). Default `~/.local/share/stack/images/<service_key>.oci.tar` targets (`strategy = "save"`) are replaced via `mv -f` even without `--force`. When `--force` is passed, copied files (Quadlets, `files/stack/*`, `files/env/*`, `files/systemd-user/*`, `bin/stack-backup.sh`) are replaced with `cp --remove-destination`, file-kind `files/paths/*` extract with `tar --no-same-owner -xzpf`, OCI targets move with `mv -f`, and existing directory symlinks are unlinked before extraction so `--force` never writes through symlinks. Note that restoring with `--force` onto a host with running containers imports volumes without stopping those containers first.
-- **Bounded HTTP healthchecks and exit status:** validates `http://`/`https://` URLs and clamps `curl`'s `--connect-timeout` (max 5s) and `--max-time` to the remaining `timeout_secs` budget. Set `service` on `[[backup.healthchecks]]` to get a targeted `journalctl` hint if an HTTP check fails while containers still appear `running`. Note that `stack-restore.sh` **exits `0`** (with warnings and targeted `journalctl` hints) when post-start HTTP healthchecks fail or containers appear unhealthy/not running after restore, so automated callers should inspect output/logs or run their own readiness check.
+| Check | Guarantee |
+| :--- | :--- |
+| **Checksums** | Verifies `meta/checksums.sha256` against `databases/`, `volumes/`, `files/`, `bin/`, `meta/images.tsv`, and `meta/paths.tsv` (excluding `meta/format.txt`, validated separately, and `meta/checksums.sha256` itself). Requires core metadata, `backup.{spec,pub,env}`, `stack-backup.sh`, `rclone.conf` (when `include_rclone_conf = true`), and declared stack/volume/DB entries. |
+| **Tarball safety** | Rejects absolute paths (`/*`), `..` traversal, unsafe symlink/hardlink targets, and device/FIFO/socket entries. Single-file `files/paths/*` archives must contain one matching regular file. |
+| **Writability pre-check** | Verifies every target dir, file, external absolute path, and OCI destination (`strategy = "file"` custom path or `strategy = "save"` default `~/.local/share/stack/images/<service_key>.oci.tar`) is writable by the unprivileged user. |
+| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh`; preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes). |
+| **Healthchecks & exit status** | Validates `http://`/`https://` URLs and clamps `curl` `--connect-timeout` (max 5s) and `--max-time` to `timeout_secs`. Set `service` on `[[backup.healthchecks]]` for targeted `journalctl` hints. **Exits `0`** with warnings on post-start check failures—inspect output/logs in automation. |
 
-## Quiet output, logs, and troubleshooting
+---
 
-`scripts/setup-host.sh`, `scripts/stack-backup.sh`, and `scripts/stack-restore.sh` stay quiet by default and capture detailed output to `0600` log files under `~/.cache/stack/` (with `umask 077`, overwritten on each run):
+## Logs and troubleshooting
 
-- `~/.cache/stack/setup-host.log` (never created during `--check-only`)
-- `~/.cache/stack/stack-backup.log`
-- `~/.cache/stack/stack-restore.log`
+Helper scripts stay quiet by default, accept `-v`/`--verbose` (`MAKESHACK_VERBOSE=1`), and write `0600` logs (overwritten per run):
 
-On failure, each script prints the last 25 lines of its log and the full log path. Pass `-v` / `--verbose` (or set `MAKESHACK_VERBOSE=1`) to stream output directly. `makeshack backup --verbose` streams step summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager` while raw command logs remain in `~/.cache/stack/stack-backup.log`.
+| Script | Log file |
+| :--- | :--- |
+| `setup-host.sh` | `~/.cache/stack/setup-host.log` *(skipped under `--check-only`)* |
+| `stack-backup.sh` | `~/.cache/stack/stack-backup.log` |
+| `stack-restore.sh` | `~/.cache/stack/stack-restore.log` |
 
-Common checks:
+On failure, each script prints the last 25 lines and full log path. `makeshack backup --verbose` streams step summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager`.
 
-- **Runner / spec mismatch:** run `~/.local/bin/stack-backup.sh --spec-version` (expects `1`) and inspect the `schema` line in `~/.config/stack/backup.spec`. Re-run `makeshack apply` if `backup.spec` is missing or stale.
-- **Backup failure details:** inspect `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`.
-- **Restore failure details:** inspect `~/.cache/stack/stack-restore.log`. For legacy `v0.1.x` archives containing `manifest.txt` without `files/stack/backup.spec`, use the pinned `v0.1.10` `stack-restore.sh` release asset.
-- **Missing `[rclone-conf]` on restore:** required only when the archive references `oci` image archives and `files/stack/rclone.conf` was not embedded (`include_rclone_conf = false`) (or already present at `~/.config/stack/rclone.conf` on an existing host).
+| Symptom | Check |
+| :--- | :--- |
+| Runner / spec mismatch | `~/.local/bin/stack-backup.sh --spec-version` (expects `1`) vs `schema` in `~/.config/stack/backup.spec`; re-run `makeshack apply` if stale. |
+| Backup failed | `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`. |
+| Restore failed | `~/.cache/stack/stack-restore.log`. For legacy `v0.1.x` archives (`manifest.txt`, no `backup.spec`), use pinned `v0.1.10` `stack-restore.sh`. |
+| Missing `[rclone-conf]` | Required only when restoring `oci` image archives and `files/stack/rclone.conf` wasn't embedded (`include_rclone_conf = false`) or already present on the host. |
