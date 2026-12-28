@@ -1187,6 +1187,65 @@ step_decrypt_validate_outer() {
   validate_regular_file "${EXTRACT}/files/stack/backup.spec" "files/stack/backup.spec"
 }
 
+# Logical dumps only load into an empty database. Refuse up front when a
+# Postgres service would start on existing data, instead of failing in step 6
+# after files and volumes were already replaced. Applies with --force too.
+check_postgres_targets_empty() {
+  local i db_id svc_key unit_file line spec src dest name vol_unit where dir listing rc hint
+
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    svc_key="${CONTAINER_TO_SVC[${DB_PG_CONTAINERS[$i]}]}"
+    unit_file="${EXTRACT}/files/quadlets/${svc_key}.container"
+    [[ -f "$unit_file" ]] || continue
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" == Volume=*:* ]] || continue
+      spec="${line#Volume=}"
+      src="${spec%%:*}"
+      dest="${spec#*:}"
+      dest="${dest%%:*}"
+      dest="${dest%/}"
+      [[ "$dest" == "/var/lib/postgresql" || "$dest" == "/var/lib/postgresql/data" ]] || continue
+
+      if [[ "$src" == /* || "$src" == %h/* ]]; then
+        dir="$(resolve_path_spec "$src" "files/quadlets/${svc_key}.container")"
+        [[ -d "$dir" ]] || continue
+        where="directory '${dir}'"
+        hint="move that directory away"
+      else
+        name="$src"
+        if [[ "$src" == *.volume ]]; then
+          name="systemd-${src%.volume}"
+          vol_unit="${EXTRACT}/files/quadlets/${src}"
+          if [[ -f "$vol_unit" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              [[ "$line" == VolumeName=* ]] && name="${line#VolumeName=}"
+            done < "$vol_unit"
+          fi
+        fi
+        rc=0
+        podman volume exists "$name" || rc=$?
+        if (( rc == 1 )); then
+          continue
+        elif (( rc != 0 )); then
+          die "Could not check for existing Postgres volume '${name}' (podman exit ${rc})"
+        fi
+        dir="$(podman volume inspect --format '{{.Mountpoint}}' "$name")" \
+          || die "Could not inspect Postgres volume '${name}'"
+        where="volume '${name}'"
+        hint="run: podman volume rm ${name}"
+      fi
+
+      # Data files belong to a mapped container user, so list them in its namespace
+      listing="$(podman unshare ls -A -- "$dir")" || die "Could not list Postgres ${where}"
+      if [[ -n "$listing" ]]; then
+        die "Postgres database '${db_id}' already has data in ${where}, and its dump can only be restored into an empty database (even with --force). Nothing was changed. Back up that data if you need it, stop ${svc_key}.service, then ${hint}"
+      fi
+    done < "$unit_file"
+  done
+}
+
 # -----------------------------------------------------------------------------
 # Step 2: Verify checksums & validate spec/metadata
 # -----------------------------------------------------------------------------
@@ -1299,6 +1358,7 @@ step_verify_checksums_and_spec() {
   done
 
   check_no_overwrites
+  check_postgres_targets_empty
 }
 
 # -----------------------------------------------------------------------------

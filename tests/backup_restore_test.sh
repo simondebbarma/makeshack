@@ -781,6 +781,10 @@ case "${1:-}" in
       vol="${3:-}"
       cat > "${state}/imported-${vol}.tar"
       printf '%s\n' "$vol" >> "${state}/imported_volumes.log"
+    elif [[ "${2:-}" == "exists" ]]; then
+      [[ "${MOCK_EXISTING_VOLUME:-}" == "${3:-}" ]] || exit 1
+    elif [[ "${2:-}" == "inspect" ]]; then
+      printf '%s\n' "${MOCK_VOLUME_DIR:?}"
     else
       exit 2
     fi
@@ -814,6 +818,10 @@ case "${1:-}" in
       *)
         ;;
     esac
+    ;;
+  unshare)
+    shift
+    "$@"
     ;;
   exec)
     if [[ "${2:-}" == "-i" ]]; then
@@ -2268,5 +2276,42 @@ assert_not_contains "$r38_log" "[tag]" "digest-pinned images must not be tagged"
 assert_not_contains "$r38_out" "mutable tag" "digest-pinned image is not reported as mutable"
 assert_contains "$r38_out" "Quadlet 'web.network' is declared in backup.spec but missing" "missing Quadlet warning"
 rpass "digest-pinned images restore without tagging; missing Quadlet warns"
+
+# -----------------------------------------------------------------------------
+# Restore Test 39: existing Postgres data is refused before any write, even with
+# --force; an existing but empty volume is fine
+# -----------------------------------------------------------------------------
+r39_dir="${TEST_ROOT}/r39-extract"
+r39_vol="${TEST_ROOT}/r39-vol"
+mkdir -p "$r39_dir" "$r39_vol"
+tar -xf "$t5_bundle" -C "$r39_dir"
+printf '[Container]\nVolume=dbdata.volume:/var/lib/postgresql/data\n' > "${r39_dir}/files/quadlets/db.container"
+printf '[Volume]\nVolumeName=custom-pg\n' > "${r39_dir}/files/quadlets/dbdata.volume"
+rebuild_checksums "$r39_dir"
+tar -cf "${r39_dir}.tar.age" -C "$r39_dir" .
+
+for r39_case in full empty; do
+  r39_home="${TEST_ROOT}/r39-home-${r39_case}"
+  r39_state="${TEST_ROOT}/r39-state-${r39_case}"
+  mkdir -p "$r39_home"
+  create_restore_mocks "${r39_state}-bin" "$r39_state"
+  rm -f -- "${r39_vol}/PG_VERSION"
+  [[ "$r39_case" == empty ]] || printf '17\n' > "${r39_vol}/PG_VERSION"
+  r39_rc=0
+  r39_out="$(HOME="$r39_home" PATH="${r39_state}-bin:${PATH}" MOCK_STATE_DIR="$r39_state" \
+    MOCK_EXISTING_VOLUME=custom-pg MOCK_VOLUME_DIR="$r39_vol" \
+    "$RESTORE_SCRIPT" --force "${r39_dir}.tar.age" "$r1_key" 2>&1)" || r39_rc=$?
+  if [[ "$r39_case" == empty ]]; then
+    assert_eq "0" "$r39_rc" "empty Postgres volume restores: ${r39_out}"
+  else
+    assert_eq "1" "$r39_rc" "existing Postgres data is refused"
+    assert_contains "$r39_out" "already has data in volume 'custom-pg'" "existing Postgres data error"
+    assert_contains "$r39_out" "podman volume rm custom-pg" "existing Postgres data guidance"
+    assert_file_missing "${r39_home}/.config" "refusal must not write to ~/.config"
+    assert_file_missing "${r39_state}/imported_volumes.log" "refusal must not import volumes"
+    assert_file_missing "${r39_state}/systemctl.log" "refusal must not touch services"
+  fi
+done
+rpass "existing Postgres data refused before any write, empty volume accepted"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
