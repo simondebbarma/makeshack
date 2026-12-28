@@ -665,8 +665,9 @@ declare -a ARCHIVE_DIRS=()
 declare -a STALE_DIR_LINKS=()
 declare -A RAW_PG_VOLS=()
 
-# Set by load_unit_settings / split_quoted / collect_unit_mounts
+# Set by load_unit_settings / split_quoted / collect_unit_*
 declare -a WORDS=()
+declare -a PGDATAS=()
 declare -a UNIT_VOLUMES=()
 declare -a UNIT_MOUNTS=()
 declare -a UNIT_ENVS=()
@@ -1347,6 +1348,7 @@ load_unit_settings() {
       if [[ "$raw" == \#* || "$raw" == \;* ]]; then
         continue
       fi
+      # Unlike systemd, Quadlet also continues the line after a double backslash
       if [[ "$raw" == *\\ ]]; then
         joined+="${raw%\\} "
         continue
@@ -1375,30 +1377,47 @@ load_unit_settings() {
   done
 }
 
-# Print the PGDATA set by the loaded unit, or nothing when the image decides.
-# As in podman, explicit variables win over env files.
-unit_pgdata() {
-  local val word next i j file line pgdata=""
+# Print an env file as the unit will see it after the restore: the archived
+# copy if there is one, otherwise the file on disk.
+read_env_file() {
+  local file="$1"
+  local i src dest member
+
+  for i in "${!PATH_DESTS[@]}"; do
+    src="${EXTRACT}/${PATH_RELS[$i]}"
+    dest="${PATH_DESTS[$i]%/}"
+    if [[ "${PATH_KINDS[$i]}" == file && "$file" == "$dest" ]]; then
+      member="${file##*/}"
+    elif [[ "${PATH_KINDS[$i]}" == dir && "$file" == "$dest"/* ]]; then
+      member="${file#"$dest"/}"
+    else
+      continue
+    fi
+    if [[ "${PATH_RELS[$i]}" == files/env/* ]]; then
+      cat -- "$src"
+      return 0
+    elif tar -xOzf "$src" -- "./${member}" 2>/dev/null || tar -xOzf "$src" -- "$member" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [[ -f "$file" ]]; then cat -- "$file"; fi
+}
+
+# Collect the PGDATA values the loaded unit may use into PGDATAS; an empty one
+# means the image decides. As in podman, explicit variables win over env files.
+collect_unit_pgdata() {
+  local val word next j file line
+  local export_re='^export[[:space:]]+PGDATA='
+  local -a explicit=() files=()
 
   for val in "${UNIT_ENV_FILES[@]}"; do
-    file=""
-    for i in "${!PATH_SPECS[@]}"; do
-      if [[ "${PATH_SPECS[$i]}" == "$val" ]]; then
-        file="${EXTRACT}/${PATH_RELS[$i]}"
-      fi
-    done
-    if [[ -z "$file" ]]; then
-      file="${val/#%h\//${HOME}/}"
-    fi
-    [[ -f "$file" ]] || continue
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      if [[ "$line" == PGDATA=* ]]; then pgdata="${line#PGDATA=}"; fi
-    done < "$file"
+    split_quoted "${val//%%/%}"
+    for word in "${WORDS[@]}"; do files+=("${word#-}"); done
   done
   for val in "${UNIT_ENVS[@]}"; do
     split_quoted "${val//%%/%}"
     for word in "${WORDS[@]}"; do
-      if [[ "$word" == PGDATA=* ]]; then pgdata="${word#PGDATA=}"; fi
+      if [[ "$word" == PGDATA=* ]]; then explicit=("${word#PGDATA=}"); fi
     done
   done
   for val in "${UNIT_ARGS[@]}"; do
@@ -1407,13 +1426,41 @@ unit_pgdata() {
       word="${WORDS[$j]}"
       next="${WORDS[$((j + 1))]:-}"
       case "$word" in
-        -e|--env) if [[ "$next" == PGDATA=* ]]; then pgdata="${next#PGDATA=}"; fi ;;
-        --env=PGDATA=*) pgdata="${word#--env=PGDATA=}" ;;
-        -ePGDATA=*) pgdata="${word#-ePGDATA=}" ;;
+        -e|--env) if [[ "$next" == PGDATA=* ]]; then explicit=("${next#PGDATA=}"); fi ;;
+        --env=PGDATA=*) explicit=("${word#--env=PGDATA=}") ;;
+        -ePGDATA=*) explicit=("${word#-ePGDATA=}") ;;
+        --env-file) files+=("$next") ;;
+        --env-file=*) files+=("${word#--env-file=}") ;;
       esac
     done
   done
-  printf '%s' "${pgdata%/}"
+
+  PGDATAS=("")
+  if (( ${#explicit[@]} > 0 )); then
+    PGDATAS=("${explicit[0]}")
+    return 0
+  fi
+  for file in "${files[@]}"; do
+    file="${file/#%h\//"${HOME}/"}"
+    if [[ "$file" != /* ]]; then
+      file="${HOME}/.config/containers/systemd/${file#./}"
+    fi
+    # Podman takes quotes, comments and 'export' in env files literally. Where
+    # a shell would read the line differently, keep both values to check.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      if [[ "$line" == PGDATA=* ]]; then
+        PGDATAS=("${line#PGDATA=}")
+      elif [[ ! "$line" =~ $export_re ]]; then
+        continue
+      fi
+      split_quoted "${line#*PGDATA=}"
+      if [[ "${WORDS[0]:-}" != "${PGDATAS[0]}" ]]; then
+        PGDATAS=("${PGDATAS[0]}" "${WORDS[0]:-}")
+      fi
+    done < <(read_env_file "$file")
+  done
 }
 
 # Collect the loaded unit's mounts into MOUNT_SRCS / MOUNT_DESTS, from
@@ -1424,10 +1471,10 @@ collect_unit_mounts() {
 
   MOUNT_SRCS=()
   MOUNT_DESTS=()
-  specs=("${UNIT_VOLUMES[@]}")
-  mounts=("${UNIT_MOUNTS[@]}")
+  specs=("${UNIT_VOLUMES[@]//%%/%}")
+  mounts=("${UNIT_MOUNTS[@]//%%/%}")
   for val in "${UNIT_ARGS[@]}"; do
-    split_quoted "$val"
+    split_quoted "${val//%%/%}"
     for j in "${!WORDS[@]}"; do
       word="${WORDS[$j]}"
       next="${WORDS[$((j + 1))]:-}"
@@ -1481,7 +1528,7 @@ check_postgres_mount() {
     src="${HOME}/.config/containers/systemd/${src#./}"
   fi
   if [[ "$src" == /* || "$src" == %h/* ]]; then
-    dir="$(resolve_path_spec "$src" "Postgres mount for '${db_id}'")"
+    dir="$(resolve_path_spec "$src" "Postgres mount for '${db_id}'")" || exit $?
     [[ -d "$dir" ]] || return 0
     where="directory '${dir}'"
     hint="move its contents away"
@@ -1498,7 +1545,7 @@ check_postgres_mount() {
     # The runner only knows the default data paths, so for others the archive
     # holds a raw copy of the live files too. The dump would clash with it.
     for vol_key in "${VOL_KEYS[@]}"; do
-      if [[ "${VOL_NAMES[$vol_key]}" == "$name" ]] \
+      if [[ "${VOL_NAMES[$vol_key]}" == "$name" && -z "${RAW_PG_VOLS[$vol_key]+x}" ]] \
         && tar -tzf "${EXTRACT}/volumes/${vol_key}.tar.gz" 2>/dev/null | grep -E '(^|/)PG_VERSION$' >/dev/null; then
         RAW_PG_VOLS["$vol_key"]="$db_id"
         PENDING_WARNINGS+=("Volume '${name}' holds the raw files of Postgres database '${db_id}'; restoring the dump instead of the volume. Any other files in it stay in the archive (volumes/${vol_key}.tar.gz)")
@@ -1555,29 +1602,32 @@ check_postgres_targets_empty() {
     svc_key="${CONTAINER_TO_SVC[${DB_PG_CONTAINERS[$i]}]}"
     unit="${svc_key}.container"
     load_unit_settings "$unit" Container || die_missing_db_unit "$db_id" "$unit"
-    pgdata="$(unit_pgdata)"
+    collect_unit_pgdata
     collect_unit_mounts
     srcs=("${MOUNT_SRCS[@]}")
     dests=("${MOUNT_DESTS[@]}")
 
-    for m in "${!srcs[@]}"; do
-      dest="${dests[$m]%/}"
-      if [[ -n "$pgdata" ]]; then
-        if [[ "$pgdata" == "$dest" ]]; then
+    for pgdata in "${PGDATAS[@]}"; do
+      pgdata="${pgdata%/}"
+      for m in "${!srcs[@]}"; do
+        dest="${dests[$m]%/}"
+        if [[ -n "$pgdata" ]]; then
+          if [[ "$pgdata" == "$dest" ]]; then
+            subdir=""
+          elif [[ "$pgdata" == "$dest"/* ]]; then
+            subdir="${pgdata#"$dest"/}"
+          else
+            continue
+          fi
+        elif [[ "$dest" == /var/lib/postgresql/data ]]; then
           subdir=""
-        elif [[ "$pgdata" == "$dest"/* ]]; then
-          subdir="${pgdata#"$dest"/}"
+        elif [[ "$dest" == /var/lib/postgresql ]]; then
+          subdir="?"
         else
           continue
         fi
-      elif [[ "$dest" == /var/lib/postgresql/data ]]; then
-        subdir=""
-      elif [[ "$dest" == /var/lib/postgresql ]]; then
-        subdir="?"
-      else
-        continue
-      fi
-      check_postgres_mount "$db_id" "$svc_key" "${srcs[$m]}" "$subdir"
+        check_postgres_mount "$db_id" "$svc_key" "${srcs[$m]}" "$subdir"
+      done
     done
   done
 }

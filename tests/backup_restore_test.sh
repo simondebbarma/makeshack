@@ -734,6 +734,7 @@ printf '# linked\n' > "${TEST_ROOT}/t12-linked"
 ln -s "${TEST_ROOT}/t12-linked" "${t12_q}/web-app.container.d/20-link.conf"
 ln -s /dev/null "${t12_q}/web-app.container.d/30-mask.conf"
 ln -s /nonexistent "${t12_q}/web-app.container.d/40-broken.conf"
+ln -s /dev/zero "${t12_q}/web-app.container.d/50-device.conf"
 
 t12_out="$(HOME="$t12_home" PATH="${t12_bin}:${PATH}" MOCK_STATE_DIR="$t12_state" "$BACKUP_SCRIPT" 2>&1)" \
   || fail "backup with drop-ins failed: ${t12_out}"
@@ -2368,6 +2369,7 @@ pg_case() {
     assert_file_missing "${id}-state/imported_volumes.log" "case ${r39_n} must not import volumes"
     assert_file_missing "${id}-state/systemctl.log" "case ${r39_n} must not touch services"
   fi
+  PG_CASE_OUT="$out"
   unset R39_HOME
 }
 
@@ -2403,6 +2405,15 @@ touch "${R39_HOME}/pg/sub/PG_VERSION"
 printf 'PGDATA=/db/sub\n' > "${R39_HOME}/pg.env"
 pg_case "already has data in directory '${TEST_ROOT}/r39-bind/pg'" "" "" "Volume=%h/pg:/db:Z\nEnvironmentFile=%h/pg.env"
 pg_case ok "" "" "Volume=%h/absent:${pgd}"
+pg_case "resolved path contains '..' segment" "" "" "Volume=%h/../pg:${pgd}"
+
+# '%%' is a literal '%' in Volume=, Mount= and PodmanArgs=
+for r39_line in "Volume=%h/a%%b:${pgd}" "Mount=type=bind,source=%h/a%%b,destination=${pgd}" "PodmanArgs=-v %h/a%%b:${pgd}"; do
+  R39_HOME="${TEST_ROOT}/r39-percent"
+  mkdir -p "${R39_HOME}/a%b"
+  touch "${R39_HOME}/a%b/PG_VERSION"
+  pg_case "already has data in directory '${TEST_ROOT}/r39-percent/a%b'" "" "" "$r39_line"
+done
 
 # Drop-ins on disk apply to the restored unit, and can reset its mounts
 R39_HOME="${TEST_ROOT}/r39-dropin"
@@ -2423,6 +2434,46 @@ R39_HOME="$r39_dropin_home"
 pg_case ok ondisk PG_VERSION "Volume=plain:${pgd}"
 rm -r -- "${r39_dir}/files/quadlets/"{db.container.d,container.d}
 
+# Env files on disk, however they are referenced and quoted. The data is only
+# found in /db/pg if PGDATA was read.
+# env_case <expected> <env file line> <[Container] line> [data file] [mount path]
+env_case() {
+  R39_HOME="${TEST_ROOT}/r39-env-$((r39_n + 1))"
+  mkdir -p "$R39_HOME"
+  printf '%b\n' "$2" > "${R39_HOME}/p%g.env"
+  pg_case "$1" plain "${4:-pg/PG_VERSION}" "Volume=plain:${5:-/db}\n$3"
+}
+r39_found="already has data in volume 'plain'"
+env_case "$r39_found" 'PGDATA=/db/pg' 'EnvironmentFile=-%h/p%%g.env'
+env_case "$r39_found" 'PGDATA="/db/pg"' 'EnvironmentFile="%h/p%%g.env"'
+env_case "$r39_found" "  PGDATA='/db/pg'  # comment\r" 'EnvironmentFile=%h/none.env %h/p%%g.env'
+env_case "$r39_found" 'export PGDATA=/db/pg' 'PodmanArgs=--env-file=%h/p%%g.env'
+env_case "$r39_found" 'PGDATA=/db/pg' 'PodmanArgs=--env-file %h/p%%g.env'
+env_case ok '#PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env'
+env_case ok 'PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env\nEnvironment=PGDATA=/db/new'
+# Podman ignores this line, so the default data directory is still in use
+env_case "$r39_found" 'export PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env' PG_VERSION "$pgd"
+
+# Env files inside files/paths/* archives win over those on disk
+cp -- "${r39_dir}/meta/paths.tsv" "${TEST_ROOT}/r39-paths.tsv"
+mkdir -p "${TEST_ROOT}/r39-src/sub"
+printf 'PGDATA="/db/pg"\n' | tee "${TEST_ROOT}/r39-src/pg.env" > "${TEST_ROOT}/r39-src/sub/pg.env"
+tar -czf "${r39_dir}/files/paths/900.tar.gz" -C "${TEST_ROOT}/r39-src" pg.env
+tar -czf "${r39_dir}/files/paths/901.tar.gz" -C "${TEST_ROOT}/r39-src" .
+printf 'files/paths/900.tar.gz\tfile\t%%h/one/pg.env\nfiles/paths/901.tar.gz\tdir\t%%h/conf/\n' >> "${r39_dir}/meta/paths.tsv"
+for r39_env in one/pg.env conf/sub/pg.env; do
+  R39_HOME="${TEST_ROOT}/r39-tar-${r39_env%%/*}"
+  mkdir -p "$(dirname -- "${R39_HOME}/${r39_env}")"
+  printf 'PGDATA=/db/stale\n' > "${R39_HOME}/${r39_env}"
+  pg_case "$r39_found" plain pg/PG_VERSION "Volume=plain:/db\nEnvironmentFile=-%h/${r39_env}"
+done
+# Not in the archived directory, so the copy on disk stays in use
+R39_HOME="${TEST_ROOT}/r39-tar-conf"
+printf 'PGDATA=/db/pg\n' > "${R39_HOME}/conf/other.env"
+pg_case "$r39_found" plain pg/PG_VERSION "Volume=plain:/db\nEnvironmentFile=%h/conf/other.env"
+rm -- "${r39_dir}/files/paths/"90[01].tar.gz
+mv -- "${TEST_ROOT}/r39-paths.tsv" "${r39_dir}/meta/paths.tsv"
+
 # A referenced .volume missing from the archive is never guessed: it must be on disk
 pg_case "needs the Quadlet 'dbdata.volume'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}" none
 R39_HOME="${TEST_ROOT}/r39-ondisk"
@@ -2441,7 +2492,11 @@ tar -czf "${r39_dir}/volumes/dbdata.tar.gz" -C "${TEST_ROOT}/r39b-raw" .
 awk -F'\t' '$1 != "exclude_volume"' "${r39_dir}/files/stack/backup.spec" > "${TEST_ROOT}/r39b.spec"
 printf 'volume\tdbdata\tdbdata\n' >> "${TEST_ROOT}/r39b.spec"
 cp -- "${TEST_ROOT}/r39b.spec" "${r39_dir}/files/stack/backup.spec"
+# A second database in the same container must not repeat the warning
+awk -F'\t' -v OFS='\t' '$1 == "db_postgres" { $2 = "second"; $5 = "second"; print }' "${TEST_ROOT}/r39b.spec" >> "${r39_dir}/files/stack/backup.spec"
+cp -- "$(find "${r39_dir}/databases" -name '*.sql.gz')" "${r39_dir}/databases/second.sql.gz"
 pg_case ok "" "" "Volume=dbdata.volume:/db\nEnvironment=PGDATA=/db/pg" dbdata
+assert_eq "1" "$(grep -c "holds the raw files" <<< "$PG_CASE_OUT")" "raw volume warning shown once"
 r39b_log="$(cat "${TEST_ROOT}/r39-${r39_n}-state/imported_volumes.log")"
 assert_contains "$r39b_log" "caddydata" "other volumes still imported"
 assert_not_contains "$r39b_log" "dbdata" "raw Postgres volume not imported"
@@ -2507,6 +2562,7 @@ r42_restore() {
 r42_out="$(r42_restore)" || fail "drop-in restore failed: ${r42_out}"
 diff -r "${t12_extract}/files/quadlets" "$r42_q" || fail "restored Quadlets differ from the archive"
 assert_eq "640" "$(stat -c '%a' "${r42_q}/web-app.container.d/10 same.conf")" "drop-in mode preserved"
+assert_eq "644" "$(stat -c '%a' "${r42_q}/web-app.container.d/30-mask.conf")" "masked drop-in mode"
 
 # Only a drop-in exists on disk
 rm -rf -- "${r42_home:?}/.config" "${r42_home:?}/.local"

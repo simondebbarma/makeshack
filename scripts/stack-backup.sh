@@ -1011,10 +1011,11 @@ copy_quadlet_dropins() {
         if [[ -f "$src" ]]; then
           mkdir -p -- "${dest%/*}" || return $?
           cp -p -- "$src" "$dest" || return $?
-        elif [[ -c "$src" ]]; then
+        elif [[ -L "$src" && "$(readlink -f -- "$src")" == /dev/null ]]; then
           # A link to /dev/null masks a drop-in of the same name; so does an empty file
           mkdir -p -- "${dest%/*}" || return $?
           : > "$dest" || return $?
+          chmod 644 -- "$dest" || return $?
         elif [[ -L "$src" && ! -e "$src" ]]; then
           DROPIN_WARNINGS+=("Quadlet drop-in is a broken symlink and is not in this backup: ${src}")
         fi
