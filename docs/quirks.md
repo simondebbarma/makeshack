@@ -104,7 +104,7 @@ Both target `caddy.container`, so defining `[services.caddy]` (or `container_nam
 If you choose mode 2 in `setup-backup.sh` (generate keypair on host), clearing the screen with escape codes does **not** reliably erase terminal scrollback, SSH session logs, or `tmux` buffers. Prefer mode 1: generate the keypair offline on your laptop and paste only the `age1...` public key.
 
 ### Bucket-scoped tokens & `no_check_bucket = true`
-Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack account-level bucket check/create permissions. Setting `no_check_bucket = true` in `[backups]` (enabled by default in `setup-backup.sh` for scoped tokens) prevents spurious `rclone` failures. Real-bucket verification of `provider = Cloudflare` and `no_check_bucket = true` on Ubuntu 26.04.1's `rclone v1.60.1-DEV` (against R2, B2, and generic S3) is pending live-VPS testing.
+Cloudflare R2 and Backblaze B2 tokens scoped to a single bucket often lack account-level bucket check/create permissions. Setting `no_check_bucket = true` in `[backups]` (enabled by default in `setup-backup.sh` for scoped tokens) prevents spurious `rclone` failures. On Ubuntu 26.04's `rclone v1.60.1-DEV`, `provider = Cloudflare` with `no_check_bucket = true` is verified against Cloudflare R2 (smoke test, upload, and restore download); Backblaze B2 and generic S3 remain pending live-VPS testing.
 
 ### Write-only tokens vs smoke test
 `setup-backup.sh`'s optional smoke test runs `rclone lsf --max-depth 1`. A strictly write-only token may fail `lsf` even though backups upload fine; `setup-backup.sh` keeps your config files and notes this clearly.

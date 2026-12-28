@@ -53,7 +53,7 @@ Both modes verify the public key with `printf '' | age -r "$PUBKEY" >/dev/null`.
 
 Secrets are entered with `read -r -s` (no echo). Before writing `rclone.conf` and `backup.env`, `setup-backup.sh` prints a summary (with the secret hidden) and asks for `[Y/n]` confirmation; answering `n` lets you re-enter the fields without exiting. When using a bucket-scoped token (default `Y`), `no_check_bucket = true` is added so `rclone` doesn't fail on missing account-level bucket creation/check permissions.
 
-> **Verification status:** Real-bucket compatibility of `provider = Cloudflare` and `no_check_bucket = true` on Ubuntu 26.04.1's `rclone v1.60.1-DEV` (against R2, B2, and generic S3) is **pending live-VPS verification**.
+> **Verification status:** Real-bucket compatibility of `provider = Cloudflare` and `no_check_bucket = true` on Ubuntu 26.04's `rclone v1.60.1-DEV` is **verified against Cloudflare R2** (smoke test, backup upload, and restore download, including `strategy = "save"` OCI archives and Postgres dump/restore). Backblaze B2 and generic S3 testing on `rclone v1.60.1-DEV` remain **pending**.
 
 At the end of remote setup, `setup-backup.sh` offers an optional connectivity smoke test:
 

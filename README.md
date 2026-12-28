@@ -250,7 +250,7 @@ If your server dies, **you do not need `makeshack` to recover.** Follow [**RESTO
 | :--- | :--- | :--- | :--- |
 | Ubuntu 26.04 (WSL2) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, `eject`, `backup`, `install.sh`) |
 | Raspberry Pi 4 (Debian 13 / Trixie) | `aarch64` | `5.4.2` | Verified (`check`, `apply`, `eject`, `install.sh`) |
-| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Verified (`check`, `apply`, multi-container reverse proxy, internal TLS, zero-restart `eject`, post-eject `restart` & reboot auto-start via `linger`; requires `usr.bin.pasta` AppArmor fix — see [quirks](docs/quirks.md#apparmor--rootless-user-namespaces)); public `:80`/`:443` ACME and live-VPS `rclone v1.60.1-DEV` real-bucket backup/restore verification pending |
+| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Verified (`setup-host.sh --fix-pasta-apparmor`, `install.sh`, `check`, `init`, `apply`, `status`, multi-container `app-db` reverse proxy, internal TLS, zero-restart `eject`, post-eject `restart` & reboot auto-start via `linger`, live Cloudflare R2 backup/restore with `rclone v1.60.1-DEV`, Postgres dump/restore, `strategy = "save"` OCI archive restore, embedded `rclone.conf` restore without `--force`); public `:80`/`:443` ACME, B2/generic S3 on `rclone v1.60.1-DEV`, and blank-user restore without `makeshack` pending |
 
 <details>
 <summary>Repository layout</summary>
