@@ -613,6 +613,7 @@ declare -A EXCLUDED_VOLS=()
 
 declare -a STACK_FILES=()
 declare -a UNITS=()
+declare -a QUADLET_FILES=() # relative to files/quadlets: units and <dir>.d/*.conf drop-ins
 
 declare -A IMG_LOCAL_SVC_SEEN=()
 declare -A IMG_LOCAL_KEY_SEEN=()
@@ -1142,18 +1143,15 @@ check_no_overwrites() {
     return 0
   fi
 
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" ]] || continue
-      base="$(basename -- "$f")"
-      target="${HOME}/.config/containers/systemd/${base}"
-      if [[ -e "$target" || -L "$target" ]]; then
-        die "Refusing to overwrite existing Quadlet without --force: ${target}"
-      fi
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    target="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* && -L "${target%/*}" ]]; then
+      die "Refusing to write Quadlet drop-ins through symlink without --force: ${target%/*}"
+    fi
+    if [[ -e "$target" || -L "$target" ]]; then
+      die "Refusing to overwrite existing Quadlet without --force: ${target}"
+    fi
+  done
 
   if [[ -d "${EXTRACT}/files/stack" ]]; then
     shopt -s nullglob
@@ -1275,16 +1273,29 @@ split_quoted() {
   if [[ "$have" == true ]]; then WORDS+=("$word"); fi
 }
 
+# Print the drop-in directories Quadlet reads for a unit, highest precedence
+# first: app-web.container uses app-web.container.d, app-.container.d, container.d.
+unit_dropin_dirs() {
+  local stem="${1%.*}" type="${1##*.}"
+  printf '%s.%s.d\n' "$stem" "$type"
+  while [[ "$stem" == *-* ]]; do
+    stem="${stem%-*}"
+    printf '%s-.%s.d\n' "$stem" "$type"
+  done
+  printf '%s.d\n' "$type"
+}
+
 # Read the settings that decide where a unit keeps its data into the UNIT_*
 # globals: the archived Quadlet (or the one on disk if the archive lacks it),
-# then any drop-ins on disk, which Quadlet will merge after the restore.
+# then the drop-ins Quadlet will merge after the restore, archived or on disk.
 # Returns 1 when the unit exists in neither place.
 load_unit_settings() {
   local unit="$1"
   local section="$2"
   local quadlet_dir="${HOME}/.config/containers/systemd"
-  local file base root raw joined current key val dropin
-  local -a files=() dropins=()
+  local file base root dir raw joined current key val dropin
+  local -a files=() dropins=() sources=()
+  local -A seen=()
 
   UNIT_VOLUMES=()
   UNIT_MOUNTS=()
@@ -1301,12 +1312,25 @@ load_unit_settings() {
     return 1
   fi
 
+  # Of several drop-ins with the same name, Quadlet only reads the first
   for root in "$quadlet_dir" "/etc/containers/systemd/users/${UID}" /etc/containers/systemd/users; do
-    for dropin in "${root}/${unit##*.}.d/"*.conf "${root}/${unit}.d/"*.conf; do
-      if [[ -f "$dropin" ]]; then
-        dropins+=("${dropin##*/}"$'\t'"$dropin")
+    while IFS= read -r dir; do
+      sources=()
+      if [[ "$root" == "$quadlet_dir" ]]; then
+        sources+=("${EXTRACT}/files/quadlets/${dir}/"*.conf)
       fi
-    done
+      # A symlinked directory is replaced when the archive has its own
+      if [[ ! -L "${root}/${dir}" || ! -d "${EXTRACT}/files/quadlets/${dir}" || "$root" != "$quadlet_dir" ]]; then
+        sources+=("${root}/${dir}/"*.conf)
+      fi
+      for dropin in "${sources[@]}"; do
+        base="${dropin##*/}"
+        if [[ -e "$dropin" && ! -d "$dropin" && -z "${seen[$base]+x}" ]]; then
+          seen["$base"]=1
+          dropins+=("${base}"$'\t'"$dropin")
+        fi
+      done
+    done < <(unit_dropin_dirs "$unit")
   done
   if (( ${#dropins[@]} > 0 )); then
     while IFS=$'\t' read -r base file; do
@@ -1565,7 +1589,7 @@ step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
   local find_list="${WORK}/extracted-files.nul"
   local bad_list="${WORK}/extracted-unexpected.nul"
-  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit f
   local -A csum_seen=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
@@ -1661,6 +1685,12 @@ step_verify_checksums_and_spec() {
     fi
   done
 
+  for f in "${EXTRACT}/files/quadlets/"* "${EXTRACT}/files/quadlets/"*.d/*.conf; do
+    if [[ -f "$f" ]]; then
+      QUADLET_FILES+=("${f#"${EXTRACT}/files/quadlets/"}")
+    fi
+  done
+
   # Archives from older runners may lack a declared Quadlet. Warn rather than
   # refuse, so the data in them can still be recovered.
   for unit in "${UNITS[@]}"; do
@@ -1724,15 +1754,13 @@ step_restore_files() {
   done
 
   # Pre-check target writability for quadlets, stack files, systemd user units, and backup runner
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" && ! -L "$f" ]] || continue
-      base="$(basename -- "$f")"
-      check_file_writability "${HOME}/.config/containers/systemd/${base}" "files/quadlets/${base}"
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    dest="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* && -L "${dest%/*}" ]]; then
+      dest="${dest%/*}" # the link itself is replaced
+    fi
+    check_file_writability "$dest" "files/quadlets/${rel}"
+  done
 
   if [[ -d "${EXTRACT}/files/stack" ]]; then
     shopt -s nullglob
@@ -1777,14 +1805,16 @@ step_restore_files() {
     "${HOME}/.local/share/stack/images" || return $?
 
   # 3. Restore files/quadlets/*
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" && ! -L "$f" ]] || continue
-      cp --remove-destination -p -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    dest="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* ]]; then
+      if [[ -L "${dest%/*}" ]]; then
+        rm -f -- "${dest%/*}" || return $?
+      fi
+      mkdir -p -- "${dest%/*}" || return $?
+    fi
+    cp --remove-destination -p -- "${EXTRACT}/files/quadlets/${rel}" "$dest" || return $?
+  done
 
   # 4. Restore files/stack/*
   shopt -s nullglob

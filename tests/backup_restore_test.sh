@@ -711,6 +711,51 @@ assert_contains "$t11_out" "Missing Quadlet declared in backup.spec: ${t11_home}
 assert_file_missing "${t11_state}/uploads.log" "missing Quadlet must not upload a backup"
 pass "missing declared Quadlet aborts backup before any upload"
 
+# -----------------------------------------------------------------------------
+# Test 12: Quadlet drop-ins for declared units are backed up, others are not
+# -----------------------------------------------------------------------------
+t12_home="${TEST_ROOT}/t12-home"
+t12_bin="${TEST_ROOT}/t12-bin"
+t12_state="${TEST_ROOT}/t12-state"
+t12_q="${t12_home}/.config/containers/systemd"
+setup_base_home "$t12_home"
+create_mocks "$t12_bin" "$t12_state"
+printf 'schema\t1\nremote\tbackups\nservice\tweb-app\tweb-app\talpine:3\nunit\tweb-app.container\nunit\tweb.network\n' \
+  > "${t12_home}/.config/stack/backup.spec"
+mkdir -p "$t12_q"/{web-app.container.d,web-.container.d,container.d,network.d,other.container.d}
+printf '[Container]\n' > "${t12_q}/web-app.container"
+printf '[Network]\n' > "${t12_q}/web.network"
+for d in web-app.container.d web-.container.d container.d network.d other.container.d; do
+  printf '# %s\n' "$d" > "${t12_q}/${d}/10 same.conf"
+done
+chmod 640 "${t12_q}/web-app.container.d/10 same.conf"
+printf 'x\n' > "${t12_q}/web-app.container.d/notes.txt"
+printf '# linked\n' > "${TEST_ROOT}/t12-linked"
+ln -s "${TEST_ROOT}/t12-linked" "${t12_q}/web-app.container.d/20-link.conf"
+ln -s /dev/null "${t12_q}/web-app.container.d/30-mask.conf"
+ln -s /nonexistent "${t12_q}/web-app.container.d/40-broken.conf"
+
+t12_out="$(HOME="$t12_home" PATH="${t12_bin}:${PATH}" MOCK_STATE_DIR="$t12_state" "$BACKUP_SCRIPT" 2>&1)" \
+  || fail "backup with drop-ins failed: ${t12_out}"
+assert_contains "$t12_out" "broken symlink and is not in this backup: ${t12_q}/web-app.container.d/40-broken.conf" "broken drop-in reported"
+t12_bundle="$(find "${t12_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t12_extract="${TEST_ROOT}/t12-extract"
+mkdir -p "$t12_extract"
+tar -xf "$t12_bundle" -C "$t12_extract"
+t12_want="container.d/10 same.conf
+network.d/10 same.conf
+web-.container.d/10 same.conf
+web-app.container
+web-app.container.d/10 same.conf
+web-app.container.d/20-link.conf
+web-app.container.d/30-mask.conf
+web.network"
+assert_eq "$t12_want" "$(cd "${t12_extract}/files/quadlets" && find . -type f -printf '%P\n' | LC_ALL=C sort)" "archived Quadlets and drop-ins"
+assert_eq "# linked" "$(cat "${t12_extract}/files/quadlets/web-app.container.d/20-link.conf")" "linked drop-in content saved"
+assert_eq "0" "$(stat -c '%s' "${t12_extract}/files/quadlets/web-app.container.d/30-mask.conf")" "masked drop-in saved as empty"
+assert_valid_checksums "$t12_extract"
+pass "Quadlet drop-ins for declared units are backed up"
+
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
 # =============================================================================
@@ -2365,6 +2410,19 @@ mkdir -p "${R39_HOME}/.config/containers/systemd/db.container.d"
 printf '[Container]\nVolume=\nVolume=moved:%s\n' "$pgd" > "${R39_HOME}/.config/containers/systemd/db.container.d/10-data.conf"
 pg_case "volume 'moved'" moved PG_VERSION "Volume=plain:${pgd}"
 
+# Archived drop-ins replace those on disk; of equal names only the most specific counts
+R39_HOME="${TEST_ROOT}/r39-dropin2"
+mkdir -p "${R39_HOME}/.config/containers/systemd/db.container.d" "${r39_dir}/files/quadlets/"{db.container.d,container.d}
+printf '[Container]\nVolume=\nVolume=ondisk:%s\n' "$pgd" > "${R39_HOME}/.config/containers/systemd/db.container.d/10-data.conf"
+printf '[Container]\nVolume=\nVolume=archived:%s\n' "$pgd" > "${r39_dir}/files/quadlets/db.container.d/10-data.conf"
+printf '[Container]\nVolume=shadowed:%s\n' "$pgd" > "${r39_dir}/files/quadlets/container.d/10-data.conf"
+r39_dropin_home="$R39_HOME"
+pg_case "volume 'archived'" archived PG_VERSION "Volume=plain:${pgd}"
+pg_case ok shadowed PG_VERSION "Volume=plain:${pgd}"
+R39_HOME="$r39_dropin_home"
+pg_case ok ondisk PG_VERSION "Volume=plain:${pgd}"
+rm -r -- "${r39_dir}/files/quadlets/"{db.container.d,container.d}
+
 # A referenced .volume missing from the archive is never guessed: it must be on disk
 pg_case "needs the Quadlet 'dbdata.volume'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}" none
 R39_HOME="${TEST_ROOT}/r39-ondisk"
@@ -2435,5 +2493,43 @@ assert_eq "restored" "$(cat "${r41_home}/.config/stack/site/sub/deep/f")" "file 
 [[ -d "${r41_out_dir}/deep" ]] || fail "--force must leave the symlink target alone"
 assert_file_missing "${r41_out_dir}/deep/f" "--force must not write through the symlink"
 rpass "on-disk directory symlinks refused, or replaced with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 42: Quadlet drop-ins roundtrip, and existing ones are protected
+# -----------------------------------------------------------------------------
+r42_home="${TEST_ROOT}/r42-home"
+r42_q="${r42_home}/.config/containers/systemd"
+mkdir -p "$r42_home"
+create_restore_mocks "${r42_home}-bin" "${r42_home}-state"
+r42_restore() {
+  HOME="$r42_home" PATH="${r42_home}-bin:${PATH}" MOCK_STATE_DIR="${r42_home}-state" "$RESTORE_SCRIPT" "$@" "$t12_bundle" "$r1_key" 2>&1
+}
+r42_out="$(r42_restore)" || fail "drop-in restore failed: ${r42_out}"
+diff -r "${t12_extract}/files/quadlets" "$r42_q" || fail "restored Quadlets differ from the archive"
+assert_eq "640" "$(stat -c '%a' "${r42_q}/web-app.container.d/10 same.conf")" "drop-in mode preserved"
+
+# Only a drop-in exists on disk
+rm -rf -- "${r42_home:?}/.config" "${r42_home:?}/.local"
+mkdir -p "${r42_q}/web-app.container.d"
+printf 'mine\n' > "${r42_q}/web-app.container.d/10 same.conf"
+printf 'extra\n' > "${r42_q}/web-app.container.d/99-extra.conf"
+if r42_out="$(r42_restore)"; then fail "expected existing drop-in to be refused without --force"; fi
+assert_contains "$r42_out" "Refusing to overwrite existing Quadlet without --force: ${r42_q}/web-app.container.d/10 same.conf" "existing drop-in refused"
+assert_file_missing "${r42_q}/web-app.container" "refusal must not write Quadlets"
+r42_out="$(r42_restore --force)" || fail "forced drop-in restore failed: ${r42_out}"
+assert_eq "# web-app.container.d" "$(cat "${r42_q}/web-app.container.d/10 same.conf")" "--force replaces the drop-in"
+assert_eq "extra" "$(cat "${r42_q}/web-app.container.d/99-extra.conf")" "drop-ins not in the archive are kept"
+
+# A symlinked drop-in directory is never written through
+rm -rf -- "${r42_home:?}/.config" "${r42_home:?}/.local"
+mkdir -p "$r42_q" "${TEST_ROOT}/r42-outside"
+ln -s "${TEST_ROOT}/r42-outside" "${r42_q}/web-app.container.d"
+if r42_out="$(r42_restore)"; then fail "expected symlinked drop-in directory to be refused"; fi
+assert_contains "$r42_out" "through symlink without --force: ${r42_q}/web-app.container.d" "symlinked drop-in directory refused"
+r42_out="$(r42_restore --force)" || fail "forced restore over symlinked drop-ins failed: ${r42_out}"
+[[ ! -L "${r42_q}/web-app.container.d" ]] || fail "--force must replace the drop-in directory symlink"
+assert_file_exists "${r42_q}/web-app.container.d/10 same.conf"
+assert_eq "" "$(ls -A "${TEST_ROOT}/r42-outside")" "--force must not write through the symlink"
+rpass "Quadlet drop-ins roundtrip; existing ones refused, or replaced with --force"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

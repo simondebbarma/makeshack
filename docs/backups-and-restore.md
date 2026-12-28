@@ -133,12 +133,16 @@ files/
   env/<index>-<name>    # service env_files
   paths/<index>.tar.gz  # auto-discovered %h/.config/stack/* and explicit paths
   quadlets/*            # declared .network, .volume, .container units
+  quadlets/*.d/*.conf   # your drop-ins for those units
   systemd-user/*        # stack-backup.service and stack-backup.timer
 bin/
   stack-backup.sh       # copy of the runner script that produced the archive
 ```
 
 </details>
+
+> [!NOTE]
+> **Quadlet drop-ins:** Backups include the `*.conf` drop-ins in `~/.config/containers/systemd/` that apply to your units (such as `app.container.d/`, `container.d/`, and prefix directories like `app-.container.d/`). Files or volumes that only a drop-in refers to are not found automatically: add files to `[backup].paths`, and declare volumes in `makeshack.toml`. Drop-ins under `/etc/containers/systemd/` and systemd's own `~/.config/systemd/user/*.service.d/` are not included. On restore, drop-ins already on the host that are not in the archive are kept and still apply.
 
 ---
 
@@ -151,8 +155,8 @@ Follow [**RESTORE.md**](../RESTORE.md) on a blank host (zero dependency on `make
 | **Checksums** | Verifies `meta/checksums.sha256` against `databases/`, `volumes/`, `files/`, `bin/`, `meta/images.tsv`, and `meta/paths.tsv` (excluding `meta/format.txt`, validated separately, and `meta/checksums.sha256` itself). Requires core metadata, `backup.{spec,pub,env}`, `stack-backup.sh`, `rclone.conf` (when `include_rclone_conf = true`), and declared stack/volume/DB entries. Warns when a declared Quadlet is missing (`stack-backup.sh` refuses to create such a backup). |
 | **Tarball safety** | Rejects absolute paths (`/*`), `..` traversal, unsafe hardlink targets, and device/FIFO/socket entries. Symlinks inside backed-up directories may point anywhere, but an entry that would be written through one is rejected; the outer archive also rejects symlinks with absolute or `..` targets. Single-file `files/paths/*` archives must contain one matching regular file. |
 | **Writability pre-check** | Verifies every target dir, file, external absolute path, and OCI destination (`strategy = "file"` custom path or `strategy = "save"` default `~/.local/share/stack/images/<service_key>.oci.tar`) is writable by the unprivileged user. |
-| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh`; preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes). |
-| **Existing Postgres data** | Refuses, even with `--force`, when a `postgres` database's volume or directory already holds data, because a dump only loads into an empty database. Follows `Volume=`, `Mount=`, `PodmanArgs=`, `PGDATA` and drop-ins on disk, but not a `PGDATA` built into a custom image. The error names what to remove. If the archive also holds a raw copy of that volume (data mounted at a non-default path), only the dump is restored, with a warning. `command` databases are not checked. |
+| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh`; preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets and drop-ins refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes). |
+| **Existing Postgres data** | Refuses, even with `--force`, when a `postgres` database's volume or directory already holds data, because a dump only loads into an empty database. Follows `Volume=`, `Mount=`, `PodmanArgs=`, `PGDATA` and drop-ins, but not a `PGDATA` built into a custom image. The error names what to remove. If the archive also holds a raw copy of that volume (data mounted at a non-default path), only the dump is restored, with a warning. `command` databases are not checked. |
 | **Healthchecks & exit status** | Validates `http://`/`https://` URLs and clamps `curl` `--connect-timeout` (max 5s) and `--max-time` to `timeout_secs`. Set `service` on `[[backup.healthchecks]]` for targeted `journalctl` hints. **Exits `0`** with warnings on post-start check failures—inspect output/logs in automation. |
 
 ---

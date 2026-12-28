@@ -351,6 +351,7 @@ declare -a ENV_FILES=()
 declare -a STACK_FILES=()
 declare -a BACKUP_PATHS=()
 declare -a UNITS=()
+declare -a DROPIN_WARNINGS=()
 
 declare -A IMG_LOCAL_SVC_SEEN=()
 declare -A IMG_LOCAL_KEY_SEEN=()
@@ -982,6 +983,46 @@ step_dump_databases() {
   fi
 }
 
+# Print the drop-in directories Quadlet reads for a unit, highest precedence
+# first: app-web.container uses app-web.container.d, app-.container.d, container.d.
+unit_dropin_dirs() {
+  local stem="${1%.*}" type="${1##*.}"
+  printf '%s.%s.d\n' "$stem" "$type"
+  while [[ "$stem" == *-* ]]; do
+    stem="${stem%-*}"
+    printf '%s-.%s.d\n' "$stem" "$type"
+  done
+  printf '%s.d\n' "$type"
+}
+
+# Copy the user's Quadlet drop-ins for the declared units into the payload.
+copy_quadlet_dropins() {
+  local unit dir src dest
+  local -A seen=()
+
+  for unit in "${UNITS[@]}"; do
+    while IFS= read -r dir; do
+      if [[ -n "${seen[$dir]+x}" ]]; then
+        continue
+      fi
+      seen["$dir"]=1
+      for src in "${QUADLET_DIR}/${dir}/"*.conf; do
+        dest="${PAYLOAD}/files/quadlets/${dir}/${src##*/}"
+        if [[ -f "$src" ]]; then
+          mkdir -p -- "${dest%/*}" || return $?
+          cp -p -- "$src" "$dest" || return $?
+        elif [[ -c "$src" ]]; then
+          # A link to /dev/null masks a drop-in of the same name; so does an empty file
+          mkdir -p -- "${dest%/*}" || return $?
+          : > "$dest" || return $?
+        elif [[ -L "$src" && ! -e "$src" ]]; then
+          DROPIN_WARNINGS+=("Quadlet drop-in is a broken symlink and is not in this backup: ${src}")
+        fi
+      done
+    done < <(unit_dropin_dirs "$unit")
+  done
+}
+
 # -----------------------------------------------------------------------------
 # Step 3: Export volumes, files, units, script, and metadata
 # -----------------------------------------------------------------------------
@@ -1063,6 +1104,7 @@ step_export_volumes_and_configs() {
   for unit in "${UNITS[@]}"; do
     cp -p -- "${QUADLET_DIR}/${unit}" "${PAYLOAD}/files/quadlets/${unit}" || return $?
   done
+  copy_quadlet_dropins || return $?
 
   # files/systemd-user/
   if [[ -f "${USER_SYSTEMD_DIR}/stack-backup.service" ]]; then
@@ -1153,6 +1195,10 @@ run_step "[1/4] Checking / uploading local OCI images" step_check_upload_images
 run_step "[2/4] Dumping databases" step_dump_databases
 run_step "[3/4] Exporting volumes, configs & metadata" step_export_volumes_and_configs
 run_step "[4/4] Encrypting & uploading backup archive" step_encrypt_and_upload_bundle
+
+for warning in "${DROPIN_WARNINGS[@]}"; do
+  printf 'WARN %s\n' "$warning" >&2
+done
 
 ARCHIVE_SIZE="$(du -h "$ARCHIVE" | cut -f1)"
 TOTAL_DUR="$(human_dur "$((SECONDS - RUN_STARTED))")"
