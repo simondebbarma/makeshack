@@ -39,6 +39,8 @@ done
 RUN_STARTED=$SECONDS
 LOG_DIR="${HOME}/.cache/stack"
 LOG_FILE="${LOG_DIR}/stack-backup.log"
+OCI_SAVE_CACHE="${LOG_DIR}/oci-save-cache.tsv"
+REMOTE_OCI_STATUS=""
 
 USE_FANCY=false
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
@@ -706,13 +708,58 @@ resolve_repo_digest() {
   fi
 }
 
-upload_oci_if_missing() {
-  local svc_key="$1"
-  local src_tar="$2"
-  local sha256="$3"
-  local oci_basename="${svc_key}-${sha256}.oci.tar.age"
-  local oci_key="images/${oci_basename}"
-  local existing="" lsf_rc=0 matched=0 enc_path=""
+get_local_image_id() {
+  local image_ref="$1"
+  local raw=""
+  raw="$(podman image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null || true)"
+  raw="${raw#sha256:}"
+  if [[ "$raw" =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s\n' "$raw"
+  fi
+}
+
+lookup_oci_save_cache() {
+  local target_svc="$1"
+  local target_id="$2"
+  [[ -f "$OCI_SAVE_CACHE" && ! -L "$OCI_SAVE_CACHE" ]] || return 1
+  awk -F'\t' -v svc="$target_svc" -v id="$target_id" '
+    NF == 4 && $1 == svc && $2 == id {
+      print $3 "\t" $4
+      found = 1
+      exit
+    }
+    END { exit (found ? 0 : 1) }
+  ' "$OCI_SAVE_CACHE"
+}
+
+update_oci_save_cache() {
+  local target_svc="$1"
+  local target_id="$2"
+  local target_sha="$3"
+  local target_key="$4"
+  local tmp_file=""
+
+  if [[ -L "$OCI_SAVE_CACHE" ]]; then
+    printf 'WARN: refusing to update symlinked OCI cache %s\n' "$OCI_SAVE_CACHE" >&2
+    return 0
+  fi
+
+  mkdir -p "$LOG_DIR"
+  chmod 700 "$LOG_DIR"
+  tmp_file="$(mktemp "${LOG_DIR}/.oci-save-cache.tmp.XXXXXX")"
+  if [[ -f "$OCI_SAVE_CACHE" && ! -L "$OCI_SAVE_CACHE" ]]; then
+    awk -F'\t' -v svc="$target_svc" 'NF == 4 && $1 != svc { print }' "$OCI_SAVE_CACHE" > "$tmp_file"
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$target_svc" "$target_id" "$target_sha" "$target_key" >> "$tmp_file"
+  LC_ALL=C sort -o "$tmp_file" "$tmp_file"
+  chmod 600 "$tmp_file"
+  mv -f -- "$tmp_file" "$OCI_SAVE_CACHE"
+}
+
+check_remote_oci_status() {
+  local oci_basename="$1"
+  local existing="" lsf_rc=0
+  REMOTE_OCI_STATUS="error"
 
   if [[ "$VERBOSE" == true ]]; then
     existing="$(rclone --config "$RCLONE_CONF" lsf --files-only \
@@ -726,16 +773,36 @@ upload_oci_if_missing() {
 
   if (( lsf_rc == 0 )) && [[ -n "$existing" ]]; then
     if printf '%s\n' "$existing" | awk -v t="$oci_basename" '$0 == t { found=1 } END { exit (found ? 0 : 1) }'; then
-      matched=1
+      REMOTE_OCI_STATUS="present"
+      return 0
     fi
   fi
 
-  if (( matched == 1 )); then
+  if (( lsf_rc == 0 || lsf_rc == 3 )); then
+    REMOTE_OCI_STATUS="missing"
+    return 0
+  fi
+
+  REMOTE_OCI_STATUS="error"
+  return "$lsf_rc"
+}
+
+upload_oci_if_missing() {
+  local svc_key="$1"
+  local src_tar="$2"
+  local sha256="$3"
+  local oci_basename="${svc_key}-${sha256}.oci.tar.age"
+  local oci_key="images/${oci_basename}"
+  local lsf_rc=0 enc_path=""
+
+  check_remote_oci_status "$oci_basename" || lsf_rc=$?
+
+  if [[ "$REMOTE_OCI_STATUS" == "present" ]]; then
     printf 'Image already present remotely, skipping upload: %s\n' "$oci_key"
     return 0
   fi
 
-  if (( lsf_rc == 0 || lsf_rc == 3 )); then
+  if [[ "$REMOTE_OCI_STATUS" == "missing" ]]; then
     printf 'Uploading new image: %s\n' "$oci_key"
     enc_path="${STAGE}/oci/${oci_basename}"
     age -R "$PUBKEY" "$src_tar" > "$enc_path" || return $?
@@ -798,6 +865,7 @@ LOCAL_IMAGES_TSV="${STAGE}/images_local.tsv"
 # -----------------------------------------------------------------------------
 step_check_upload_images() {
   local svc_key strategy image_ref archive_spec src_tar sha256 oci_key handled=0
+  local image_id cache_hit cached_entry cached_sha cached_key cached_base check_rc
 
   for svc_key in "${SVC_KEYS[@]}"; do
     strategy="${IMG_LOCAL_STRATEGY[$svc_key]:-}"
@@ -816,16 +884,45 @@ step_check_upload_images() {
           "$svc_key" "$image_ref" "$oci_key" "$sha256" "$archive_spec" >> "$LOCAL_IMAGES_TSV"
         ;;
       save)
-        src_tar="${STAGE}/oci/${svc_key}.oci.tar"
-        rm -f -- "$src_tar"
-        printf 'Saving local image %s (%s)\n' "$svc_key" "$image_ref"
-        podman save --format oci-archive -o "$src_tar" "$image_ref" || return $?
-        sha256="$(sha256sum "$src_tar" | awk '{print $1}')" || return $?
-        oci_key="images/${svc_key}-${sha256}.oci.tar.age"
-        upload_oci_if_missing "$svc_key" "$src_tar" "$sha256" || return $?
-        rm -f -- "$src_tar"
-        printf '%s\t%s\toci\t%s\t%s\t-\n' \
-          "$svc_key" "$image_ref" "$oci_key" "$sha256" >> "$LOCAL_IMAGES_TSV"
+        image_id="$(get_local_image_id "$image_ref")"
+        cache_hit=0
+        if [[ -n "$image_id" ]]; then
+          cached_entry="$(lookup_oci_save_cache "$svc_key" "$image_id" || true)"
+          if [[ -n "$cached_entry" ]]; then
+            cached_sha="${cached_entry%%$'\t'*}"
+            cached_key="${cached_entry#*$'\t'}"
+            cached_base="${cached_key#images/}"
+            if [[ "$cached_sha" =~ ^[0-9a-f]{64}$ && "$cached_key" == "images/${svc_key}-${cached_sha}.oci.tar.age" ]]; then
+              check_rc=0
+              check_remote_oci_status "$cached_base" || check_rc=$?
+              if [[ "$REMOTE_OCI_STATUS" == "present" ]]; then
+                printf 'Image unchanged (id %s) and already present remotely, skipping save & upload: %s\n' "${image_id:0:12}" "$cached_key"
+                printf '%s\t%s\toci\t%s\t%s\t-\n' \
+                  "$svc_key" "$image_ref" "$cached_key" "$cached_sha" >> "$LOCAL_IMAGES_TSV"
+                cache_hit=1
+              elif [[ "$REMOTE_OCI_STATUS" == "error" ]]; then
+                printf 'ERROR: rclone lsf failed (exit %d) checking %s\n' "$check_rc" "$cached_key" >&2
+                return "$check_rc"
+              fi
+            fi
+          fi
+        fi
+
+        if (( cache_hit == 0 )); then
+          src_tar="${STAGE}/oci/${svc_key}.oci.tar"
+          rm -f -- "$src_tar"
+          printf 'Saving local image %s (%s)\n' "$svc_key" "$image_ref"
+          podman save --format oci-archive -o "$src_tar" "$image_ref" || return $?
+          sha256="$(sha256sum "$src_tar" | awk '{print $1}')" || return $?
+          oci_key="images/${svc_key}-${sha256}.oci.tar.age"
+          upload_oci_if_missing "$svc_key" "$src_tar" "$sha256" || return $?
+          rm -f -- "$src_tar"
+          if [[ -n "$image_id" ]]; then
+            update_oci_save_cache "$svc_key" "$image_id" "$sha256" "$oci_key" || return $?
+          fi
+          printf '%s\t%s\toci\t%s\t%s\t-\n' \
+            "$svc_key" "$image_ref" "$oci_key" "$sha256" >> "$LOCAL_IMAGES_TSV"
+        fi
         ;;
       skip)
         printf 'Skipping local OCI upload for service %s (%s)\n' "$svc_key" "$image_ref"

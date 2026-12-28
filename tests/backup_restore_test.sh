@@ -2072,4 +2072,84 @@ assert_contains "$n34_out" "OCI image destination (web)" "error names OCI image 
 assert_file_missing "${n34_home}/.config" "default OCI writability failure must not write to ~/.config"
 rpass "default OCI destination writability pre-checked before any \$HOME write"
 
+# -----------------------------------------------------------------------------
+# Backup Regression Test: strategy="save" deduplicates non-deterministic tarballs
+# by image ID via local cache + remote lsf check
+# -----------------------------------------------------------------------------
+t_dedup_home="${TEST_ROOT}/t-dedup-home"
+t_dedup_bin="${TEST_ROOT}/t-dedup-bin"
+t_dedup_state="${TEST_ROOT}/t-dedup-state"
+setup_base_home "$t_dedup_home"
+create_mocks "$t_dedup_bin" "$t_dedup_state"
+cat > "${t_dedup_home}/.config/stack/backup.spec" <<'EOF'
+# managed-by: makeshack
+schema	1
+remote	backups
+include_rclone_conf	true
+service	api	api	localhost/api:local
+image_local	api	api	localhost/api:local	save	-
+EOF
+printf '0\n' > "${t_dedup_state}/save_counter"
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "${t_dedup_state}/img_id"
+cat > "${t_dedup_bin}/podman" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${MOCK_STATE_DIR:?}"
+printf '%s\n' "$*" >> "${state}/podman.log"
+case "${1:-}" in
+  --version) printf 'podman version 5.7.0\n' ;;
+  image)
+    if [[ "${2:-}" == "inspect" && "${3:-}" == "--format" && "${4:-}" == "{{.Id}}" ]]; then
+      printf 'sha256:%s\n' "$(cat "${state}/img_id")"
+    fi
+    ;;
+  save)
+    out="$5"
+    ref="$6"
+    n="$(cat "${state}/save_counter")"
+    n=$((n + 1))
+    printf '%s\n' "$n" > "${state}/save_counter"
+    printf 'NON-DETERMINISTIC-SAVE:%s:%s\n' "$ref" "$n" > "$out"
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "${t_dedup_bin}/podman"
+
+# Run 1: saves once and uploads OCI archive
+HOME="$t_dedup_home" PATH="${t_dedup_bin}:${PATH}" MOCK_STATE_DIR="$t_dedup_state" "$BACKUP_SCRIPT" >/dev/null
+assert_eq "1" "$(cat "${t_dedup_state}/save_counter")" "dedup run 1 runs podman save once"
+assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 1 uploads OCI + bundle"
+dedup_key_1="$(awk 'NR==1 { sub("^backups:test-bucket/", ""); print }' "${t_dedup_state}/uploads.log")"
+
+# Run 2: same image ID and remote exists -> skips podman save & upload
+: > "${t_dedup_state}/uploads.log"
+sleep 1
+HOME="$t_dedup_home" PATH="${t_dedup_bin}:${PATH}" MOCK_STATE_DIR="$t_dedup_state" "$BACKUP_SCRIPT" >/dev/null
+assert_eq "1" "$(cat "${t_dedup_state}/save_counter")" "dedup run 2 skips podman save on cache hit"
+assert_eq "1" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 2 uploads only bundle"
+dedup_bundle_2="$(find "${t_dedup_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age' | sort | tail -n 1)"
+dedup_ext_2="${TEST_ROOT}/t-dedup-ext-2"
+mkdir -p "$dedup_ext_2"
+tar -xf "$dedup_bundle_2" -C "$dedup_ext_2"
+assert_contains "$(cat "${dedup_ext_2}/meta/images.tsv")" "$dedup_key_1" "run 2 reuses cached OCI key"
+
+# Run 3: remote OCI object deleted -> re-saves and re-uploads despite warm cache
+rm -f "${t_dedup_state}/remote/backups/test-bucket/${dedup_key_1}"
+: > "${t_dedup_state}/uploads.log"
+sleep 1
+HOME="$t_dedup_home" PATH="${t_dedup_bin}:${PATH}" MOCK_STATE_DIR="$t_dedup_state" "$BACKUP_SCRIPT" >/dev/null
+assert_eq "2" "$(cat "${t_dedup_state}/save_counter")" "dedup run 3 re-saves when remote object is missing"
+assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 3 re-uploads OCI + bundle"
+
+# Run 4: image ID changed (rebuilt image) -> misses cache, saves & uploads new OCI
+printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "${t_dedup_state}/img_id"
+: > "${t_dedup_state}/uploads.log"
+sleep 1
+HOME="$t_dedup_home" PATH="${t_dedup_bin}:${PATH}" MOCK_STATE_DIR="$t_dedup_state" "$BACKUP_SCRIPT" >/dev/null
+assert_eq "3" "$(cat "${t_dedup_state}/save_counter")" "dedup run 4 re-saves when image ID changes"
+assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 4 uploads new OCI + bundle"
+assert_eq "600" "$(stat -c '%a' "${t_dedup_home}/.cache/stack/oci-save-cache.tsv")" "OCI save cache mode is 0600"
+pass "strategy=\"save\" deduplicates non-deterministic podman save archives by image ID"
+
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
