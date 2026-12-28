@@ -782,6 +782,7 @@ case "${1:-}" in
       cat > "${state}/imported-${vol}.tar"
       printf '%s\n' "$vol" >> "${state}/imported_volumes.log"
     elif [[ "${2:-}" == "exists" ]]; then
+      [[ "${3:-}" != broken ]] || exit 125
       [[ "${MOCK_EXISTING_VOLUME:-}" == "${3:-}" ]] || exit 1
     elif [[ "${2:-}" == "inspect" ]]; then
       printf '%s\n' "${MOCK_VOLUME_DIR:?}"
@@ -2273,45 +2274,166 @@ r38_log="$(cat "${r38_dir}-state/podman.log")"
 assert_contains "$r38_log" "[pull] [docker.io/library/caddy@${r38_digest}]" "tag+digest image pulled by its pinned digest"
 assert_contains "$r38_log" "[pull] [registry.example:5000/team/app@${r38_digest}]" "registry port kept in pinned pull"
 assert_not_contains "$r38_log" "[tag]" "digest-pinned images must not be tagged"
+assert_contains "$(cat "${r38_home}/.cache/stack/stack-restore.log")" "using the digest pinned in its Quadlet" "digest mismatch noted in log"
 assert_not_contains "$r38_out" "mutable tag" "digest-pinned image is not reported as mutable"
 assert_contains "$r38_out" "Quadlet 'web.network' is declared in backup.spec but missing" "missing Quadlet warning"
 rpass "digest-pinned images restore without tagging; missing Quadlet warns"
 
 # -----------------------------------------------------------------------------
 # Restore Test 39: existing Postgres data is refused before any write, even with
-# --force; an existing but empty volume is fine
+# --force, however the data directory is mounted
 # -----------------------------------------------------------------------------
 r39_dir="${TEST_ROOT}/r39-extract"
-r39_vol="${TEST_ROOT}/r39-vol"
-mkdir -p "$r39_dir" "$r39_vol"
+mkdir -p "$r39_dir"
 tar -xf "$t5_bundle" -C "$r39_dir"
-printf '[Container]\nVolume=dbdata.volume:/var/lib/postgresql/data\n' > "${r39_dir}/files/quadlets/db.container"
-printf '[Volume]\nVolumeName=custom-pg\n' > "${r39_dir}/files/quadlets/dbdata.volume"
-rebuild_checksums "$r39_dir"
-tar -cf "${r39_dir}.tar.age" -C "$r39_dir" .
+r39_n=0
 
-for r39_case in full empty; do
-  r39_home="${TEST_ROOT}/r39-home-${r39_case}"
-  r39_state="${TEST_ROOT}/r39-state-${r39_case}"
-  mkdir -p "$r39_home"
-  create_restore_mocks "${r39_state}-bin" "$r39_state"
-  rm -f -- "${r39_vol}/PG_VERSION"
-  [[ "$r39_case" == empty ]] || printf '17\n' > "${r39_vol}/PG_VERSION"
-  r39_rc=0
-  r39_out="$(HOME="$r39_home" PATH="${r39_state}-bin:${PATH}" MOCK_STATE_DIR="$r39_state" \
-    MOCK_EXISTING_VOLUME=custom-pg MOCK_VOLUME_DIR="$r39_vol" \
-    "$RESTORE_SCRIPT" --force "${r39_dir}.tar.age" "$r1_key" 2>&1)" || r39_rc=$?
-  if [[ "$r39_case" == empty ]]; then
-    assert_eq "0" "$r39_rc" "empty Postgres volume restores: ${r39_out}"
-  else
-    assert_eq "1" "$r39_rc" "existing Postgres data is refused"
-    assert_contains "$r39_out" "already has data in volume 'custom-pg'" "existing Postgres data error"
-    assert_contains "$r39_out" "podman volume rm custom-pg" "existing Postgres data guidance"
-    assert_file_missing "${r39_home}/.config" "refusal must not write to ~/.config"
-    assert_file_missing "${r39_state}/imported_volumes.log" "refusal must not import volumes"
-    assert_file_missing "${r39_state}/systemctl.log" "refusal must not touch services"
+# pg_case <expected: ok | error text> <existing volume> <data file> <[Container] lines> [VolumeName | none | default]
+# Files go to $R39_VOL, the mock volume; R39_HOME is prepared by the caller when set.
+pg_case() {
+  local expect="$1" volume="$2" data="$3" container="$4" vol_name="${5:-default}"
+  local rc=0 out="" before="" id
+  r39_n=$((r39_n + 1))
+  id="${TEST_ROOT}/r39-${r39_n}"
+  local home="${R39_HOME:-${id}-home}"
+  mkdir -p "$home" "${id}-vol"
+  if [[ -n "$data" ]]; then
+    mkdir -p "$(dirname -- "${id}-vol/${data}")"
+    printf '17\n' > "${id}-vol/${data}"
   fi
+  printf '[Service]\nEnvironment=PGDATA=/ignored\n[Container]\n%b\n' "$container" > "${r39_dir}/files/quadlets/db.container"
+  case "$vol_name" in
+    none) rm -f -- "${r39_dir}/files/quadlets/dbdata.volume" ;;
+    default) printf '[Volume]\n' > "${r39_dir}/files/quadlets/dbdata.volume" ;;
+    *) printf '[Volume]\nVolumeName=%s\n' "$vol_name" > "${r39_dir}/files/quadlets/dbdata.volume" ;;
+  esac
+  rebuild_checksums "$r39_dir"
+  tar -cf "${id}.tar.age" -C "$r39_dir" .
+  create_restore_mocks "${id}-bin" "${id}-state"
+  before="$(find "${home}/.config" 2>/dev/null | sort || true)"
+  out="$(HOME="$home" PATH="${id}-bin:${PATH}" MOCK_STATE_DIR="${id}-state" \
+    MOCK_EXISTING_VOLUME="$volume" MOCK_VOLUME_DIR="${id}-vol" \
+    "$RESTORE_SCRIPT" --force "${id}.tar.age" "$r1_key" 2>&1)" || rc=$?
+  if [[ "$expect" == ok ]]; then
+    assert_eq "0" "$rc" "case ${r39_n} (${container}) should restore: ${out}"
+  else
+    assert_eq "1" "$rc" "case ${r39_n} (${container}) should be refused: ${out}"
+    assert_contains "$out" "$expect" "case ${r39_n} (${container}) error"
+    assert_eq "$before" "$(find "${home}/.config" 2>/dev/null | sort || true)" "case ${r39_n} must not write to ~/.config"
+    assert_file_missing "${id}-state/imported_volumes.log" "case ${r39_n} must not import volumes"
+    assert_file_missing "${id}-state/systemctl.log" "case ${r39_n} must not touch services"
+  fi
+  unset R39_HOME
+}
+
+pgd=/var/lib/postgresql/data
+# Named volumes: custom, default systemd-* and bare names, mount options, empty volume
+pg_case "podman volume rm custom-pg" custom-pg PG_VERSION "Volume=dbdata.volume:${pgd}" custom-pg
+pg_case ok custom-pg "" "Volume=dbdata.volume:${pgd}" custom-pg
+pg_case "volume 'systemd-dbdata'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "Volume=plain:${pgd}:Z"
+pg_case ok other PG_VERSION "Volume=plain:${pgd}:Z"
+# /var/lib/postgresql: data directory depends on the major version
+pg_case "volume 'plain'" plain 18/docker/PG_VERSION "Volume=plain:/var/lib/postgresql"
+pg_case "volume 'plain'" plain data/PG_VERSION "Volume=plain:/var/lib/postgresql/"
+pg_case ok plain lost+found/x "Volume=plain:/var/lib/postgresql"
+# Mount=, PodmanArgs=, line continuation, unrelated mounts
+pg_case "volume 'plain'" plain PG_VERSION "Mount=type=volume,source=plain,destination=${pgd}"
+pg_case "volume 'systemd-dbdata'" systemd-dbdata PG_VERSION "Mount=type=volume,src=dbdata.volume,dst=${pgd},ro=false"
+pg_case "volume 'plain'" plain PG_VERSION "PodmanArgs=--shm-size=1g -v plain:${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "PodmanArgs=--mount=type=volume,source=plain,target=${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "Volume=\\\\\n  plain:${pgd}"
+pg_case ok plain PG_VERSION "Volume=plain:/backups"
+# Custom PGDATA from Environment= or PodmanArgs=; lost+found only matters inside it
+pg_case "already has data in volume 'plain'" plain pg/PG_VERSION "Volume=plain:/db\nEnvironment=A=1 \"PGDATA=/db/pg\""
+pg_case "volume 'plain'" plain PG_VERSION "Volume=plain:/db\nPodmanArgs=-e PGDATA=/db"
+pg_case ok plain lost+found/x "Volume=plain:${pgd}\nEnvironment=PGDATA=${pgd}/pg"
+pg_case "data directory is not empty" plain lost+found/x "Volume=plain:${pgd}"
+pg_case "podman exit 125" plain "" "Volume=broken:${pgd}"
+
+# Bind mounts, including PGDATA from an env file on disk
+R39_HOME="${TEST_ROOT}/r39-bind"
+mkdir -p "${R39_HOME}/pg/sub"
+touch "${R39_HOME}/pg/sub/PG_VERSION"
+printf 'PGDATA=/db/sub\n' > "${R39_HOME}/pg.env"
+pg_case "already has data in directory '${TEST_ROOT}/r39-bind/pg'" "" "" "Volume=%h/pg:/db:Z\nEnvironmentFile=%h/pg.env"
+pg_case ok "" "" "Volume=%h/absent:${pgd}"
+
+# Drop-ins on disk apply to the restored unit, and can reset its mounts
+R39_HOME="${TEST_ROOT}/r39-dropin"
+mkdir -p "${R39_HOME}/.config/containers/systemd/db.container.d"
+printf '[Container]\nVolume=\nVolume=moved:%s\n' "$pgd" > "${R39_HOME}/.config/containers/systemd/db.container.d/10-data.conf"
+pg_case "volume 'moved'" moved PG_VERSION "Volume=plain:${pgd}"
+
+# A referenced .volume missing from the archive is never guessed: it must be on disk
+pg_case "needs the Quadlet 'dbdata.volume'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}" none
+R39_HOME="${TEST_ROOT}/r39-ondisk"
+mkdir -p "${R39_HOME}/.config/containers/systemd"
+printf '[Volume]\nVolumeName=on-disk\n' > "${R39_HOME}/.config/containers/systemd/dbdata.volume"
+pg_case "volume 'on-disk'" on-disk PG_VERSION "Volume=dbdata.volume:${pgd}" none
+rpass "existing Postgres data refused before any write across ${r39_n} mount layouts"
+
+# -----------------------------------------------------------------------------
+# Restore Test 39b: a raw copy of a Postgres volume at a custom path is skipped
+# in favour of the dump, while other volumes are still imported
+# -----------------------------------------------------------------------------
+mkdir -p "${TEST_ROOT}/r39b-raw/pg"
+printf '17\n' > "${TEST_ROOT}/r39b-raw/pg/PG_VERSION"
+tar -czf "${r39_dir}/volumes/dbdata.tar.gz" -C "${TEST_ROOT}/r39b-raw" .
+awk -F'\t' '$1 != "exclude_volume"' "${r39_dir}/files/stack/backup.spec" > "${TEST_ROOT}/r39b.spec"
+printf 'volume\tdbdata\tdbdata\n' >> "${TEST_ROOT}/r39b.spec"
+cp -- "${TEST_ROOT}/r39b.spec" "${r39_dir}/files/stack/backup.spec"
+pg_case ok "" "" "Volume=dbdata.volume:/db\nEnvironment=PGDATA=/db/pg" dbdata
+r39b_log="$(cat "${TEST_ROOT}/r39-${r39_n}-state/imported_volumes.log")"
+assert_contains "$r39b_log" "caddydata" "other volumes still imported"
+assert_not_contains "$r39b_log" "dbdata" "raw Postgres volume not imported"
+rpass "raw Postgres volume at a custom path skipped in favour of its dump"
+
+# -----------------------------------------------------------------------------
+# Restore Test 40: queued warnings are shown even when a later step fails
+# -----------------------------------------------------------------------------
+r40_home="${TEST_ROOT}/r40-home"
+mkdir -p "$r40_home"
+create_restore_mocks "${r40_home}-bin" "${r40_home}-state"
+sed -i '2i [[ "$*" != "--user start "* ]] || exit 5' "${r40_home}-bin/systemctl"
+for r40_flag in "" --verbose; do
+  rm -rf -- "${r40_home:?}/.config" "${r40_home:?}/.local"
+  if r40_out="$(HOME="$r40_home" PATH="${r40_home}-bin:${PATH}" MOCK_STATE_DIR="${r40_home}-state" \
+    "$RESTORE_SCRIPT" ${r40_flag:+"$r40_flag"} "${r38_dir}.tar.age" "$r1_key" 2>&1)"; then
+    fail "expected restore to fail when services cannot start"
+  fi
+  assert_contains "$r40_out" "Quadlet 'web.network' is declared in backup.spec but missing" "warning shown despite step 7 failure"
+  assert_not_contains "${r40_out%%"Quadlet 'web.network'"*}" "[3/7]" "warning shown before files are written"
 done
-rpass "existing Postgres data refused before any write, empty volume accepted"
+rpass "queued warnings are shown before a later step fails"
+
+# -----------------------------------------------------------------------------
+# Restore Test 41: directory symlinks already on disk are refused, or replaced
+# with --force, and never written through
+# -----------------------------------------------------------------------------
+r41_dir="${TEST_ROOT}/r41-extract"
+r41_home="${TEST_ROOT}/r41-home"
+r41_out_dir="${TEST_ROOT}/r41-outside"
+mkdir -p "$r41_dir" "${TEST_ROOT}/r41-src/sub/deep" "${r41_home}/.config/stack/site" "${r41_out_dir}/deep"
+tar -xf "$r1_archive" -C "$r41_dir"
+printf 'restored\n' > "${TEST_ROOT}/r41-src/sub/deep/f"
+# No directory entries, so tar alone would follow the link
+tar -czf "${r41_dir}/files/paths/000.tar.gz" -C "${TEST_ROOT}/r41-src" ./sub/deep/f
+rebuild_checksums "$r41_dir"
+tar -cf "${r41_dir}.tar.age" -C "$r41_dir" .
+ln -s ../../../../r41-outside "${r41_home}/.config/stack/site/sub"
+create_restore_mocks "${r41_dir}-bin" "${r41_dir}-state"
+
+if r41_out="$(HOME="$r41_home" PATH="${r41_dir}-bin:${PATH}" MOCK_STATE_DIR="${r41_dir}-state" "$RESTORE_SCRIPT" "${r41_dir}.tar.age" "$r1_key" 2>&1)"; then
+  fail "expected on-disk directory symlink to be refused without --force"
+fi
+assert_contains "$r41_out" "Refusing to extract directory through symlink without --force: ${r41_home}/.config/stack/site/sub" "on-disk directory symlink refused"
+assert_file_missing "${r41_home}/.config/stack/backup.spec" "refusal must not write files"
+HOME="$r41_home" PATH="${r41_dir}-bin:${PATH}" MOCK_STATE_DIR="${r41_dir}-state" "$RESTORE_SCRIPT" --force "${r41_dir}.tar.age" "$r1_key" >/dev/null
+[[ ! -L "${r41_home}/.config/stack/site/sub" ]] || fail "--force must replace the directory symlink"
+assert_eq "restored" "$(cat "${r41_home}/.config/stack/site/sub/deep/f")" "file restored into a real directory"
+[[ -d "${r41_out_dir}/deep" ]] || fail "--force must leave the symlink target alone"
+assert_file_missing "${r41_out_dir}/deep/f" "--force must not write through the symlink"
+rpass "on-disk directory symlinks refused, or replaced with --force"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"
