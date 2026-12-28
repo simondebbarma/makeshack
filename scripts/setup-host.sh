@@ -539,7 +539,7 @@ fi
 if [[ -x ./scripts/install.sh ]]; then
   NEXT_CMD="./scripts/install.sh && ${CHECK_BIN} check"
 else
-  NEXT_CMD="curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.2.0/install.sh && curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.2.0/SHA256SUMS.txt && sha256sum --ignore-missing -c SHA256SUMS.txt && MAKESHACK_VERSION=v0.2.0 bash install.sh && ${CHECK_BIN} check"
+  NEXT_CMD="curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.2.1/install.sh && curl -fsSLO https://github.com/simondebbarma/makeshack/releases/download/v0.2.1/SHA256SUMS.txt && sha256sum --ignore-missing -c SHA256SUMS.txt && MAKESHACK_VERSION=v0.2.1 bash install.sh && ${CHECK_BIN} check"
 fi
 
 if [[ "$CHECK_ONLY" != true ]]; then
