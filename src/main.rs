@@ -7,11 +7,12 @@ mod ui;
 use serde::Deserialize;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::{human_duration, Style};
 
 #[derive(Debug, Deserialize)]
@@ -837,12 +838,146 @@ fn run_backup_fallback_script(fallback_script: &std::path::Path, verbose: bool) 
     }
 }
 
+fn parse_journal_cursor_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix("-- cursor:")
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+}
+
+fn is_journal_meta_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("-- cursor:") || trimmed == "-- No entries --"
+}
+
+fn journal_shows_unit_done(line: &str) -> bool {
+    line.contains("Finished stack-backup.service")
+        || line.contains("Failed to start stack-backup.service")
+        || line.contains("stack-backup.service: Failed with result")
+        || line.contains("stack-backup.service: Consumed")
+}
+
+fn format_catchup_journal_args(cursor: Option<&str>, start_epoch: u64) -> Vec<String> {
+    let mut args = vec![
+        "--user".to_string(),
+        "-u".to_string(),
+        "stack-backup.service".to_string(),
+    ];
+    if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+        args.push("--after-cursor".to_string());
+        args.push(c.to_string());
+    } else {
+        args.push("--since".to_string());
+        args.push(format!("@{start_epoch}"));
+    }
+    args.push("--show-cursor".to_string());
+    args.push("--no-pager".to_string());
+    args
+}
+
+fn filter_journal_lines(raw: &str) -> (Vec<String>, Option<String>, bool) {
+    let mut out = Vec::new();
+    let mut last_cursor = None;
+    let mut saw_done = false;
+    for line in raw.lines() {
+        if let Some(cursor) = parse_journal_cursor_line(line) {
+            last_cursor = Some(cursor.to_string());
+            continue;
+        }
+        if is_journal_meta_line(line) {
+            continue;
+        }
+        if journal_shows_unit_done(line) {
+            saw_done = true;
+        }
+        out.push(line.to_string());
+    }
+    (out, last_cursor, saw_done)
+}
+
+fn capture_journal_cursor() -> Option<String> {
+    let out = Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            "stack-backup.service",
+            "-n",
+            "1",
+            "--show-cursor",
+            "--no-pager",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let (_, cursor, _) = filter_journal_lines(&body);
+    cursor
+}
+
+fn drain_missed_backup_journal(
+    cursor: &Arc<Mutex<Option<String>>>,
+    saw_done: &Arc<Mutex<bool>>,
+    start_epoch: u64,
+) {
+    // Poll briefly so journald can flush trailing lines emitted right before unit exit.
+    for attempt in 0..5 {
+        let cur = cursor.lock().ok().and_then(|g| g.clone());
+        let args = format_catchup_journal_args(cur.as_deref(), start_epoch);
+        let Ok(out) = Command::new("journalctl").args(&args).output() else {
+            return;
+        };
+        let mut printed_any = false;
+        let mut done_now = saw_done.lock().ok().map(|g| *g).unwrap_or(false);
+        if out.status.success() {
+            let body = String::from_utf8_lossy(&out.stdout);
+            let (lines, new_cursor, batch_done) = filter_journal_lines(&body);
+            if let Some(nc) = new_cursor {
+                if let Ok(mut guard) = cursor.lock() {
+                    *guard = Some(nc);
+                }
+            }
+            for line in lines {
+                println!("{line}");
+                printed_any = true;
+            }
+            if batch_done {
+                done_now = true;
+                if let Ok(mut guard) = saw_done.lock() {
+                    *guard = true;
+                }
+            }
+        }
+        let _ = io::stdout().flush();
+        if done_now && !printed_any {
+            break;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 fn cmd_backup(verbose: bool) -> ExitCode {
     let style = Style::stdout();
     let started = Instant::now();
+    let start_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let journal_cursor = Arc::new(Mutex::new(if verbose {
+        capture_journal_cursor()
+    } else {
+        None
+    }));
+    let journal_done = Arc::new(Mutex::new(false));
+    let mut journal_reader: Option<thread::JoinHandle<()>> = None;
 
     let mut journal_child = if verbose {
-        Command::new("journalctl")
+        let mut spawned = Command::new("journalctl")
             .args([
                 "--user",
                 "-u",
@@ -850,12 +985,41 @@ fn cmd_backup(verbose: bool) -> ExitCode {
                 "-f",
                 "-n",
                 "0",
+                "--show-cursor",
                 "--no-pager",
             ])
-            .stdout(Stdio::inherit())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok()
+            .ok();
+        if let Some(ref mut jc) = spawned {
+            if let Some(stdout) = jc.stdout.take() {
+                let cur = Arc::clone(&journal_cursor);
+                let done = Arc::clone(&journal_done);
+                journal_reader = Some(thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(c) = parse_journal_cursor_line(&line) {
+                            if let Ok(mut guard) = cur.lock() {
+                                *guard = Some(c.to_string());
+                            }
+                            continue;
+                        }
+                        if is_journal_meta_line(&line) {
+                            continue;
+                        }
+                        if journal_shows_unit_done(&line) {
+                            if let Ok(mut guard) = done.lock() {
+                                *guard = true;
+                            }
+                        }
+                        println!("{line}");
+                        let _ = io::stdout().flush();
+                    }
+                }));
+            }
+        }
+        spawned
     } else {
         None
     };
@@ -872,6 +1036,9 @@ fn cmd_backup(verbose: bool) -> ExitCode {
             if let Some(mut j) = journal_child.take() {
                 let _ = j.kill();
                 let _ = j.wait();
+            }
+            if let Some(h) = journal_reader.take() {
+                let _ = h.join();
             }
             eprintln!("error: failed to run systemctl: {e}");
             return ExitCode::from(1);
@@ -911,6 +1078,9 @@ fn cmd_backup(verbose: bool) -> ExitCode {
                     let _ = j.kill();
                     let _ = j.wait();
                 }
+                if let Some(h) = journal_reader.take() {
+                    let _ = h.join();
+                }
                 if !verbose && style.is_fancy() {
                     print!("\r\x1b[K");
                     let _ = io::stdout().flush();
@@ -930,6 +1100,12 @@ fn cmd_backup(verbose: bool) -> ExitCode {
         thread::sleep(Duration::from_millis(150));
         let _ = j.kill();
         let _ = j.wait();
+    }
+    if let Some(h) = journal_reader.take() {
+        let _ = h.join();
+    }
+    if verbose && !is_unit_not_found(&stderr) {
+        drain_missed_backup_journal(&journal_cursor, &journal_done, start_epoch);
     }
 
     if status.success() {
@@ -2257,6 +2433,54 @@ mod tests {
         assert!(parse_status_args(to_args(&["--nope"]).into_iter())
             .unwrap_err()
             .contains("unknown status flag: --nope"));
+    }
+
+    #[test]
+    fn journal_cursor_filtering_and_catchup_args() {
+        assert_eq!(
+            parse_journal_cursor_line("-- cursor: s=abc123;i=42"),
+            Some("s=abc123;i=42")
+        );
+        assert_eq!(parse_journal_cursor_line("normal log line"), None);
+
+        let raw = "-- No entries --\n\
+                   Dec 28 00:31:03 host stack-backup.sh[1]: [4/4] Encrypting & uploading...\n\
+                   -- cursor: s=abc;i=1\n\
+                   Dec 28 00:31:04 host systemd[1]: Finished stack-backup.service - Makeshack.\n\
+                   -- cursor: s=abc;i=2\n";
+        let (lines, cursor, saw_done) = filter_journal_lines(raw);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[4/4]"));
+        assert!(lines[1].contains("Finished stack-backup.service"));
+        assert_eq!(cursor.as_deref(), Some("s=abc;i=2"));
+        assert!(saw_done);
+
+        let with_cursor = format_catchup_journal_args(Some("s=abc;i=2"), 1700000000);
+        assert_eq!(
+            with_cursor,
+            vec![
+                "--user",
+                "-u",
+                "stack-backup.service",
+                "--after-cursor",
+                "s=abc;i=2",
+                "--show-cursor",
+                "--no-pager"
+            ]
+        );
+        let without_cursor = format_catchup_journal_args(None, 1700000000);
+        assert_eq!(
+            without_cursor,
+            vec![
+                "--user",
+                "-u",
+                "stack-backup.service",
+                "--since",
+                "@1700000000",
+                "--show-cursor",
+                "--no-pager"
+            ]
+        );
     }
 
     #[test]
