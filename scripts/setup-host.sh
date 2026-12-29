@@ -214,9 +214,18 @@ if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
   warn "cgroup v2 not clearly detected; rootless Podman Quadlets may fail"
 fi
 
+PACKAGES=(podman passt uidmap age rclone)
+
+packages_installed() {
+  local pkg
+  for pkg in "${PACKAGES[@]}"; do
+    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" == installed ]] || return 1
+  done
+}
+
 install_packages() {
   "${SUDO[@]}" apt-get update -q && \
-    "${SUDO[@]}" apt-get install -y -q podman passt uidmap age rclone
+    "${SUDO[@]}" apt-get install -y -q "${PACKAGES[@]}"
 }
 
 configure_low_ports() {
@@ -238,7 +247,9 @@ if [[ "$CHECK_ONLY" != true ]]; then
     init_log
   fi
 
-  if command -v apt-get >/dev/null 2>&1; then
+  if packages_installed; then
+    print_ok "Runtime packages already installed (podman, passt, uidmap, age, rclone)"
+  elif command -v apt-get >/dev/null 2>&1; then
     run_step "Installing runtime packages (podman, passt, uidmap, age, rclone)" install_packages
   else
     warn "apt-get not found; install podman (>=5.4), passt/pasta, uidmap, age, and rclone manually"

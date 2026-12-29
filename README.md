@@ -49,7 +49,7 @@ less setup-host.sh
 bash setup-host.sh                    # Add --set-low-ports (:80/:443) or --fix-pasta-apparmor (Ubuntu 26.04.1)
 ```
 
-Or run `./scripts/setup-host.sh` from a local clone (`--check-only` reports readiness without changing the host).
+Run it as your regular user; it calls `sudo` itself. Or run `./scripts/setup-host.sh` from a local clone (`--check-only` reports readiness without changing the host).
 
 ### 2. Install `makeshack`
 
