@@ -6,6 +6,7 @@ Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files
 - Stock packages: `podman`, `passt`, `uidmap`, `age`, `rclone`, `curl`, `ca-certificates`
 - User lingering enabled: `sudo loginctl enable-linger "$USER"`
 - Low ports allowed, if your stack publishes ports 80–1023 (such as `80:80` / `443:443`); otherwise the restore fails at step 7: `echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf && sudo sysctl --system`
+- On Ubuntu 26.04, a working AppArmor profile for `pasta`: run `podman unshare --rootless-netns true`. If it fails with `kill network process: permission denied`, add `signal (receive) peer=podman,` just above the closing `}` of the `pasta` profile in `/etc/apparmor.d/usr.bin.pasta`, then run `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`. The restore can finish without this, but services may fail when stopped later
 - Offline `age` private key (`/tmp/recovery.key`, `0600`)
 - Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
 
