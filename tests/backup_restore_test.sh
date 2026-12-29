@@ -830,6 +830,8 @@ case "${1:-}" in
     elif [[ "${2:-}" == "exists" ]]; then
       [[ "${3:-}" != broken ]] || exit 125
       [[ "${MOCK_EXISTING_VOLUME:-}" == "${3:-}" ]] || exit 1
+    elif [[ "${2:-}" == "inspect" && "${4:-}" == *CreatedAt* ]]; then
+      printf 'created %s\n' "${MOCK_VOLUME_CREATED:-1}"
     elif [[ "${2:-}" == "inspect" ]]; then
       printf '%s\n' "${MOCK_VOLUME_DIR:?}"
     else
@@ -921,6 +923,10 @@ state="${MOCK_STATE_DIR:?}"
   done
   printf '\n'
 } >> "${state}/systemctl.log"
+if [[ "${2:-}" == restart && -n "${MOCK_FAIL_UNIT:-}" && " $* " == *" ${MOCK_FAIL_UNIT} "* ]]; then
+  printf 'Job for %s failed\n' "$MOCK_FAIL_UNIT" >&2
+  exit 1
+fi
 EOF
   chmod +x "${bin_dir}/systemctl"
 
@@ -1318,9 +1324,17 @@ rebuild_checksums "$r6_dir"
 r6_archive="${TEST_ROOT}/r6-hc.tar.age"
 tar -cf "$r6_archive" -C "$r6_dir" .
 
-r6_out="$(HOME="$r6_home" PATH="${r6_bin}:${PATH}" MOCK_STATE_DIR="$r6_state" MOCK_CURL_STATUS=503 MOCK_UNHEALTHY_CONTAINER=caddy "$RESTORE_SCRIPT" "$r6_archive" "$r1_key" 2>&1)"
+r6_rc=0
+r6_out="$(HOME="$r6_home" PATH="${r6_bin}:${PATH}" MOCK_STATE_DIR="$r6_state" MOCK_CURL_STATUS=503 MOCK_UNHEALTHY_CONTAINER=caddy "$RESTORE_SCRIPT" "$r6_archive" "$r1_key" 2>&1)" || r6_rc=$?
+assert_eq "1" "$r6_rc" "failed checks after a restore exit 1"
 assert_contains "$r6_out" "journalctl --user -u caddy.service -n 50 --no-pager" "journalctl hint for failing caddy.service"
-rpass "healthcheck failure warns with journalctl hint for actual service key"
+assert_contains "$(cat "${r6_state}/systemctl.log")" "[enable] [--now] [stack-backup.timer]" "failed checks leave the backup timer on"
+r6_log="$(cat "${r6_home}/.cache/stack/stack-restore.log")"
+assert_contains "$r6_log" "WARN: Healthcheck failed: " "healthcheck failure logged"
+assert_contains "$r6_log" "got 503" "healthcheck status logged"
+assert_contains "$r6_log" "WARN: Container 'caddy'" "unhealthy container logged"
+assert_contains "$r6_log" "with failing verification checks" "failed outcome logged"
+rpass "failed healthchecks are logged, exit 1, and hint at the actual service key"
 
 # -----------------------------------------------------------------------------
 # Restore Negative Test 7: tampered checksum rejected before any $HOME write
@@ -2587,5 +2601,92 @@ r42_out="$(r42_restore --force)" || fail "forced restore over symlinked drop-ins
 assert_file_exists "${r42_q}/web-app.container.d/10 same.conf"
 assert_eq "" "$(ls -A "${TEST_ROOT}/r42-outside")" "--force must not write through the symlink"
 rpass "Quadlet drop-ins roundtrip; existing ones refused, or replaced with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 43: a rerun after step 7 failed only repeats step 7
+# -----------------------------------------------------------------------------
+r43_dir="${TEST_ROOT}/r43-extract"
+r43_vol="${TEST_ROOT}/r43-vol"
+mkdir -p "$r43_dir"
+tar -xf "$t5_bundle" -C "$r43_dir"
+printf '[Container]\nVolume=dbdata.volume:/var/lib/postgresql/data\n' > "${r43_dir}/files/quadlets/db.container"
+printf '[Volume]\nVolumeName=pg\n' > "${r43_dir}/files/quadlets/dbdata.volume"
+rebuild_checksums "$r43_dir"
+tar -cf "${r43_dir}.tar.age" -C "$r43_dir" .
+r43_marker="${TEST_ROOT}/r43-home/.cache/stack/stack-restore.resume"
+
+# r43_run <expected exit code> [restore args]: one run with fresh mock logs
+r43_run() {
+  local expect="$1" rc=0
+  shift
+  rm -rf -- "${r43_dir}-state"
+  create_restore_mocks "${r43_dir}-bin" "${r43_dir}-state"
+  mkdir -p "${TEST_ROOT}/r43-home"
+  r43_out="$(HOME="${TEST_ROOT}/r43-home" PATH="${r43_dir}-bin:${PATH}" MOCK_STATE_DIR="${r43_dir}-state" \
+    MOCK_EXISTING_VOLUME=pg MOCK_VOLUME_DIR="$r43_vol" "$RESTORE_SCRIPT" "$@" "${R43_ARCHIVE:-${r43_dir}.tar.age}" "$r1_key" 2>&1)" || rc=$?
+  assert_eq "$expect" "$rc" "restore exit code: ${r43_out}"
+}
+# r43_fail_late: a new home whose restore stopped at step 7, with its data loaded
+r43_fail_late() {
+  rm -rf -- "${TEST_ROOT}/r43-home" "$r43_vol"
+  mkdir -p "$r43_vol"
+  MOCK_FAIL_UNIT=caddy.service r43_run 1
+  assert_contains "$r43_out" "run the same command again without --force" "late failure says how to finish"
+  assert_not_contains_file "${r43_dir}-state/systemctl.log" "stack-backup.timer" "timer stays off after a late failure"
+  assert_eq "600" "$(stat -c '%a' "$r43_marker")" "resume file mode"
+  touch "${r43_vol}/PG_VERSION"
+}
+
+r43_fail_late
+r43_quadlet="${TEST_ROOT}/r43-home/.config/containers/systemd/caddy.container"
+printf '# fixed by hand\n' > "$r43_quadlet"
+MOCK_FAIL_UNIT=caddy.service r43_run 1 # still broken: can be repeated
+r43_run 0
+assert_contains "$r43_out" "steps 3 to 6 are skipped" "rerun says what it skips"
+assert_eq "# fixed by hand" "$(cat "$r43_quadlet")" "rerun keeps files fixed by hand"
+assert_file_missing "${r43_dir}-state/imported_volumes.log" "rerun must not import volumes"
+assert_file_missing "${r43_dir}-state/exec_calls.log" "rerun must not load dumps"
+r43_log="$(cat "${r43_dir}-state/systemctl.log")"
+assert_contains "$r43_log" "[start] [db.service]" "rerun starts the database if stopped"
+assert_not_contains "$r43_log" "[restart] [db.service]" "rerun must not restart the database"
+assert_contains "$r43_log" "caddy.service]" "rerun starts the remaining services"
+assert_contains "$r43_log" "[enable] [--now] [stack-backup.timer]" "rerun enables the backup timer"
+assert_file_missing "$r43_marker" "finished restore forgets the late failure"
+r43_run 1
+assert_contains "$r43_out" "Refusing to overwrite" "a finished restore is not repeated"
+
+# Failed checks can be repeated the same way
+rm -rf -- "${TEST_ROOT}/r43-home" "$r43_vol"
+mkdir -p "$r43_vol"
+MOCK_UNHEALTHY_CONTAINER=caddy r43_run 1
+touch "${r43_vol}/PG_VERSION"
+r43_run 0
+assert_contains "$r43_out" "steps 3 to 6 are skipped" "rerun after failed checks"
+
+# --force never resumes, and says how to
+r43_fail_late
+r43_run 1 --force
+assert_contains "$r43_out" "already has data in volume 'pg'" "--force still protects the data"
+assert_contains "$r43_out" "run this again without --force" "--force refusal mentions the rerun"
+assert_file_exists "$r43_marker" "a refusal changes nothing"
+
+# Anything else than the same backup with its restored data starts over
+r43_not_resumed() {
+  r43_run 1
+  assert_contains "$r43_out" "Refusing to overwrite" "$1"
+  assert_file_missing "${r43_dir}-state/systemctl.log" "$1: no services touched"
+}
+rm -- "${r43_vol}/PG_VERSION"
+r43_not_resumed "database removed"
+touch "${r43_vol}/PG_VERSION"
+MOCK_VOLUME_CREATED=2 r43_not_resumed "volume recreated"
+printf 'other\n' > "${r43_dir}/files/quadlets/other.container"
+rebuild_checksums "$r43_dir"
+tar -cf "${r43_dir}-other.tar.age" -C "$r43_dir" .
+R43_ARCHIVE="${r43_dir}-other.tar.age" r43_not_resumed "different backup"
+rm -- "${r43_vol}/PG_VERSION"
+MOCK_FAIL_UNIT=db.service r43_run 1 --force
+assert_file_missing "$r43_marker" "a new restore that fails earlier cannot be resumed"
+rpass "a rerun after a late failure only repeats step 7, for the same backup and data"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

@@ -62,6 +62,7 @@ RCLONE_CONF_ARG="${3:-}"
 RUN_STARTED=$SECONDS
 LOG_DIR="${HOME}/.cache/stack"
 LOG_FILE="${LOG_DIR}/stack-restore.log"
+RESUME_FILE="${LOG_DIR}/stack-restore.resume"
 
 USE_FANCY=false
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
@@ -1581,6 +1582,11 @@ check_postgres_mount() {
 
   case "$state" in
     data)
+      PG_WITH_DATA["$db_id"]=1
+      [[ "$RESUMING" != true ]] || return 0
+      if [[ "$FORCE" == true ]] && resume_file_matches; then
+        hint+=". Or, to finish the earlier restore of this backup and keep that data, run this again without --force"
+      fi
       die "Postgres database '${db_id}' already has data in ${where}, and its dump can only be restored into an empty database (even with --force). Nothing was changed. Back up that data if you need it, stop ${svc_key}.service, then ${hint}"
       ;;
     other)
@@ -1630,6 +1636,70 @@ check_postgres_targets_empty() {
       done
     done
   done
+}
+
+# -----------------------------------------------------------------------------
+# Finishing an earlier restore of the same backup
+#
+# Once every volume and database is restored, only starting the remaining
+# services is left. If that fails (say, a port is not allowed), a rerun must
+# not load the data again, so record what was restored and pick up from there.
+# -----------------------------------------------------------------------------
+RESUMING=false
+declare -A PG_WITH_DATA=()
+
+# Identifies the backup and the volumes and containers its data went into. A
+# removed or recreated one no longer matches, so the restore starts over.
+print_resume_state() {
+  local sum vol_key i container id
+  sum="$(sha256sum < "$ARCHIVE")" || return 1
+  printf 'archive\t%s\n' "${sum%% *}"
+  for vol_key in "${VOL_KEYS[@]}"; do
+    [[ -z "${RAW_PG_VOLS[$vol_key]+x}" ]] || continue
+    id="$(podman volume inspect --format '{{.CreatedAt}}' "${VOL_NAMES[$vol_key]}" 2>/dev/null)" || return 1
+    printf 'volume\t%s\t%s\n' "${VOL_NAMES[$vol_key]}" "$id"
+  done
+  # Command databases may live inside the container itself. Postgres data is
+  # looked up in its volume or directory instead.
+  for i in "${!DB_CMD_IDS[@]}"; do
+    container="${DB_CMD_CONTAINERS[$i]}"
+    id="$(podman inspect --format '{{.Id}}' "$container" 2>/dev/null)" || return 1
+    printf 'container\t%s\t%s\n' "$container" "$id"
+  done
+}
+
+resume_file_matches() {
+  local state
+  [[ -f "$RESUME_FILE" && ! -L "$RESUME_FILE" ]] || return 1
+  state="$(print_resume_state)" || return 1
+  [[ "$state" == "$(cat -- "$RESUME_FILE")" ]]
+}
+
+write_resume_file() {
+  local state
+  state="$(print_resume_state)" || return 1
+  mkdir -p "$LOG_DIR" || return 1
+  rm -f -- "$RESUME_FILE" || return 1
+  printf '%s\n' "$state" > "$RESUME_FILE"
+}
+
+# --force asks for everything to be replaced, so it never resumes.
+check_resume() {
+  local db_id
+  local -a warnings=("${PENDING_WARNINGS[@]}")
+
+  [[ "$FORCE" != true ]] || return 0
+  [[ -f "$RESUME_FILE" ]] || return 0
+  RESUMING=true
+  check_postgres_targets_empty # with RESUMING, only notes which have data
+  for db_id in "${DB_PG_IDS[@]}"; do
+    [[ -n "${PG_WITH_DATA[$db_id]+x}" ]] || RESUMING=false
+  done
+  resume_file_matches || RESUMING=false
+  if [[ "$RESUMING" != true ]]; then
+    RAW_PG_VOLS=()
+  fi
+  PENDING_WARNINGS=("${warnings[@]}")
 }
 
 # -----------------------------------------------------------------------------
@@ -1749,6 +1819,11 @@ step_verify_checksums_and_spec() {
     fi
   done
 
+  check_resume
+  if [[ "$RESUMING" == true ]]; then
+    printf 'This backup was already restored up to step 6; only step 7 is left\n'
+    return 0
+  fi
   check_no_overwrites
   check_postgres_targets_empty
 }
@@ -1845,6 +1920,9 @@ step_restore_files() {
       check_file_writability "$oci_dest_resolved" "OCI image destination (${IMG_IDS[$i]})"
     fi
   done
+
+  # From here on, files and data change
+  rm -f -- "$RESUME_FILE" || return $?
 
   # 2. Create base directories
   mkdir -p \
@@ -2068,10 +2146,17 @@ wait_for_container_running() {
   return 1
 }
 
+# Services whose databases are restored in step 6, one <service_key> per line
+print_db_services() {
+  local container
+  for container in "${DB_PG_CONTAINERS[@]}" "${DB_CMD_CONTAINERS[@]}"; do
+    printf '%s\n' "${CONTAINER_TO_SVC[$container]}"
+  done | LC_ALL=C sort -u
+}
+
 step_restore_databases() {
   local i j n db_id container user db_name pw_env timeout svc_key attempts ready
   local -a db_svc_keys=()
-  local -A db_svc_seen=()
   local -a ready_argv=()
   local -a restore_argv=()
 
@@ -2080,25 +2165,7 @@ step_restore_databases() {
     return 0
   fi
 
-  # Collect unique <service_key> units strictly via container_name -> service_key mapping
-  for i in "${!DB_PG_IDS[@]}"; do
-    container="${DB_PG_CONTAINERS[$i]}"
-    svc_key="${CONTAINER_TO_SVC[$container]}"
-    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
-      db_svc_seen["$svc_key"]=1
-      db_svc_keys+=("$svc_key")
-    fi
-  done
-  for i in "${!DB_CMD_IDS[@]}"; do
-    container="${DB_CMD_CONTAINERS[$i]}"
-    svc_key="${CONTAINER_TO_SVC[$container]}"
-    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
-      db_svc_seen["$svc_key"]=1
-      db_svc_keys+=("$svc_key")
-    fi
-  done
-
-  mapfile -t db_svc_keys < <(printf '%s\n' "${db_svc_keys[@]}" | LC_ALL=C sort)
+  mapfile -t db_svc_keys < <(print_db_services)
   # Restart, so a service that is already running picks up the restored files.
   # One call, so services that depend on each other restart only once.
   printf 'Starting database/command services: %s\n' "${db_svc_keys[*]}"
@@ -2199,10 +2266,21 @@ step_restore_databases() {
 # -----------------------------------------------------------------------------
 # Step 7: Start remaining services & enable backup timer
 # -----------------------------------------------------------------------------
-step_start_remaining_services() {
+start_remaining_services() {
   local svc_key
+  local -a db_svcs=()
   local -a sorted_svcs=()
   local -a start_units=()
+
+  if [[ "$RESUMING" == true ]] && (( ${#DB_PG_IDS[@]} + ${#DB_CMD_IDS[@]} > 0 )); then
+    # 'start' leaves running databases alone, with the data restored earlier
+    mapfile -t db_svcs < <(print_db_services)
+    printf 'Starting database/command services if stopped: %s\n' "${db_svcs[*]}"
+    systemctl --user start "${db_svcs[@]/%/.service}" || return $?
+    for svc_key in "${db_svcs[@]}"; do
+      STARTED_SERVICES["$svc_key"]=1
+    done
+  fi
 
   if (( ${#SVC_KEYS[@]} > 0 )); then
     mapfile -t sorted_svcs < <(printf '%s\n' "${SVC_KEYS[@]}" | LC_ALL=C sort)
@@ -2232,15 +2310,31 @@ step_start_remaining_services() {
   fi
 }
 
+step_start_remaining_services() {
+  local rc=0
+  start_remaining_services || rc=$?
+  if (( rc != 0 )) && [[ -f "$RESUME_FILE" ]]; then
+    printf '\nAll files, volumes and databases were restored, but not every service started and the backup timer may be off.\n'
+    printf 'Fix the cause, then run the same command again without --force. It will only repeat this step.\n'
+  fi
+  return "$rc"
+}
+
 # -----------------------------------------------------------------------------
 # Execute 7-step restore
 # -----------------------------------------------------------------------------
 run_step "[1/7] Decrypting and pre-validating archive" step_decrypt_validate_outer
 run_step "[2/7] Verifying checksums and validating spec/metadata" step_verify_checksums_and_spec
-run_step "[3/7] Pre-checking archives, writability, and restoring files" step_restore_files
-run_step "[4/7] Fetching, verifying, and loading images" step_fetch_load_images
-run_step "[5/7] Restoring named volumes" step_restore_volumes
-run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
+if [[ "$RESUMING" == true ]]; then
+  printf 'Finishing the earlier restore of this backup: its files, images, volumes and databases are already in place, so steps 3 to 6 are skipped.\n'
+else
+  run_step "[3/7] Pre-checking archives, writability, and restoring files" step_restore_files
+  run_step "[4/7] Fetching, verifying, and loading images" step_fetch_load_images
+  run_step "[5/7] Restoring named volumes" step_restore_volumes
+  run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
+  # Without it a rerun starts over, so failing to write it is no reason to stop
+  write_resume_file || true
+fi
 run_step "[7/7] Starting remaining services and enabling backup timer" step_start_remaining_services
 
 # -----------------------------------------------------------------------------
@@ -2249,6 +2343,22 @@ run_step "[7/7] Starting remaining services and enabling backup timer" step_star
 ALL_OK=true
 declare -a FAIL_UNITS=()
 declare -A FAIL_UNIT_SEEN=()
+
+# These run outside the steps, so add them to the log here
+log_line() {
+  if [[ "$VERBOSE" != true ]]; then
+    printf '%s\n' "$*" >> "$LOG_FILE"
+  fi
+}
+
+check_failed() {
+  ALL_OK=false
+  print_warn "$*"
+  log_line "WARN: $*"
+}
+
+log_line ""
+log_line "--- Verifying healthchecks and containers ---"
 
 record_fail_unit() {
   local unit="$1"
@@ -2309,14 +2419,12 @@ if (( ${#HC_URLS[@]} > 0 )); then
       fi
 
       if [[ "$hc_ok" != true ]]; then
-        ALL_OK=false
-        print_warn "Healthcheck failed: ${hc_url} (expected HTTP ${hc_expect}, got ${last_code}, timeout ${hc_timeout}s)"
+        check_failed "Healthcheck failed: ${hc_url} (expected HTTP ${hc_expect}, got ${last_code}, timeout ${hc_timeout}s)"
         record_fail_unit "$hc_svc"
       fi
     done
   else
-    ALL_OK=false
-    print_warn "curl not found; skipping HTTP healthcheck verification"
+    check_failed "curl not found; skipping HTTP healthcheck verification"
   fi
 fi
 
@@ -2339,18 +2447,20 @@ for i in "${!CHECK_CONTAINERS[@]}"; do
   c_status="${info%% *}"
   c_health="${info#* }"
   if [[ "$c_status" != "running" || "$c_health" == "unhealthy" ]]; then
-    ALL_OK=false
-    print_warn "Container '${ctr}' (service ${svc_key}.service) is not healthy (status=${c_status}, health=${c_health})"
+    check_failed "Container '${ctr}' (service ${svc_key}.service) is not healthy (status=${c_status}, health=${c_health})"
     record_fail_unit "$svc_key"
   fi
 done
 
 TOTAL_DUR="$(human_dur "$((SECONDS - RUN_STARTED))")"
 if [[ "$ALL_OK" == true ]]; then
+  rm -f -- "$RESUME_FILE"
+  log_line "Restore complete (${TOTAL_DUR})"
   print_ok "Restore complete (${TOTAL_DUR})"
 else
-  print_warn "Restore finished (${TOTAL_DUR}) with failing verification checks."
+  check_failed "Restore finished (${TOTAL_DUR}) with failing verification checks."
   for unit in "${FAIL_UNITS[@]}"; do
     printf 'Inspect logs with: journalctl --user -u %s.service -n 50 --no-pager\n' "$unit" >&2
   done
+  exit 1
 fi

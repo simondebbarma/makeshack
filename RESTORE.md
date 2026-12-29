@@ -5,7 +5,7 @@ Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files
 ## Prerequisites
 - Stock packages: `podman`, `passt`, `uidmap`, `age`, `rclone`, `curl`, `ca-certificates`
 - User lingering enabled: `sudo loginctl enable-linger "$USER"`
-- Low ports allowed, if your stack publishes ports 80–1023 (such as `80:80` / `443:443`); otherwise the restore fails at step 7: `echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf && sudo sysctl --system`
+- Low ports allowed, if your stack publishes ports 80–1023 (such as `80:80` / `443:443`); otherwise the restore stops at step 7 (set it, then rerun the same command): `echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf && sudo sysctl --system`
 - On Ubuntu 26.04, a working AppArmor profile for `pasta`: run `podman unshare --rootless-netns true`. If it fails with `kill network process: permission denied`, add `signal (receive) peer=podman,` just above the closing `}` of the `pasta` profile in `/etc/apparmor.d/usr.bin.pasta`, then run `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`. The restore can finish without this, but services may fail when stopped later
 - Offline `age` private key (`/tmp/recovery.key`, `0600`)
 - Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
@@ -51,7 +51,8 @@ What `stack-restore.sh` does:
   - The 3rd `[rclone-conf]` argument is **optional** when the backup contains zero `oci` archives, or when `files/stack/rclone.conf` was embedded in the archive (`include_rclone_conf = true`). There is no implicit `/tmp/rclone.conf` fallback.
 - Imports volumes, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
   - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first, then restarts every declared service so it uses the restored files.
-  - `stack-restore.sh` **exits `0`** (with warnings and targeted `journalctl` hints) when post-start HTTP healthchecks fail or containers appear unhealthy/not running after restore, so automated callers should inspect output/logs or run their own readiness check.
+  - If a healthcheck fails, or a container is unhealthy or not running, `stack-restore.sh` **exits `1`** with a `journalctl` hint and writes the failure to the log. Your files and data are restored at that point, and the backup timer is on.
+- **If only step 7 or the checks after it fail,** fix the cause and run the same command again without `--force`. It keeps the restored data and any files you fixed, and only starts the services, turns on the backup timer and repeats the checks. This works while that data is still in place; otherwise the restore starts over, with the usual overwrite checks. A `command` database also has to be in the same container as before.
 - Writes logs to `~/.cache/stack/stack-restore.log` (`0600`); pass `-v` / `--verbose` to stream output directly.
 
 > **Retention note:** Keep the R2 **Default Multipart Abort Rule** enabled, and scope any age-based expiry rule (e.g., 30–90 days) strictly to the `backups/` prefix so content-addressed archives under `images/` never expire out from under older backups.
