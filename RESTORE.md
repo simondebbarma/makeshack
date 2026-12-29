@@ -5,6 +5,7 @@ Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files
 ## Prerequisites
 - Stock packages: `podman`, `passt`, `uidmap`, `age`, `rclone`, `curl`, `ca-certificates`
 - User lingering enabled: `sudo loginctl enable-linger "$USER"`
+- Low ports allowed, if your stack publishes ports 80–1023 (such as `80:80` / `443:443`); otherwise the restore fails at step 7: `echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf && sudo sysctl --system`
 - Offline `age` private key (`/tmp/recovery.key`, `0600`)
 - Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
 
