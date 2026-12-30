@@ -102,7 +102,7 @@ less setup-backup.sh
 bash setup-backup.sh                  # Add --version <tag> to pin remote stack-backup.sh
 ```
 
-`setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`), installs `stack-backup.sh` (`0700`), and optionally enables `stack-backup.timer`.
+`setup-backup.sh` writes `~/.config/stack/backup.pub` (public key only), `rclone.conf` (`0600`), and `backup.env` (`0600`), installs `stack-backup.sh` and `stack-restore.sh` (`0700`), and optionally enables `stack-backup.timer`.
 
 ---
 
@@ -233,7 +233,7 @@ service = "api"
 In `v0.2.0`, backups are manifest-driven:
 
 1. Declare `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`) and run `makeshack apply` to generate `~/.config/stack/backup.spec` (`0600`) and `~/.config/systemd/user/stack-backup.{service,timer}`.
-2. Run [`scripts/setup-backup.sh`](scripts/setup-backup.sh) to store an `age` **public key** (`age1...`, private key kept offline), configure an S3-compatible `[backups]` remote (R2, B2, or generic S3), and install [`scripts/stack-backup.sh`](scripts/stack-backup.sh) (`~/.local/bin/stack-backup.sh`, `0700`).
+2. Run [`scripts/setup-backup.sh`](scripts/setup-backup.sh) to store an `age` **public key** (`age1...`, private key kept offline), configure an S3-compatible `[backups]` remote (R2, B2, or generic S3), and install [`scripts/stack-backup.sh`](scripts/stack-backup.sh) (`~/.local/bin/stack-backup.sh`, `0700`) with `stack-restore.sh` beside it, so every backup includes a copy.
 
 > **Retention rule:** Scope any lifecycle expiry strictly to `backups/` so content-addressed OCI archives under `images/` never expire out from under older backups.
 

@@ -24,7 +24,7 @@ Declare `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`), then run tw
 
 2. **`scripts/setup-backup.sh`** writes credentials and installs the runner:
    - Creates `backup.pub`, `rclone.conf`, and `backup.env` (`0600`).
-   - When `backup.spec` exists, installs `stack-backup.sh` (`0700`, verified against `SHA256SUMS.txt` when fetched remotely). Never overwrites existing unit files.
+   - When `backup.spec` exists, installs `stack-backup.sh` and `stack-restore.sh` (`0700`, verified against `SHA256SUMS.txt` when fetched remotely). Each backup includes a copy of both. Never overwrites existing unit files.
    - When both unit files exist **and are managed** (regular files starting with `# managed-by: makeshack`, not symlinks), offers `[Y/n]` to enable and start `stack-backup.timer`.
    - When `backup.spec` does **not** exist, keeps credentials, skips installing `stack-backup.sh`/units, and warns if unmanaged `v0.1.10` units are present.
 
@@ -89,6 +89,14 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ---
 
+## Postgres databases and roles
+
+- **Declare every database.** The volume of a Postgres server is not in the backup, only the dumps are. `stack-backup.sh` stops, before it saves anything, if a server has a database without a `[backup.databases.<id>]` entry, and names it. Template databases are ignored, and so is the default `postgres` database while it has no tables of its own.
+- **Several databases on one server:** add one entry for each, with the same `service` and a different `database`. A restore creates the ones that the image doesn't.
+- **Roles** are saved with each dump, with their password hashes and memberships, and loaded before it. The hashes are only stored inside the encrypted archive. If `user` is not a superuser, the roles are saved without passwords, with a warning.
+
+---
+
 ## SQLite in `v0.2.0`
 
 First-class `kind = "sqlite"` is planned for `v0.2.1` and rejected during schema validation. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
@@ -102,6 +110,8 @@ restore_cmd = ["sh", "-c", "tmp=$(mktemp /data/.app.db.XXXXXX) && trap 'rm -f \"
 ```
 
 > **WAL & volume ordering caveat:** Stop writers or use `.backup` for consistency with `-wal`/`-shm` sidecars. Named volume snapshots restore alongside logical dumps, so stale volume files can shadow `restore_cmd` output—either exclude a DB-only volume with `exclude_volumes` or remove `-wal`/`-shm` in `restore_cmd`.
+
+> **Restart after a restore:** Once the dumps are loaded, `stack-restore.sh` restarts the services of `command` databases, so the app opens the restored file. Keep the database in a named volume or a mounted folder. One that is only inside the container is lost whenever the container restarts; the restore then skips the restart and warns.
 
 ---
 
@@ -125,9 +135,11 @@ meta/
   checksums.sha256      # LC_ALL=C sorted SHA-256 checksums verified before restore
 databases/
   <id>.sql.gz           # postgres dumps
+  <id>.roles.gz         # roles of that Postgres server, with password hashes, and the database's owner
   <id>.dump.gz          # command hook dumps
 volumes/
   <vol_key>.tar.gz      # exported Podman named volumes (excluding excluded volumes)
+  <vol_key>.owner       # owner and mode of the volume's top folder, which Podman's export leaves out
 files/
   stack/                # backup.spec, backup.pub, backup.env, optional Caddyfile, optional rclone.conf
   env/<index>-<name>    # service env_files
@@ -137,9 +149,13 @@ files/
   systemd-user/*        # stack-backup.service and stack-backup.timer
 bin/
   stack-backup.sh       # copy of the runner script that produced the archive
+  stack-restore.sh      # restore script, when it is installed beside the runner
 ```
 
 </details>
+
+> [!NOTE]
+> **Older backups** without `<id>.roles.gz`, `<vol_key>.owner` or `bin/stack-restore.sh` still restore, but without what those files add. If an app can't write to a volume restored from one, set the owner of its top folder yourself: `podman unshare chown <uid>:<gid> "$(podman volume inspect --format '{{.Mountpoint}}' <volume>)"`.
 
 > [!NOTE]
 > **Quadlet drop-ins:** Backups include the `*.conf` drop-ins in `~/.config/containers/systemd/` that apply to your units (such as `app.container.d/`, `container.d/`, and prefix directories like `app-.container.d/`). Files or volumes that only a drop-in refers to are not found automatically: add files to `[backup].paths`, and declare volumes in `makeshack.toml`. Drop-ins under `/etc/containers/systemd/` and systemd's own `~/.config/systemd/user/*.service.d/` are not included. On restore, drop-ins already on the host that are not in the archive are kept and still apply.
@@ -155,7 +171,7 @@ Follow [**RESTORE.md**](../RESTORE.md) on a blank host (zero dependency on `make
 | **Checksums** | Verifies `meta/checksums.sha256` against `databases/`, `volumes/`, `files/`, `bin/`, `meta/images.tsv`, and `meta/paths.tsv` (excluding `meta/format.txt`, validated separately, and `meta/checksums.sha256` itself). Requires core metadata, `backup.{spec,pub,env}`, `stack-backup.sh`, `rclone.conf` (when `include_rclone_conf = true`), and declared stack/volume/DB entries. Warns when a declared Quadlet is missing (`stack-backup.sh` refuses to create such a backup). |
 | **Tarball safety** | Rejects absolute paths (`/*`), `..` traversal, unsafe hardlink targets, and device/FIFO/socket entries. Symlinks inside backed-up directories may point anywhere, but an entry that would be written through one is rejected; the outer archive also rejects symlinks with absolute or `..` targets. Single-file `files/paths/*` archives must contain one matching regular file. |
 | **Writability pre-check** | Verifies every target dir, file, external absolute path, and OCI destination (`strategy = "file"` custom path or `strategy = "save"` default `~/.local/share/stack/images/<service_key>.oci.tar`) is writable by the unprivileged user. |
-| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh`; preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets and drop-ins refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes, but restarts all declared services afterwards). |
+| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh` and `stack-restore.sh` (a `stack-restore.sh` already on the host is kept, even with `--force`); preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets and drop-ins refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes, but restarts all declared services afterwards). |
 | **Existing Postgres data** | Refuses, even with `--force`, when a `postgres` database's volume or directory already holds data, because a dump only loads into an empty database. Follows `Volume=`, `Mount=`, `PodmanArgs=`, `PGDATA` and drop-ins, but not a `PGDATA` built into a custom image. The error names what to remove. If the archive also holds a raw copy of that volume (data mounted at a non-default path), only the dump is restored, with a warning. `command` databases are not checked. |
 | **Healthchecks & exit status** | Validates `http://`/`https://` URLs and clamps `curl` `--connect-timeout` (max 5s) and `--max-time` to `timeout_secs`. Set `service` on `[[backup.healthchecks]]` for targeted `journalctl` hints. **Exits `1`** when a post-start check fails, and writes the failure to the log; the data is restored and the backup timer is on by then. |
 | **Rerun after a late failure** | If only step 7 or the checks after it failed, the same command without `--force` repeats just those. `~/.cache/stack/stack-restore.resume` records the archive checksum and the restored volumes and containers; if any of them changed, or a Postgres database has no data, the restore starts over. `--force` never resumes. |

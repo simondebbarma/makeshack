@@ -351,7 +351,7 @@ declare -a ENV_FILES=()
 declare -a STACK_FILES=()
 declare -a BACKUP_PATHS=()
 declare -a UNITS=()
-declare -a DROPIN_WARNINGS=()
+declare -a PENDING_WARNINGS=()
 
 declare -A IMG_LOCAL_SVC_SEEN=()
 declare -A IMG_LOCAL_KEY_SEEN=()
@@ -945,9 +945,89 @@ step_check_upload_images() {
 # -----------------------------------------------------------------------------
 # Step 2: Dump databases
 # -----------------------------------------------------------------------------
+# pg_run <container> <password_env> <command...>: run a Postgres client command
+# in the container, with the password from the container's own environment
+pg_run() {
+  local container="$1"
+  shift
+  podman exec "$container" sh -c \
+    'pw="$(printenv "$1" 2>/dev/null || true)"; shift; PGPASSWORD="$pw" exec "$@"' _ "$@"
+}
+
+# The volume of a Postgres server is not in the backup, only the dumps are. So a
+# database without a [backup.databases] entry would be lost without a word.
+check_undeclared_databases() {
+  local i j container user pw_env db_name listed found
+  local -a undeclared=()
+  local -A seen=()
+
+  for i in "${!DB_PG_IDS[@]}"; do
+    container="${DB_PG_CONTAINERS[$i]}"
+    if [[ -n "${seen[$container]+x}" ]]; then
+      continue
+    fi
+    seen["$container"]=1
+    user="${DB_PG_USERS[$i]}"
+    pw_env="${DB_PG_PW_ENVS[$i]}"
+    listed="$(pg_run "$container" "$pw_env" psql -w -AtX -U "$user" -d "${DB_PG_NAMES[$i]}" \
+      -c 'SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1')" || return $?
+    undeclared=()
+    while IFS= read -r db_name; do
+      [[ -n "$db_name" ]] || continue
+      for j in "${!DB_PG_IDS[@]}"; do
+        if [[ "${DB_PG_CONTAINERS[$j]}" == "$container" && "${DB_PG_NAMES[$j]}" == "$db_name" ]]; then
+          continue 2
+        fi
+      done
+      if [[ "$db_name" == postgres ]]; then
+        # Every server has this one; it only matters when someone put tables in it
+        found="$(pg_run "$container" "$pw_env" psql -w -AtX -U "$user" -d postgres -c \
+          "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+             AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')")" || return $?
+        if [[ "$found" == 0 ]]; then
+          continue
+        fi
+      fi
+      undeclared+=("'${db_name}'")
+    done <<< "$listed"
+    if (( ${#undeclared[@]} > 0 )); then
+      printf "ERROR: Postgres container '%s' has databases that would not be in this backup: %s\n" \
+        "$container" "${undeclared[*]}" >&2
+      printf 'Add a [backup.databases.<id>] entry for each one to makeshack.toml and run makeshack apply, or drop those you do not need. Nothing was backed up.\n' >&2
+      return 1
+    fi
+  done
+}
+
+# Save the server's roles, which pg_dump leaves out, and the database's owner.
+# This holds password hashes: it must only ever go into the encrypted archive.
+dump_postgres_roles() {
+  local db_id="$1" container="$2" user="$3" db_name="$4" pw_env="$5"
+  local superuser
+  local -a args=(--roles-only)
+
+  superuser="$(pg_run "$container" "$pw_env" psql -w -AtX -U "$user" -d "$db_name" \
+    -c 'SELECT rolsuper FROM pg_roles WHERE rolname = current_user')" || return $?
+  if [[ "$superuser" == f ]]; then
+    # Only a superuser can read password hashes
+    args+=(--no-role-passwords)
+    PENDING_WARNINGS+=("Postgres user '${user}' is not a superuser, so this backup has the roles of container '${container}' without their passwords")
+  fi
+  {
+    pg_run "$container" "$pw_env" pg_dumpall -w -U "$user" -l "$db_name" "${args[@]}" || return $?
+    pg_run "$container" "$pw_env" psql -w -AtX -U "$user" -d "$db_name" -c \
+      "SELECT format('ALTER DATABASE %I OWNER TO %I;', datname, pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database()" || return $?
+  } | gzip -c > "${PAYLOAD}/databases/${db_id}.roles.gz"
+}
+
 step_dump_databases() {
   local i j db_id container user db_name pw_env dumped=0
   local -a dump_argv=()
+
+  check_undeclared_databases || return $?
 
   for i in "${!DB_PG_IDS[@]}"; do
     db_id="${DB_PG_IDS[$i]}"
@@ -961,6 +1041,7 @@ step_dump_databases() {
       'PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" pg_dump -U "$2" -d "$3"' \
       _ "$pw_env" "$user" "$db_name" \
       | gzip -c > "${PAYLOAD}/databases/${db_id}.sql.gz" || return $?
+    dump_postgres_roles "$db_id" "$container" "$user" "$db_name" "$pw_env" || return $?
   done
 
   for i in "${!DB_CMD_IDS[@]}"; do
@@ -1017,7 +1098,7 @@ copy_quadlet_dropins() {
           : > "$dest" || return $?
           chmod 644 -- "$dest" || return $?
         elif [[ -L "$src" && ! -e "$src" ]]; then
-          DROPIN_WARNINGS+=("Quadlet drop-in is a broken symlink and is not in this backup: ${src}")
+          PENDING_WARNINGS+=("Quadlet drop-in is a broken symlink and is not in this backup: ${src}")
         fi
       done
     done < <(unit_dropin_dirs "$unit")
@@ -1030,7 +1111,7 @@ copy_quadlet_dropins() {
 step_export_volumes_and_configs() {
   local i vol_key vol_name sf ef resolved base parent idx_str rel path_spec unit
   local svc_key container image_ref expected_repo digest_ref
-  local podman_ver host_name
+  local podman_ver host_name mountpoint restore_script
   local -a sum_files=()
   local d f
 
@@ -1040,6 +1121,9 @@ step_export_volumes_and_configs() {
     vol_name="${VOL_NAMES[$vol_key]}"
     printf 'Exporting volume %s (%s)\n' "$vol_key" "$vol_name"
     podman volume export "$vol_name" | gzip -c > "${PAYLOAD}/volumes/${vol_key}.tar.gz" || return $?
+    # The export leaves out the owner and mode of the volume's top folder
+    mountpoint="$(podman volume inspect --format '{{.Mountpoint}}' "$vol_name")" || return $?
+    podman unshare stat -c '%u:%g %a' -- "$mountpoint" > "${PAYLOAD}/volumes/${vol_key}.owner" || return $?
   done
 
   # files/stack/
@@ -1122,6 +1206,14 @@ step_export_volumes_and_configs() {
   }
   cp -- "$SCRIPT_PATH" "${PAYLOAD}/bin/stack-backup.sh" || return $?
 
+  # bin/stack-restore.sh, so a restore does not depend on a download
+  restore_script="${SCRIPT_PATH%/*}/stack-restore.sh"
+  if [[ -f "$restore_script" ]]; then
+    cp -- "$restore_script" "${PAYLOAD}/bin/stack-restore.sh" || return $?
+  else
+    PENDING_WARNINGS+=("This backup has no copy of stack-restore.sh, because ${restore_script} is missing. Run setup-backup.sh again to install it")
+  fi
+
   # meta/images.tsv
   local images_raw="${STAGE}/images_raw.tsv"
   cp -- "$LOCAL_IMAGES_TSV" "$images_raw" || return $?
@@ -1197,7 +1289,7 @@ run_step "[2/4] Dumping databases" step_dump_databases
 run_step "[3/4] Exporting volumes, configs & metadata" step_export_volumes_and_configs
 run_step "[4/4] Encrypting & uploading backup archive" step_encrypt_and_upload_bundle
 
-for warning in "${DROPIN_WARNINGS[@]}"; do
+for warning in "${PENDING_WARNINGS[@]}"; do
   printf 'WARN %s\n' "$warning" >&2
 done
 
