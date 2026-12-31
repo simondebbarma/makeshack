@@ -89,6 +89,16 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ---
 
+## Changing the backup key
+
+1. Run `setup-backup.sh` again, replace `backup.pub` when asked, and save the new private key offline.
+2. Run `makeshack backup`. It uploads your local images again, encrypted with the new key, because image names include a fingerprint of the key.
+3. **Keep the old private key** for as long as you keep backups made with it. They are not encrypted again.
+
+**Runners up to `v0.2.1`** reused images encrypted with the old key, so a backup they made after a key change needs both private keys. Put both in the recovery key file, one per line, and restore as usual. After upgrading to a newer runner, the first backup uploads each local image once more under its new name.
+
+---
+
 ## Postgres databases and roles
 
 - **Declare every database.** The volume of a Postgres server is not in the backup, only the dumps are. `stack-backup.sh` stops, before it saves anything, if a server has a database without a `[backup.databases.<id>]` entry, and names it. Template databases are ignored, and so is the default `postgres` database while it has no tables of its own.
@@ -120,7 +130,7 @@ restore_cmd = ["sh", "-c", "tmp=$(mktemp /data/.app.db.XXXXXX) && trap 'rm -f \"
 | Prefix | Contents |
 | :--- | :--- |
 | `backups/stack-<timestamp>.tar.age` | Encrypted data bundle (`format_version=2`, `spec_version=1`) |
-| `images/<service_key>-<sha256>.oci.tar.age` | Content-addressed OCI archive uploaded **before** the data bundle and deduplicated via `rclone lsf` (`<service_key>` is the `[services.<key>]` key) |
+| `images/<service_key>-k<key_id>-<sha256>.oci.tar.age` | Content-addressed OCI archive (`<key_id>` is a fingerprint of `backup.pub`; names made by runners up to `v0.2.1` don't have it) uploaded **before** the data bundle and deduplicated via `rclone lsf` (`<service_key>` is the `[services.<key>]` key) |
 
 > **Critical retention rule:** Scope lifecycle expiry (e.g. 30–90 days) **strictly to `backups/`**. Expiring `images/` breaks restores of older backups. On Cloudflare R2, keep the **Default Multipart Abort Rule** enabled.
 

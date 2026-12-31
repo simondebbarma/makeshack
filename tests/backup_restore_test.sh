@@ -536,8 +536,9 @@ HOME="$t6_home" PATH="${t6_bin}:${PATH}" MOCK_STATE_DIR="$t6_state" "$BACKUP_SCR
 
 t6_api_sha="$(sha256sum "${t6_home}/.config/stack/images/api.tar" | awk '{print $1}')"
 t6_blog_sha="$(printf 'MOCK-OCI-ARCHIVE:localhost/blog:local\n' | sha256sum | awk '{print $1}')"
-t6_api_key="images/api-${t6_api_sha}.oci.tar.age"
-t6_blog_key="images/blog-${t6_blog_sha}.oci.tar.age"
+t6_key_id="$(printf 'age1mockpublickey\n' | sha256sum | cut -c1-16)"
+t6_api_key="images/api-k${t6_key_id}-${t6_api_sha}.oci.tar.age"
+t6_blog_key="images/blog-k${t6_key_id}-${t6_blog_sha}.oci.tar.age"
 
 # Verify upload order: api OCI, blog OCI, then data bundle
 mapfile -t t6_uploads < "${t6_state}/uploads.log"
@@ -2338,6 +2339,46 @@ assert_eq "3" "$(cat "${t_dedup_state}/save_counter")" "dedup run 4 re-saves whe
 assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 4 uploads new OCI + bundle"
 assert_eq "600" "$(stat -c '%a' "${t_dedup_home}/.cache/stack/oci-save-cache.tsv")" "OCI save cache mode is 0600"
 pass "strategy=\"save\" deduplicates non-deterministic podman save archives by image ID"
+
+# -----------------------------------------------------------------------------
+# Backup Regression Test: images encrypted with another key are never reused
+# -----------------------------------------------------------------------------
+# rekey_run <home> <mock bin> <mock state> <expected image uploads> <message>
+rekey_run() {
+  local home="$1" bin="$2" state="$3" expect="$4" msg="$5"
+  : > "${state}/uploads.log"
+  sleep 1 # bundle names have one-second resolution
+  HOME="$home" PATH="${bin}:${PATH}" MOCK_STATE_DIR="$state" "$BACKUP_SCRIPT" >/dev/null
+  assert_eq "$expect" "$(grep -c '/images/' "${state}/uploads.log" || true)" "$msg"
+}
+dedup_run() { rekey_run "$t_dedup_home" "$t_dedup_bin" "$t_dedup_state" "$@"; }
+dedup_pub="${t_dedup_home}/.config/stack/backup.pub"
+dedup_images="${t_dedup_state}/remote/backups/test-bucket/images"
+
+printf '# a comment\n\nage1mockpublickey\r\n' > "$dedup_pub"
+dedup_run 0 "comments and line endings do not change the key"
+dedup_before="$(ls "$dedup_images")"
+printf 'age1othermockkey\n' > "$dedup_pub"
+dedup_run 1 "a new key uploads the saved image again"
+assert_eq "$dedup_before" "$(comm -12 <(printf '%s\n' "$dedup_before") <(ls "$dedup_images"))" "images of older backups are kept"
+dedup_new="$(sed -n 's|^backups:test-bucket/images/||p' "${t_dedup_state}/uploads.log")"
+[[ "$dedup_new" =~ ^api-k[0-9a-f]{16}-[0-9a-f]{64}\.oci\.tar\.age$ ]] || fail "unexpected image name: ${dedup_new}"
+dedup_run 0 "the same new key reuses its image"
+printf 'age1mockpublickey\n' >> "$dedup_pub"
+dedup_run 1 "an additional key uploads the image again"
+
+# An image and cache entry from an older runner, whose key is unknown
+dedup_sha="$(printf 'c%.0s' {1..64})"
+printf 'x\n' > "${dedup_images}/api-${dedup_sha}.oci.tar.age"
+printf 'api\t%s\t%s\timages/api-%s.oci.tar.age\n' "$(cat "${t_dedup_state}/img_id")" "$dedup_sha" "$dedup_sha" \
+  > "${t_dedup_home}/.cache/stack/oci-save-cache.tsv"
+dedup_run 1 "an image without a key in its name is not reused"
+
+# strategy = "file" (api) and "save" (blog)
+rekey_run "$t6_home" "$t6_bin" "$t6_state" 0 "unchanged key and images upload nothing"
+printf 'age1othermockkey\n' > "${t6_home}/.config/stack/backup.pub"
+rekey_run "$t6_home" "$t6_bin" "$t6_state" 2 "a new key uploads file and saved images again"
+pass "a changed backup key uploads images again"
 
 # -----------------------------------------------------------------------------
 # Restore Test 35: directories holding absolute and '../' symlinks roundtrip

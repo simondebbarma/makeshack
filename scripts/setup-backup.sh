@@ -305,6 +305,9 @@ EOF
     esac
   done
 
+  if [[ -f "$PUBKEY_FILE" ]] && ! grep -Fxq -- "$pubkey" "$PUBKEY_FILE"; then
+    warn "The backup key is changing. Keep the old private key: backups made before now can only be restored with it."
+  fi
   write_atomic "$PUBKEY_FILE" 0600 "${pubkey}"$'\n'
   log "Wrote ${PUBKEY_FILE} (public key only)."
 }

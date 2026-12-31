@@ -788,12 +788,24 @@ check_remote_oci_status() {
   return "$lsf_rc"
 }
 
+# Short fingerprint of the public key(s) in backup.pub, ignoring comments
+backup_key_id() {
+  awk '{ sub(/\r$/, "") } !/^[[:space:]]*(#|$)/' "$PUBKEY" | LC_ALL=C sort -u | sha256sum | cut -c1-16
+}
+
+# Remote name of an image. It has the key's fingerprint, because an image that
+# was encrypted with another key must not be reused: the backup would need both.
+oci_key_for() {
+  printf 'images/%s-k%s-%s.oci.tar.age\n' "$1" "$KEY_ID" "$2"
+}
+
 upload_oci_if_missing() {
   local svc_key="$1"
   local src_tar="$2"
   local sha256="$3"
-  local oci_basename="${svc_key}-${sha256}.oci.tar.age"
-  local oci_key="images/${oci_basename}"
+  local oci_key=""
+  oci_key="$(oci_key_for "$svc_key" "$sha256")"
+  local oci_basename="${oci_key#images/}"
   local lsf_rc=0 enc_path=""
 
   check_remote_oci_status "$oci_basename" || lsf_rc=$?
@@ -824,6 +836,7 @@ load_backup_spec "$SPEC_FILE"
 load_backup_bucket "$BACKUP_ENV"
 
 [[ -f "$PUBKEY" ]] || die "Missing $PUBKEY"
+KEY_ID="$(backup_key_id)" || die "Could not read $PUBKEY"
 [[ -f "$RCLONE_CONF" ]] || die "Missing $RCLONE_CONF"
 
 # Validate local image archive paths exist before starting backup steps
@@ -884,7 +897,7 @@ step_check_upload_images() {
       file)
         src_tar="$(resolve_path_spec "$archive_spec" 0)" || return $?
         sha256="$(sha256sum "$src_tar" | awk '{print $1}')" || return $?
-        oci_key="images/${svc_key}-${sha256}.oci.tar.age"
+        oci_key="$(oci_key_for "$svc_key" "$sha256")"
         upload_oci_if_missing "$svc_key" "$src_tar" "$sha256" || return $?
         printf '%s\t%s\toci\t%s\t%s\t%s\n' \
           "$svc_key" "$image_ref" "$oci_key" "$sha256" "$archive_spec" >> "$LOCAL_IMAGES_TSV"
@@ -898,7 +911,7 @@ step_check_upload_images() {
             cached_sha="${cached_entry%%$'\t'*}"
             cached_key="${cached_entry#*$'\t'}"
             cached_base="${cached_key#images/}"
-            if [[ "$cached_sha" =~ ^[0-9a-f]{64}$ && "$cached_key" == "images/${svc_key}-${cached_sha}.oci.tar.age" ]]; then
+            if [[ "$cached_sha" =~ ^[0-9a-f]{64}$ && "$cached_key" == "$(oci_key_for "$svc_key" "$cached_sha")" ]]; then
               check_rc=0
               check_remote_oci_status "$cached_base" || check_rc=$?
               if [[ "$REMOTE_OCI_STATUS" == "present" ]]; then
@@ -920,7 +933,7 @@ step_check_upload_images() {
           printf 'Saving local image %s (%s)\n' "$svc_key" "$image_ref"
           podman save --format oci-archive -o "$src_tar" "$image_ref" || return $?
           sha256="$(sha256sum "$src_tar" | awk '{print $1}')" || return $?
-          oci_key="images/${svc_key}-${sha256}.oci.tar.age"
+          oci_key="$(oci_key_for "$svc_key" "$sha256")"
           upload_oci_if_missing "$svc_key" "$src_tar" "$sha256" || return $?
           rm -f -- "$src_tar"
           if [[ -n "$image_id" ]]; then

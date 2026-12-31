@@ -7,7 +7,7 @@ Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files
 - User lingering enabled: `sudo loginctl enable-linger "$USER"`
 - Low ports allowed, if your stack publishes ports 80–1023 (such as `80:80` / `443:443`); otherwise the restore stops at step 7 (set it, then rerun the same command): `echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-makeshack-ports.conf && sudo sysctl --system`
 - On Ubuntu 26.04, a working AppArmor profile for `pasta`: run `podman unshare --rootless-netns true`. If it fails with `kill network process: permission denied`, add `signal (receive) peer=podman,` just above the closing `}` of the `pasta` profile in `/etc/apparmor.d/usr.bin.pasta`, then run `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`. The restore can finish without this, but services may fail when stopped later
-- Offline `age` private key (`/tmp/recovery.key`, `0600`)
+- Offline `age` private key (`/tmp/recovery.key`, `0600`). If restoring an image fails with `no identity matched any of the recipients`, the backup key was changed before that backup: put the old private key in the same file too, on its own line
 - Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
 
 > **Legacy `v0.1.x` archives:** Older archives containing `manifest.txt` without `files/stack/backup.spec` cannot be restored by the `v0.2.0` runner. Download and verify the pinned `v0.1.10` `stack-restore.sh` from GitHub Releases to restore them.
