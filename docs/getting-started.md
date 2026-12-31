@@ -108,7 +108,7 @@ Everything for a node lives in a single `makeshack.toml`. Choose the starter tem
 
 1. Set `schema_version = "0.2.0"`, add `[backup]` to `makeshack.toml`, and run `makeshack apply` to generate `~/.config/stack/backup.spec` and `~/.config/systemd/user/stack-backup.{service,timer}`.
    - Examples: [`backup-static-site`](../examples/makeshack.backup-static-site.toml) · [`backup-app-db`](../examples/makeshack.backup-app-db.toml) · [`backup-multi-app`](../examples/makeshack.backup-multi-app.toml)
-2. Download, verify, inspect, and run `setup-backup.sh` to create `backup.pub`, `rclone.conf` (`0600`), and `backup.env` (`0600`), install `stack-backup.sh` (`0700`), and optionally enable the backup timer:
+2. Download, verify, inspect, and run `setup-backup.sh` to create `backup.pub`, `rclone.conf` (`0600`), and `backup.env` (`0600`), install `stack-backup.sh` and `stack-restore.sh` (`0700`), and optionally enable the backup timer:
 
 ```bash
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh

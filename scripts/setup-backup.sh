@@ -8,7 +8,8 @@
 #   - ~/.config/stack/backup.env   (0600, BACKUP_BUCKET)
 #
 # Installs the generic manifest-driven stack-backup.sh runner into
-# ~/.local/bin/stack-backup.sh (0700) when ~/.config/stack/backup.spec exists.
+# ~/.local/bin/stack-backup.sh (0700) when ~/.config/stack/backup.spec exists,
+# with stack-restore.sh beside it, so that every backup includes a copy.
 # Never installs hardcoded demo units and never overwrites makeshack apply-
 # managed ~/.config/systemd/user/stack-backup.{service,timer} files.
 #
@@ -682,6 +683,8 @@ EOF
   fi
 
   fetch_template "stack-backup.sh" "${BIN_DIR}/stack-backup.sh" 0700
+  # Beside the runner, which puts a copy in every backup
+  fetch_template "stack-restore.sh" "${BIN_DIR}/stack-restore.sh" 0700
   RUNNER_INSTALLED=true
   log "Installed generic backup runner at ${BIN_DIR}/stack-backup.sh (0700)."
 

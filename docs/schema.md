@@ -195,7 +195,7 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1
 
 | Kind | Fields & rules |
 | :--- | :--- |
-| **`postgres`** | `service` (**required**); `user` / `database` (inferred from inline `[services.<svc>].env.POSTGRES_USER` / `POSTGRES_DB` if omitted; `env_files` are **not** inspected; must match unit-name pattern); `password_env` (default `"POSTGRES_PASSWORD"`, matches `^[A-Za-z_][A-Za-z0-9_]*$`); `ready_timeout_secs` (default `30`, `>= 1`). Auto-excludes named volumes mounted at `/var/lib/postgresql` or `/var/lib/postgresql/data` with reason `database:<id>`. |
+| **`postgres`** | `service` (**required**); `user` / `database` (inferred from inline `[services.<svc>].env.POSTGRES_USER` / `POSTGRES_DB` if omitted; `env_files` are **not** inspected; must match unit-name pattern); `password_env` (default `"POSTGRES_PASSWORD"`, matches `^[A-Za-z_][A-Za-z0-9_]*$`); `ready_timeout_secs` (default `30`, `>= 1`). Auto-excludes named volumes mounted at `/var/lib/postgresql` or `/var/lib/postgresql/data` with reason `database:<id>`. Every database on the server needs its own entry, or the backup stops. |
 | **`command`** | `service` (**required**); `dump_cmd` (**required**, non-empty argv); `restore_cmd` (**required**, non-empty argv); `ready_cmd` (optional non-empty argv); `ready_timeout_secs` (default `30`, `>= 1`). |
 
 ### `[backup.images.<id>]`

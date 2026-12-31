@@ -1908,6 +1908,9 @@ step_restore_files() {
   fi
 
   check_file_writability "${HOME}/.local/bin/stack-backup.sh" "bin/stack-backup.sh"
+  if [[ -f "${EXTRACT}/bin/stack-restore.sh" ]]; then
+    check_file_writability "${HOME}/.local/bin/stack-restore.sh" "bin/stack-restore.sh"
+  fi
 
   # Pre-check OCI destination writability (custom or default)
   for i in "${!IMG_IDS[@]}"; do
@@ -1983,6 +1986,12 @@ step_restore_files() {
   # 6. Restore bin/stack-backup.sh (0700)
   cp --remove-destination -- "${EXTRACT}/bin/stack-backup.sh" "${HOME}/.local/bin/stack-backup.sh" || return $?
   chmod 700 "${HOME}/.local/bin/stack-backup.sh" || return $?
+  # A copy that is already here may be newer, or the one running now: keep it
+  dest="${HOME}/.local/bin/stack-restore.sh"
+  if [[ -f "${EXTRACT}/bin/stack-restore.sh" && ! -e "$dest" && ! -L "$dest" ]]; then
+    cp -- "${EXTRACT}/bin/stack-restore.sh" "$dest" || return $?
+    chmod 700 "$dest" || return $?
+  fi
 
   # 7. Restore files/systemd-user/*
   if [[ -d "${EXTRACT}/files/systemd-user" ]]; then
@@ -2097,6 +2106,27 @@ step_fetch_load_images() {
 # -----------------------------------------------------------------------------
 # Step 5: Restore named volumes
 # -----------------------------------------------------------------------------
+# Podman's export leaves out the owner and mode of the volume's top folder.
+# Archives from older runners do not have them.
+restore_volume_owner() {
+  local vol_name="$1" owner_file="$2"
+  local line mountpoint
+
+  if [[ ! -f "$owner_file" ]]; then
+    printf 'This archive has no owner and mode for the top folder of volume %s\n' "$vol_name"
+    return 0
+  fi
+  line="$(< "$owner_file")"
+  if [[ ! "$line" =~ ^([0-9]+:[0-9]+)\ ([0-7]{1,4})$ ]]; then
+    printf 'ERROR: Invalid owner and mode for volume %s in the archive\n' "$vol_name" >&2
+    return 1
+  fi
+  mountpoint="$(podman volume inspect --format '{{.Mountpoint}}' "$vol_name")" || return $?
+  # chown can clear setgid, so the mode comes second
+  podman unshare chown -- "${BASH_REMATCH[1]}" "$mountpoint" || return $?
+  podman unshare chmod -- "${BASH_REMATCH[2]}" "$mountpoint" || return $?
+}
+
 step_restore_volumes() {
   local vol_key vol_name
   local -a sorted_keys=()
@@ -2118,6 +2148,7 @@ step_restore_volumes() {
     printf 'Restoring volume %s (%s)\n' "$vol_key" "$vol_name"
     systemctl --user restart "${vol_key}-volume.service" || return $?
     gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" | podman volume import "$vol_name" - || return $?
+    restore_volume_owner "$vol_name" "${EXTRACT}/volumes/${vol_key}.owner" || return $?
   done
 }
 
@@ -2154,10 +2185,100 @@ print_db_services() {
   done | LC_ALL=C sort -u
 }
 
+# wait_for_command_db <index into DB_CMD_*>
+wait_for_command_db() {
+  local db_id="${DB_CMD_IDS[$1]}" container="${DB_CMD_CONTAINERS[$1]}" timeout="${DB_CMD_TIMEOUTS[$1]}"
+  local j n attempts="$timeout"
+  local -a ready_argv=()
+
+  (( attempts < 1 )) && attempts=1
+  for j in "${!DB_CMD_READY_IDS[@]}"; do
+    if [[ "${DB_CMD_READY_IDS[$j]}" == "$db_id" ]]; then
+      ready_argv+=("${DB_CMD_READY_ARGS[$j]}")
+    fi
+  done
+
+  printf 'Waiting for command database %s in container %s (timeout %ss)\n' "$db_id" "$container" "$timeout"
+  if (( ${#ready_argv[@]} == 0 )); then
+    if ! wait_for_container_running "$container" "$attempts"; then
+      die "Container '${container}' (database '${db_id}') did not become running/healthy within ${timeout}s"
+    fi
+    return 0
+  fi
+  for (( n = 0; n < attempts; n++ )); do
+    if podman exec "$container" "${ready_argv[@]}" >/dev/null 2>&1; then
+      return 0
+    fi
+    if (( n + 1 < attempts )); then
+      sleep 1
+    fi
+  done
+  podman exec "$container" "${ready_argv[@]}" >/dev/null || return $?
+  return 1
+}
+
+# An app that was running while its database file was replaced (SQLite) still
+# has the old one open. The restart replaces the container, so it would lose a
+# database that is only inside it.
+restart_command_dbs() {
+  local i container mounts mount keeps_data
+  local -a units=() waits=()
+  local -A seen=()
+
+  for i in "${!DB_CMD_IDS[@]}"; do
+    container="${DB_CMD_CONTAINERS[$i]}"
+    if [[ -z "${seen[$container]+x}" ]]; then
+      # Unnamed volumes (64 hex digits) are deleted with the container
+      mounts="$(podman inspect --format '{{range .Mounts}}{{if .RW}}{{.Type}}:{{.Name}}{{println}}{{end}}{{end}}' "$container")" || return $?
+      keeps_data=false
+      while IFS= read -r mount; do
+        if [[ -n "$mount" && ! "$mount" =~ ^volume:[0-9a-f]{64}$ ]]; then
+          keeps_data=true
+        fi
+      done <<< "$mounts"
+      seen["$container"]="$keeps_data"
+      if [[ "$keeps_data" == true ]]; then
+        units+=("${CONTAINER_TO_SVC[$container]}.service")
+      else
+        PENDING_WARNINGS+=("Container '${container}' has no writable named volume or folder, so database '${DB_CMD_IDS[$i]}' is only inside the container and is lost when it restarts. It was not restarted after the restore and may still use its old data")
+      fi
+    fi
+    if [[ "${seen[$container]}" == true ]]; then
+      waits+=("$i")
+    fi
+  done
+  if (( ${#units[@]} == 0 )); then
+    return 0
+  fi
+
+  printf 'Restarting command database services so they open the restored data: %s\n' "${units[*]}"
+  systemctl --user restart "${units[@]}" || return $?
+  for i in "${waits[@]}"; do
+    wait_for_command_db "$i" || return $?
+  done
+}
+
+# Load the roles saved with a Postgres dump, so its owners and grants exist.
+# Archives from older runners do not have them.
+restore_postgres_roles() {
+  local roles_file="$1" container="$2" user="$3" db_name="$4" pw_env="$5"
+
+  if [[ ! -f "$roles_file" ]]; then
+    return 0
+  fi
+  printf "Restoring Postgres roles into container %s ('already exists' errors are normal here)\n" "$container"
+  # The SET lines keep password hashes out of the server's log
+  {
+    printf "SET log_statement = 'none';\nSET log_min_duration_statement = -1;\nSET log_min_error_statement = 'panic';\n"
+    gunzip -c "$roles_file"
+  } | podman exec -i "$container" sh -c \
+    'PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" psql -w -X -h 127.0.0.1 -U "$2" -d "$3"' \
+    _ "$pw_env" "$user" "$db_name" >/dev/null || return $?
+}
+
 step_restore_databases() {
   local i j n db_id container user db_name pw_env timeout svc_key attempts ready
   local -a db_svc_keys=()
-  local -a ready_argv=()
   local -a restore_argv=()
 
   if (( ${#DB_PG_IDS[@]} == 0 && ${#DB_CMD_IDS[@]} == 0 )); then
@@ -2195,6 +2316,14 @@ step_restore_databases() {
         ready=true
         break
       fi
+      # The image creates only POSTGRES_DB; any other database is created here
+      if podman exec "$container" sh -c \
+        '[ "$3" != "${POSTGRES_DB:-${POSTGRES_USER:-$2}}" ] && PGPASSWORD="$(printenv "$1" 2>/dev/null || true)" createdb -w -h 127.0.0.1 -U "$2" -- "$3"' \
+        _ "$pw_env" "$user" "$db_name" >/dev/null 2>&1; then
+        printf 'Created Postgres database %s in container %s\n' "$db_name" "$container"
+        ready=true
+        break
+      fi
       if (( n + 1 < attempts )); then
         sleep 1
       fi
@@ -2207,6 +2336,8 @@ step_restore_databases() {
       return 1
     fi
 
+    restore_postgres_roles "${EXTRACT}/databases/${db_id}.roles.gz" "$container" "$user" "$db_name" "$pw_env" || return $?
+
     printf 'Restoring Postgres database %s into container %s\n' "$db_id" "$container"
     gunzip -c "${EXTRACT}/databases/${db_id}.sql.gz" \
       | podman exec -i "$container" sh -c \
@@ -2218,49 +2349,21 @@ step_restore_databases() {
   for i in "${!DB_CMD_IDS[@]}"; do
     db_id="${DB_CMD_IDS[$i]}"
     container="${DB_CMD_CONTAINERS[$i]}"
-    timeout="${DB_CMD_TIMEOUTS[$i]}"
-    attempts="$timeout"
-    (( attempts < 1 )) && attempts=1
-    ready_argv=()
     restore_argv=()
-
-    for j in "${!DB_CMD_READY_IDS[@]}"; do
-      if [[ "${DB_CMD_READY_IDS[$j]}" == "$db_id" ]]; then
-        ready_argv+=("${DB_CMD_READY_ARGS[$j]}")
-      fi
-    done
     for j in "${!DB_CMD_RESTORE_IDS[@]}"; do
       if [[ "${DB_CMD_RESTORE_IDS[$j]}" == "$db_id" ]]; then
         restore_argv+=("${DB_CMD_RESTORE_ARGS[$j]}")
       fi
     done
 
-    printf 'Waiting for command database %s in container %s (timeout %ss)\n' "$db_id" "$container" "$timeout"
-    ready=false
-    if (( ${#ready_argv[@]} > 0 )); then
-      for (( n = 0; n < attempts; n++ )); do
-        if podman exec "$container" "${ready_argv[@]}" >/dev/null 2>&1; then
-          ready=true
-          break
-        fi
-        if (( n + 1 < attempts )); then
-          sleep 1
-        fi
-      done
-      if [[ "$ready" != true ]]; then
-        podman exec "$container" "${ready_argv[@]}" >/dev/null || return $?
-        return 1
-      fi
-    else
-      if ! wait_for_container_running "$container" "$attempts"; then
-        die "Container '${container}' (database '${db_id}') did not become running/healthy within ${timeout}s"
-      fi
-    fi
+    wait_for_command_db "$i" || return $?
 
     printf 'Restoring command database %s into container %s\n' "$db_id" "$container"
     gunzip -c "${EXTRACT}/databases/${db_id}.dump.gz" \
       | podman exec -i "$container" "${restore_argv[@]}" >/dev/null || return $?
   done
+
+  restart_command_dbs || return $?
 }
 
 # -----------------------------------------------------------------------------

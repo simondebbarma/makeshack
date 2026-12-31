@@ -188,10 +188,37 @@ case "${1:-}" in
     ;;
   exec)
     container="${2:-}"
-    printf 'MOCK-DUMP:%s\n' "$container"
+    case " $* " in
+      *" psql "*"SELECT datname FROM pg_database"*)
+        # The databases on the server; every server has "postgres"
+        printf '%s\n' ${MOCK_PG_DATABASES:-postgres}
+        ;;
+      *" psql "*"FROM pg_class"*)
+        printf '%s\n' "${MOCK_PG_POSTGRES_TABLES:-0}"
+        ;;
+      *" psql "*rolsuper*)
+        printf '%s\n' "${MOCK_PG_SUPERUSER:-t}"
+        ;;
+      *" psql "*"OWNER TO"*)
+        printf 'ALTER DATABASE api_prod OWNER TO web;\n'
+        ;;
+      *" pg_dumpall "*)
+        printf "CREATE ROLE web;\nALTER ROLE web WITH LOGIN PASSWORD 'SCRAM-MOCK-HASH';\n"
+        ;;
+      *)
+        printf 'MOCK-DUMP:%s\n' "$container"
+        ;;
+    esac
+    ;;
+  unshare)
+    # podman unshare stat -c <format> -- <mountpoint>
+    [[ "${2:-}" == stat ]] || exit 2
+    printf '%s\n' "${MOCK_VOLUME_OWNER:-0:0 755}"
     ;;
   volume)
-    if [[ "${2:-}" == "export" ]]; then
+    if [[ "${2:-}" == "inspect" ]]; then
+      printf '/mock/volumes/%s/_data\n' "${5:-}"
+    elif [[ "${2:-}" == "export" ]]; then
       vol="${3:-}"
       if [[ "${MOCK_FAIL_VOLUME_EXPORT:-0}" == "1" ]]; then
         printf 'simulated volume export failure for %s\n' "$vol" >&2
@@ -757,6 +784,57 @@ assert_eq "0" "$(stat -c '%s' "${t12_extract}/files/quadlets/web-app.container.d
 assert_valid_checksums "$t12_extract"
 pass "Quadlet drop-ins for declared units are backed up"
 
+# -----------------------------------------------------------------------------
+# Test 13: a database missing from backup.spec stops the backup by name
+# -----------------------------------------------------------------------------
+# t13_run <expected exit code>: back up the app_db home again with fresh state
+t13_run() {
+  local expect="$1" rc=0
+  rm -rf -- "${TEST_ROOT}/t13-state"
+  create_mocks "${TEST_ROOT}/t13-bin" "${TEST_ROOT}/t13-state"
+  t13_out="$(HOME="$t5_home" PATH="${TEST_ROOT}/t13-bin:${PATH}" MOCK_STATE_DIR="${TEST_ROOT}/t13-state" \
+    "${T13_SCRIPT:-$BACKUP_SCRIPT}" 2>&1)" || rc=$?
+  assert_eq "$expect" "$rc" "backup exit code: ${t13_out}"
+}
+# t13_unpack <dir>: extract the archive of the last t13_run
+t13_unpack() {
+  mkdir -p "$1"
+  tar -xf "$(find "${TEST_ROOT}/t13-state/remote" -type f -name 'stack-*.tar.age')" -C "$1"
+}
+
+MOCK_PG_DATABASES="api_prod app_cache app_queue postgres" t13_run 1
+assert_contains "$t13_out" "'app_cache' 'app_queue'" "undeclared databases named"
+assert_not_contains_file "${TEST_ROOT}/t13-state/podman.log" "pg_dump " "refused before any dump"
+assert_file_missing "${TEST_ROOT}/t13-state/uploads.log" "nothing uploaded without the undeclared databases"
+MOCK_PG_DATABASES="api_prod postgres" t13_run 0
+MOCK_PG_DATABASES="api_prod postgres" MOCK_PG_POSTGRES_TABLES=2 t13_run 1
+assert_contains "$t13_out" "'postgres'" "default database refused once it has tables"
+pass "undeclared Postgres databases stop the backup"
+
+# -----------------------------------------------------------------------------
+# Test 14: roles, volume owner and stack-restore.sh are in the archive
+# -----------------------------------------------------------------------------
+MOCK_VOLUME_OWNER="1000:1001 2750" t13_run 0
+t14_extract="${TEST_ROOT}/t14-extract"
+t13_unpack "$t14_extract"
+assert_file_exists "${t14_extract}/databases/main.roles.gz"
+t14_roles="$(gunzip -c "${t14_extract}/databases/main.roles.gz")"
+assert_contains "$t14_roles" "CREATE ROLE web;" "roles saved"
+assert_contains "$t14_roles" "ALTER DATABASE api_prod OWNER TO web;" "database owner saved"
+assert_not_contains_file "${t5_home}/.cache/stack/stack-backup.log" "SCRAM-MOCK-HASH" "password hash leaked to log"
+assert_eq "1000:1001 2750" "$(cat "${t14_extract}/volumes/caddydata.owner")" "volume owner and mode saved"
+cmp -- "${REPO_ROOT}/scripts/stack-restore.sh" "${t14_extract}/bin/stack-restore.sh" || fail "archive must hold stack-restore.sh"
+assert_valid_checksums "$t14_extract"
+
+MOCK_PG_SUPERUSER=f t13_run 0
+assert_contains "$t13_out" "is not a superuser" "missing role passwords reported"
+assert_contains "$(cat "${TEST_ROOT}/t13-state/podman.log")" "[--no-role-passwords]" "roles dumped without passwords"
+mkdir -p "${TEST_ROOT}/t14-alone"
+cp -- "$BACKUP_SCRIPT" "${TEST_ROOT}/t14-alone/"
+T13_SCRIPT="${TEST_ROOT}/t14-alone/stack-backup.sh" t13_run 0
+assert_contains "$t13_out" "no copy of stack-restore.sh" "missing restore script reported"
+pass "roles, volume owner and stack-restore.sh are saved"
+
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
 # =============================================================================
@@ -833,7 +911,7 @@ case "${1:-}" in
     elif [[ "${2:-}" == "inspect" && "${4:-}" == *CreatedAt* ]]; then
       printf 'created %s\n' "${MOCK_VOLUME_CREATED:-1}"
     elif [[ "${2:-}" == "inspect" ]]; then
-      printf '%s\n' "${MOCK_VOLUME_DIR:?}"
+      printf '%s\n' "${MOCK_VOLUME_DIR:-/mock/volumes/${5:-}/_data}"
     else
       exit 2
     fi
@@ -848,6 +926,8 @@ case "${1:-}" in
       else
         printf 'running healthy\n'
       fi
+    elif [[ "$fmt" == *".Mounts"* ]]; then
+      printf '%b' "${MOCK_MOUNTS-volume:appdata\\n}"
     else
       printf 'sha256-img-%s\n' "$ctr"
     fi
@@ -870,7 +950,10 @@ case "${1:-}" in
     ;;
   unshare)
     shift
-    "$@"
+    # Mock mount points do not exist, and only root can change an owner
+    if [[ "$1" != chown && "$1" != chmod ]]; then
+      "$@"
+    fi
     ;;
   exec)
     if [[ "${2:-}" == "-i" ]]; then
@@ -880,6 +963,8 @@ case "${1:-}" in
         printf '%s\0' "$arg"
       done > "${state}/last_exec_i_argv.nul"
       cat > "${state}/last_exec_i_stdin.bin"
+      printf -- '--- %s\n' "$*" >> "${state}/exec_i_all.log"
+      cat -- "${state}/last_exec_i_stdin.bin" >> "${state}/exec_i_all.log"
       printf 'exec-i:%s:%s\n' "$ctr" "${4:-}" >> "${state}/exec_calls.log"
     else
       ctr="${2:-}"
@@ -889,6 +974,16 @@ case "${1:-}" in
       printf 'exec:%s:%s\n' "$ctr" "${3:-}" >> "${state}/exec_calls.log"
       if [[ "${MOCK_FAIL_PG_READY:-0}" == "1" && "${3:-}" == "pg_isready" ]]; then
         printf 'pg_isready: simulated timeout\n' >&2
+        exit 1
+      fi
+      # A database the image did not create: connecting works after createdb
+      if [[ -n "${MOCK_PG_MISSING_DB:-}" && "${!#}" == "$MOCK_PG_MISSING_DB" && "${3:-}" == sh ]]; then
+        if [[ "$*" == *createdb* ]]; then
+          touch "${state}/created-db"
+        elif [[ ! -f "${state}/created-db" ]]; then
+          exit 2
+        fi
+      elif [[ "$*" == *createdb* ]]; then
         exit 1
       fi
       if [[ "${MOCK_FAIL_CMD_READY:-0}" == "1" && "${3:-}" == "/bin/check" ]]; then
@@ -2688,5 +2783,85 @@ rm -- "${r43_vol}/PG_VERSION"
 MOCK_FAIL_UNIT=db.service r43_run 1 --force
 assert_file_missing "$r43_marker" "a new restore that fails earlier cannot be resumed"
 rpass "a rerun after a late failure only repeats step 7, for the same backup and data"
+
+# -----------------------------------------------------------------------------
+# Restore Test 44: roles, volume owner and stack-restore.sh are put back, and
+# archives from older runners without them still restore
+# -----------------------------------------------------------------------------
+# r44_run <expected exit code> <extracted archive> [restore args]: restore it,
+# with fresh mock logs, into $R44_HOME or a new home
+r44_run() {
+  local expect="$1" dir="$2" rc=0
+  shift 2
+  r44_state="${TEST_ROOT}/r44-state"
+  r44_home="${R44_HOME:-${TEST_ROOT}/r44-home}"
+  rm -rf -- "$r44_state" "${TEST_ROOT}/r44-home"
+  mkdir -p "$r44_home"
+  create_restore_mocks "${TEST_ROOT}/r44-bin" "$r44_state"
+  rebuild_checksums "$dir"
+  tar -cf "${dir}.tar.age" -C "$dir" .
+  r44_out="$(HOME="$r44_home" PATH="${TEST_ROOT}/r44-bin:${PATH}" MOCK_STATE_DIR="$r44_state" \
+    "$RESTORE_SCRIPT" "$@" "${dir}.tar.age" "$r1_key" 2>&1)" || rc=$?
+  assert_eq "$expect" "$rc" "restore exit code: ${r44_out}"
+}
+
+r44_dir="${TEST_ROOT}/r44-extract"
+cp -r -- "$t14_extract" "$r44_dir"
+r44_run 0 "$r44_dir"
+r44_sql="${r44_state}/exec_i_all.log"
+assert_contains "$(cat "$r44_sql")" "CREATE ROLE web;" "roles loaded"
+(( $(line_of "$r44_sql" "CREATE ROLE web;") < $(line_of "$r44_sql" "MOCK-DUMP:db") )) || fail "roles must be loaded before the dump"
+assert_not_contains "$(sed '/MOCK-DUMP:db/,$d' "$r44_sql" | grep -m1 '^---')" "ON_ERROR_STOP" "existing roles must not stop the restore"
+assert_not_contains_file "${r44_home}/.cache/stack/stack-restore.log" "SCRAM-MOCK-HASH" "password hash leaked to log"
+r44_log="${r44_state}/podman.log"
+assert_contains "$(cat "$r44_log")" "[unshare] [chown] [--] [1000:1001] [/mock/volumes/caddydata/_data]" "volume owner set"
+assert_contains "$(cat "$r44_log")" "[unshare] [chmod] [--] [2750] [/mock/volumes/caddydata/_data]" "volume mode set"
+(( $(line_of "$r44_log" "[volume] [import]") < $(line_of "$r44_log" "[chown]") )) || fail "owner must be set after the import"
+(( $(line_of "$r44_log" "[chown]") < $(line_of "$r44_log" "[chmod]") )) || fail "mode must be set after the owner"
+cmp -- "${REPO_ROOT}/scripts/stack-restore.sh" "${r44_home}/.local/bin/stack-restore.sh" || fail "stack-restore.sh must be installed"
+assert_eq "700" "$(stat -c '%a' "${r44_home}/.local/bin/stack-restore.sh")" "stack-restore.sh mode"
+
+# A copy already on the server is kept
+R44_HOME="${TEST_ROOT}/r44-kept"
+mkdir -p "${R44_HOME}/.local/bin"
+printf 'mine\n' > "${R44_HOME}/.local/bin/stack-restore.sh"
+r44_run 0 "$r44_dir"
+assert_eq "mine" "$(cat "${R44_HOME}/.local/bin/stack-restore.sh")" "existing stack-restore.sh kept"
+R44_HOME=""
+
+# The image creates only one database, so the others are created first
+MOCK_PG_MISSING_DB=api_prod r44_run 0 "$r44_dir"
+assert_file_exists "${r44_state}/created-db"
+
+printf '0:0 755; x\n' > "${r44_dir}/volumes/caddydata.owner"
+r44_run 1 "$r44_dir"
+assert_contains "$r44_out" "Invalid owner and mode" "bad owner refused"
+
+rm -- "${r44_dir}/volumes/caddydata.owner" "${r44_dir}/databases/main.roles.gz" "${r44_dir}/bin/stack-restore.sh"
+r44_run 0 "$r44_dir"
+assert_not_contains "$(cat "${r44_state}/podman.log")" "[chown]" "no owner in an older archive"
+rpass "roles, volume owner and stack-restore.sh restored; older archives still work"
+
+# -----------------------------------------------------------------------------
+# Restore Test 45: command database services restart once their data is loaded
+# -----------------------------------------------------------------------------
+r45_dir="${TEST_ROOT}/r45-extract"
+cp -r -- "$t7_extract" "$r45_dir"
+printf 'db_cmd_ready\thook\t/bin/check\n' >> "${r45_dir}/files/stack/backup.spec"
+r44_run 0 "$r45_dir"
+r45_events="$(grep -n 'exec -i reg-c\|restart reg.service\|/bin/check' "${r44_state}/events.log" | sed 's/^[0-9]*://')"
+assert_eq "systemctl --user restart reg.service
+podman exec reg-c /bin/check
+podman exec -i reg-c /bin/true
+systemctl --user restart reg.service
+podman exec reg-c /bin/check" "$r45_events" "service restarted after its data was loaded, then waited for"
+
+# Without a volume or folder that outlives the container, a restart loses the data
+for r45_mounts in "" "volume:$(printf 'a%.0s' {1..64})\\n"; do
+  MOCK_MOUNTS="$r45_mounts" r44_run 0 "$r45_dir"
+  assert_eq "1" "$(grep -c 'restart reg.service' "${r44_state}/events.log")" "container-only database not restarted"
+  assert_contains "$r44_out" "is only inside the container" "container-only database reported"
+done
+rpass "command database services restart after their data is loaded"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

@@ -31,6 +31,17 @@ rclone --config /tmp/rclone.conf copyto \
 
 *(Replace `backups` with your configured `[backup].remote` name if customized.)*
 
+**Without GitHub:** backups also hold a copy of `stack-restore.sh`. Skip the `curl` commands, download the backup as above, then take the script out of it:
+
+~~~bash
+chmod 600 /tmp/recovery.key
+age -d -i /tmp/recovery.key "/tmp/<BACKUP_FILE>.tar.age" | tar -xOf - ./bin/stack-restore.sh > /tmp/stack-restore.sh
+less /tmp/stack-restore.sh
+chmod 700 /tmp/stack-restore.sh
+~~~
+
+Backups made before `v0.2.2`, or by a server without `~/.local/bin/stack-restore.sh`, don't have it (`tar` says `Not found in archive`).
+
 ## 2. Decrypt and restore
 
 ```text
@@ -45,12 +56,14 @@ chmod 600 /tmp/recovery.key
 What `stack-restore.sh` does:
 - Verifies `meta/format.txt` (`format_version=2`, `spec_version=1`), `meta/checksums.sha256` (covering `databases/`, `volumes/`, `files/`, `bin/`, `meta/images.tsv`, and `meta/paths.tsv`, excluding `meta/format.txt` and `meta/checksums.sha256` itself; requires `files/stack/rclone.conf` when `include_rclone_conf = true`), and outer/inner tarball safety (rejects `/*`, `..` traversal, unsafe hardlinks, writes through symlinks, and special device files) before writing any file.
 - Checks rootless writability for every restore target before proceeding. If your backup includes absolute external `paths` outside `$HOME` (for example `/etc/...`), they must already be writable by the unprivileged restore user (or adjusted before running restore).
-- Restores Quadlets and their drop-ins (`~/.config/containers/systemd/*.d/*.conf`), `~/.config/stack/*`, env files, paths, `~/.config/systemd/user/stack-backup.{service,timer}`, and `~/.local/bin/stack-backup.sh`. Restores `0600` on `backup.spec`, `backup.pub`, `backup.env`, `rclone.conf`, and `files/env/*`, `0700` on `stack-backup.sh`, and preserves original modes (e.g. `0644`) on `Caddyfile`, Quadlets, systemd-user units, and `files/paths/*` via `cp -p` / `tar -xzpf` under `umask 077`. Without `--force`, Quadlets and drop-ins refuse any existing file or symlink (`-e` / `-L`, including 0-byte files); stack files, env files, file-kind `paths`, systemd-user units, custom `oci_dest` targets, and `stack-backup.sh` refuse non-empty files or symlinks (`-s` / `-L`); and directory targets, and directories below them, refuse symlinks (`-L`).
+- Restores Quadlets and their drop-ins (`~/.config/containers/systemd/*.d/*.conf`), `~/.config/stack/*`, env files, paths, `~/.config/systemd/user/stack-backup.{service,timer}`, `~/.local/bin/stack-backup.sh`, and `~/.local/bin/stack-restore.sh` (unless one is already there). Restores `0600` on `backup.spec`, `backup.pub`, `backup.env`, `rclone.conf`, and `files/env/*`, `0700` on `stack-backup.sh`, and preserves original modes (e.g. `0644`) on `Caddyfile`, Quadlets, systemd-user units, and `files/paths/*` via `cp -p` / `tar -xzpf` under `umask 077`. Without `--force`, Quadlets and drop-ins refuse any existing file or symlink (`-e` / `-L`, including 0-byte files); stack files, env files, file-kind `paths`, systemd-user units, custom `oci_dest` targets, and `stack-backup.sh` refuse non-empty files or symlinks (`-s` / `-L`); and directory targets, and directories below them, refuse symlinks (`-L`).
 - Refuses, even with `--force`, when a Postgres data volume or directory already holds data, because the dump only loads into an empty database. Back up that data if you need it, then follow the error. Databases restored with your own commands (`kind = "command"`) are not checked.
 - Pulls pinned image digests (re-tagging to the expected service tags, except for images your Quadlets already pin by digest, `image@<algorithm>:<digest>`) or downloads, decrypts, checksum-verifies, and loads `oci` archives from object storage.
   - The 3rd `[rclone-conf]` argument is **optional** when the backup contains zero `oci` archives, or when `files/stack/rclone.conf` was embedded in the archive (`include_rclone_conf = true`). There is no implicit `/tmp/rclone.conf` fallback.
-- Imports volumes, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
+- Imports volumes with the owner and mode of their top folder, starts services in order, runs database readiness/restore hooks (`postgres` and `command`), and verifies configured `[[backup.healthchecks]]`.
   - Restoring with `--force` onto a host with running containers imports volumes without stopping those containers first, then restarts every declared service so it uses the restored files.
+  - For Postgres, creates declared databases that the image doesn't, and loads the saved roles before each dump. Messages in the log that a role already exists are normal.
+  - Restarts the services of `command` databases once their data is loaded, so apps open the restored files. A database kept only inside its container would be lost by that, so its service is not restarted and you get a warning.
   - If a healthcheck fails, or a container is unhealthy or not running, `stack-restore.sh` **exits `1`** with a `journalctl` hint and writes the failure to the log. Your files and data are restored at that point, and the backup timer is on.
 - **If only step 7 or the checks after it fail,** fix the cause and run the same command again without `--force`. It keeps the restored data and any files you fixed, and only starts the services, turns on the backup timer and repeats the checks. This works while that data is still in place; otherwise the restore starts over, with the usual overwrite checks. A `command` database also has to be in the same container as before.
 - Writes logs to `~/.cache/stack/stack-restore.log` (`0600`); pass `-v` / `--verbose` to stream output directly.

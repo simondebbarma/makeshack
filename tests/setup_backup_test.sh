@@ -304,6 +304,8 @@ t2_out="$(printf 'n\nn\n' | HOME="$t2_home" PATH="${t2_bin}:${SYS_BIN}" MOCK_STA
 
 assert_file_exists "${t2_home}/.local/bin/stack-backup.sh" "runner installed when backup.spec present"
 assert_eq "700" "$(stat -c '%a' "${t2_home}/.local/bin/stack-backup.sh")" "runner mode 0700"
+cmp -- "${REPO_ROOT}/scripts/stack-restore.sh" "${t2_home}/.local/bin/stack-restore.sh" || fail "stack-restore.sh must be installed beside the runner"
+assert_eq "700" "$(stat -c '%a' "${t2_home}/.local/bin/stack-restore.sh")" "stack-restore.sh mode 0700"
 assert_file_missing "${t2_state}/systemctl.log" "must not auto-enable unmanaged timer"
 assert_contains "$t2_out" "unmanaged" "warns about unmanaged units"
 assert_contains "$t2_out" "Skipped automatic daemon-reload/enable" "explains timer was not auto-enabled"
@@ -328,6 +330,8 @@ create_setup_mocks "$t3_bin" "$t3_state" "curl"
 printf '#!/usr/bin/env bash\necho 1\n' > "${t3_state}/assets/stack-backup.sh"
 t3_sha="$(sha256sum "${t3_state}/assets/stack-backup.sh" | awk '{print $1}')"
 printf '%s  stack-backup.sh\n' "$t3_sha" > "${t3_state}/assets/SHA256SUMS.txt"
+printf '#!/usr/bin/env bash\necho 2\n' > "${t3_state}/assets/stack-restore.sh"
+(cd "${t3_state}/assets" && sha256sum stack-restore.sh) >> "${t3_state}/assets/SHA256SUMS.txt"
 
 t3_out="$(printf 'n\nn\nn\n' | HOME="$t3_home" PATH="${t3_bin}:${SYS_BIN}" MOCK_STATE_DIR="$t3_state" \
   bash "${t3_script_dir}/setup-backup.sh" --version v0.2.0 2>&1)"
@@ -339,6 +343,8 @@ t3_dl="$(cat "${t3_state}/download.log")"
 assert_contains "$t3_dl" "/releases/download/v0.2.0/SHA256SUMS.txt" "curl fetched v0.2.0 SHA256SUMS.txt"
 assert_contains "$t3_dl" "/releases/download/v0.2.0/stack-backup.sh" "curl fetched v0.2.0 stack-backup.sh"
 assert_contains "$t3_out" "Checksum OK for stack-backup.sh." "checksum verification reported"
+assert_contains "$t3_out" "Checksum OK for stack-restore.sh." "stack-restore.sh checksum verified"
+assert_eq "$(cat "${t3_state}/assets/stack-restore.sh")" "$(cat "${t3_home}/.local/bin/stack-restore.sh")" "downloaded stack-restore.sh bytes match"
 pass "--version download + SHA256SUMS.txt verification via mock curl succeeds"
 
 # -----------------------------------------------------------------------------
@@ -377,6 +383,8 @@ create_setup_mocks "$t3c_bin" "$t3c_state" "wget"
 printf '#!/usr/bin/env bash\necho 1\n' > "${t3c_state}/assets/stack-backup.sh"
 t3c_sha="$(sha256sum "${t3c_state}/assets/stack-backup.sh" | awk '{print $1}')"
 printf '%s  ./stack-backup.sh\n' "$t3c_sha" > "${t3c_state}/assets/SHA256SUMS.txt"
+printf '#!/usr/bin/env bash\necho 2\n' > "${t3c_state}/assets/stack-restore.sh"
+(cd "${t3c_state}/assets" && sha256sum stack-restore.sh) >> "${t3c_state}/assets/SHA256SUMS.txt"
 
 t3c_out="$(printf 'n\nn\nn\n' | HOME="$t3c_home" PATH="${t3c_bin}:${SYS_BIN}" MOCK_STATE_DIR="$t3c_state" \
   bash "${t3_script_dir}/setup-backup.sh" --version v0.2.0 2>&1)"
