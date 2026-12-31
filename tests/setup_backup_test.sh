@@ -257,6 +257,16 @@ assert_file_missing "${t1_state}/systemctl.log" "systemctl must not be called wi
 assert_contains "$t1_out" "legacy v0.1.10" "warns on legacy v0.1.10 unmanaged units"
 assert_contains "$t1_out" "stack-backup.service" "lists unmanaged service"
 assert_contains "$t1_out" "stack-backup.timer" "lists unmanaged timer"
+assert_not_contains "$t1_out" "Keep the old private key" "no key warning when backup.pub is kept"
+
+# Answers: overwrite backup.pub (y), paste a key, keep rclone.conf/backup.env (n)
+t1_out="$(printf 'y\nage1existingmockkey\nn\n' | HOME="$t1_home" PATH="${t1_bin}:${SYS_BIN}" MOCK_STATE_DIR="$t1_state" \
+  bash "$SETUP_SCRIPT" 2>&1)"
+assert_not_contains "$t1_out" "Keep the old private key" "no key warning for the same key"
+t1_out="$(printf 'y\nage1newmockkey\nn\n' | HOME="$t1_home" PATH="${t1_bin}:${SYS_BIN}" MOCK_STATE_DIR="$t1_state" \
+  bash "$SETUP_SCRIPT" 2>&1)"
+assert_contains "$t1_out" "Keep the old private key" "warns when the key changes"
+assert_eq "age1newmockkey" "$(cat "${t1_home}/.config/stack/backup.pub")" "new public key saved"
 pass "missing backup.spec keeps creds, skips runner install, warns on legacy unmanaged units"
 
 # -----------------------------------------------------------------------------
