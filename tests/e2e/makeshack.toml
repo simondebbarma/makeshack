@@ -1,0 +1,51 @@
+# Stack for tests/e2e: Postgres, an app with a volume and a private folder, and Caddy
+schema_version = "0.2.0"
+
+[networks.appnet]
+
+[volumes.appdata]
+[volumes.caddydata]
+[volumes.dbdata]
+
+[services.db]
+image = "docker.io/library/postgres:17-alpine"
+networks = ["appnet"]
+volumes = ["dbdata:/var/lib/postgresql/data"]
+env = { POSTGRES_USER = "api", POSTGRES_DB = "api_prod" }
+env_files = ["%h/.config/stack/db.env"]
+
+[services.app]
+image = "localhost/e2e-app:1"
+networks = ["appnet"]
+volumes = ["appdata:/data", "%h/.config/stack/private:/private"]
+depends_on = ["db"]
+exec = "sleep infinity"
+podman_args = "--stop-timeout=1"
+
+[caddy]
+image = "docker.io/library/caddy:2-alpine"
+networks = ["appnet"]
+ports = ["8443:8443"]
+volume = "caddydata"
+volumes = ["%h/.config/stack/site:/srv/static:ro"]
+disable_redirects = true
+
+[[caddy.routes]]
+host = "localhost:8443"
+tls = "internal"
+root = "/srv/static"
+
+[backup]
+
+[backup.databases.main]
+kind = "postgres"
+service = "db"
+
+[backup.images.app]
+service = "app"
+strategy = "save"
+
+[[backup.healthchecks]]
+url = "https://localhost:8443/"
+insecure = true
+service = "caddy"
