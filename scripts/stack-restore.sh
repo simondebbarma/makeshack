@@ -494,13 +494,42 @@ has_escaping_symlink() {
 # Find symlinks on disk where the archive (ARCHIVE_DIRS) has a real directory.
 # Extraction must not write through them: refuse, or with --force queue them
 # for removal, the same as for the destination directory itself.
+# has_saved_owners <archive path>: whether a files/paths/* archive holds owners
+# as containers see them. Archives from older runners do not.
+has_saved_owners() {
+  [[ -f "${EXTRACT}/${1%.tar.gz}.owners" ]]
+}
+
+# can_write <path> <archive path> <tests...>: whether this user can replace it.
+# With saved owners it may belong to a container user, so ask in its namespace,
+# with the test of a shell: /usr/bin/test on Ubuntu 26.04 only looks at the mode.
+# shellcheck disable=SC2016
+can_write() {
+  local target="$1" rel="$2" t
+  shift 2
+  for t in "$@"; do
+    if ! test "$t" "$target" && ! { has_saved_owners "$rel" && podman unshare sh -c 'test "$1" "$2"' _ "$t" "$target"; }; then
+      return 1
+    fi
+  done
+}
+
 check_stale_dir_links() {
   local dest="$1"
   local rel="$2"
   local d prefix rest
+  local -A disk_links=()
 
   if [[ -L "$dest" ]]; then
     return 0 # replaced as a whole with --force, refused earlier without it
+  fi
+  if has_saved_owners "$rel" && [[ -d "$dest" ]]; then
+    # Links in folders of container users are only visible in their namespace
+    podman unshare find "$dest" -type l -print0 > "${WORK}/disk-links.tmp" || die "Could not inspect ${dest} (from ${rel})"
+    while IFS= read -r -d '' prefix; do
+      disk_links["$prefix"]=1
+    done < "${WORK}/disk-links.tmp"
+    rm -f -- "${WORK}/disk-links.tmp"
   fi
   for d in "${ARCHIVE_DIRS[@]}"; do
     prefix="$dest"
@@ -508,7 +537,7 @@ check_stale_dir_links() {
     while [[ -n "$rest" ]]; do
       prefix="${prefix%/}/${rest%%/*}"
       rest="${rest#*/}"
-      if [[ -L "$prefix" ]]; then
+      if [[ -L "$prefix" || -n "${disk_links[$prefix]+x}" ]]; then
         if [[ "$FORCE" != true ]]; then
           die "Refusing to extract directory through symlink without --force: ${prefix} (from ${rel})"
         fi
@@ -540,7 +569,7 @@ check_dir_writability() {
     if [[ ! -d "$target" ]]; then
       die "Cannot restore ${label}: ${target} exists and is not a directory"
     fi
-    if [[ ! -w "$target" || ! -x "$target" ]]; then
+    if ! can_write "$target" "$label" -w -x; then
       die "Cannot restore ${label}: directory is not writable by current user: ${target} (create/chown it first or run as the owning user)"
     fi
     return 0
@@ -576,7 +605,7 @@ check_file_writability() {
     if [[ -d "$target" ]]; then
       die "Cannot restore ${label}: ${target} exists and is a directory"
     fi
-    if [[ ! -w "$target" ]]; then
+    if ! can_write "$target" "$label" -w; then
       die "Cannot restore ${label}: target file is not writable by current user: ${target} (create/chown it first or run as the owning user)"
     fi
     return 0
@@ -1231,6 +1260,38 @@ check_no_overwrites() {
   fi
 }
 
+# A volume is replaced as a whole, so what is in it now would be lost
+check_volumes_replaceable() {
+  local vol_key vol_name mountpoint content ctr ctrs rc
+
+  for vol_key in "${VOL_KEYS[@]}"; do
+    [[ -z "${RAW_PG_VOLS[$vol_key]+x}" ]] || continue # not restored
+    vol_name="${VOL_NAMES[$vol_key]}"
+    rc=0
+    podman volume exists "$vol_name" || rc=$?
+    if (( rc == 1 )); then
+      continue
+    elif (( rc != 0 )); then
+      die "Could not check for existing volume '${vol_name}' (podman exit ${rc})"
+    fi
+    if [[ "$FORCE" == true ]]; then
+      ctrs="$(podman ps -a --filter "volume=${vol_name}" --format '{{.Names}}')" || die "Could not list the containers that use volume '${vol_name}'"
+      while IFS= read -r ctr; do
+        if [[ -n "$ctr" && -z "${CONTAINER_TO_SVC[$ctr]+x}" && ! ( "$ctr" == caddy && -n "$CADDY_IMAGE" ) ]]; then
+          die "Cannot replace volume '${vol_name}': container '${ctr}', which is not in this backup, uses it. Remove that container first. Nothing was changed"
+        fi
+      done <<< "$ctrs"
+    else
+      mountpoint="$(podman volume inspect --format '{{.Mountpoint}}' "$vol_name")" \
+        || die "Could not inspect volume '${vol_name}'"
+      content="$(podman unshare ls -A -- "$mountpoint")" || die "Could not look into volume '${vol_name}'"
+      if [[ -n "$content" ]]; then
+        die "Refusing to replace the data in volume '${vol_name}' without --force. Nothing was changed. With --force, everything in it is deleted first"
+      fi
+    fi
+  done
+}
+
 # -----------------------------------------------------------------------------
 # Pre-flight validation
 # -----------------------------------------------------------------------------
@@ -1847,8 +1908,13 @@ step_verify_checksums_and_spec() {
     printf 'This backup was already restored up to step 6; only step 7 is left\n'
     return 0
   fi
+  if [[ "$HAS_OCI_IMAGES" == true && -z "$RCLONE_CONF_ARG" && ! -f "${EXTRACT}/files/stack/rclone.conf" \
+    && ! -f "${HOME}/.config/stack/rclone.conf" ]]; then
+    die "Missing rclone config required for OCI image download: pass it as the 3rd argument. Nothing was changed"
+  fi
   check_no_overwrites
   check_postgres_targets_empty
+  check_volumes_replaceable
 }
 
 # -----------------------------------------------------------------------------
@@ -1856,7 +1922,7 @@ step_verify_checksums_and_spec() {
 # -----------------------------------------------------------------------------
 step_restore_files() {
   local i rel kind dest src dest_dir expected_base entry entry_count f base vol_key
-  local -a env_dests=()
+  local -a env_dests=() tar_cmd=()
   local oci_dest_resolved
 
   # 1. Pre-validate all inner tarballs and verify writability BEFORE writing anything
@@ -1988,13 +2054,17 @@ step_restore_files() {
 
   # 5. Restore files/env/* and files/paths/*
   if (( ${#STALE_DIR_LINKS[@]} > 0 )); then
-    rm -f -- "${STALE_DIR_LINKS[@]}" || return $?
+    rm -f -- "${STALE_DIR_LINKS[@]}" 2>/dev/null || podman unshare rm -f -- "${STALE_DIR_LINKS[@]}" || return $?
   fi
   for i in "${!PATH_RELS[@]}"; do
     rel="${PATH_RELS[$i]}"
     kind="${PATH_KINDS[$i]}"
     dest="${PATH_DESTS[$i]}"
     src="${EXTRACT}/${rel}"
+    tar_cmd=(tar --no-same-owner)
+    if has_saved_owners "$rel"; then
+      tar_cmd=(podman unshare tar --numeric-owner --same-owner)
+    fi
 
     if [[ "$rel" == files/env/* ]]; then
       dest_dir="$(dirname -- "$dest")"
@@ -2006,11 +2076,11 @@ step_restore_files() {
         rm -f -- "$dest" || return $?
       fi
       mkdir -p "$dest" || return $?
-      tar --no-same-owner -xzpf "$src" -C "$dest" || return $?
+      "${tar_cmd[@]}" -xzpf "$src" -C "$dest" || return $?
     else
       dest_dir="$(dirname -- "$dest")"
       mkdir -p "$dest_dir" || return $?
-      tar --no-same-owner -xzpf "$src" -C "$dest_dir" || return $?
+      "${tar_cmd[@]}" -xzpf "$src" -C "$dest_dir" || return $?
     fi
   done
 
@@ -2158,6 +2228,24 @@ restore_volume_owner() {
   podman unshare chmod -- "${BASH_REMATCH[2]}" "$mountpoint" || return $?
 }
 
+# Running containers keep a volume in use, and would write to it meanwhile.
+# On a new server the services don't run, or don't exist: nothing to stop then.
+stop_declared_services() {
+  local unit state
+  local -a units=()
+
+  for unit in "${SVC_KEYS[@]/%/.service}" ${CADDY_IMAGE:+caddy.service}; do
+    state="$(systemctl --user show --property=ActiveState --value "$unit")" || return $?
+    if [[ "$state" != inactive && "$state" != failed ]]; then
+      units+=("$unit")
+    fi
+  done
+  if (( ${#units[@]} > 0 )); then
+    printf 'Stopping services while their volumes are replaced: %s\n' "${units[*]}"
+    systemctl --user stop "${units[@]}" || return $?
+  fi
+}
+
 step_restore_volumes() {
   local vol_key vol_name mountpoint
   local -a sorted_keys=()
@@ -2169,6 +2257,10 @@ step_restore_volumes() {
     return 0
   fi
 
+  if [[ "$FORCE" == true ]]; then
+    stop_declared_services || return $?
+  fi
+
   mapfile -t sorted_keys < <(printf '%s\n' "${VOL_KEYS[@]}" | LC_ALL=C sort)
   for vol_key in "${sorted_keys[@]}"; do
     vol_name="${VOL_NAMES[$vol_key]}"
@@ -2177,6 +2269,9 @@ step_restore_volumes() {
       continue
     fi
     printf 'Restoring volume %s (%s)\n' "$vol_key" "$vol_name"
+    if [[ "$FORCE" == true ]] && podman volume exists "$vol_name"; then
+      podman volume rm "$vol_name" || return $?
+    fi
     systemctl --user restart "${vol_key}-volume.service" || return $?
     if [[ -n "${TAR_VOLS[$vol_key]+x}" ]]; then
       printf 'Volume %s has symlinks leading above its top folder: extracting it with tar\n' "$vol_key"
