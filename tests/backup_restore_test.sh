@@ -635,6 +635,9 @@ create_mocks "$t8_bin" "$t8_state"
 cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t8_home}/.config/stack/backup.spec"
 mkdir -p "${t8_home}/.config/stack/site"
 printf '<h1>Hello</h1>\n' > "${t8_home}/.config/stack/site/index.html"
+for u in caddy.container caddydata.volume web.network; do
+  printf '# unit %s\n' "$u" > "${t8_home}/.config/containers/systemd/${u}"
+done
 
 if t8_out="$(HOME="$t8_home" PATH="${t8_bin}:${PATH}" MOCK_STATE_DIR="$t8_state" MOCK_FAIL_VOLUME_EXPORT=1 "$BACKUP_SCRIPT" 2>&1)"; then
   fail "expected failure when volume export fails"
@@ -679,6 +682,9 @@ for vflag in -v --verbose; do
   cp -- "${REPO_ROOT}/tests/fixtures/backup_static_site/stack/backup.spec" "${t10_home}/.config/stack/backup.spec"
   mkdir -p "${t10_home}/.config/stack/site"
   printf '<h1>Hello</h1>\n' > "${t10_home}/.config/stack/site/index.html"
+  for u in caddy.container caddydata.volume web.network; do
+    printf '# unit %s\n' "$u" > "${t10_home}/.config/containers/systemd/${u}"
+  done
 
   t10_out="$(HOME="$t10_home" PATH="${t10_bin}:${PATH}" MOCK_STATE_DIR="$t10_state" "$BACKUP_SCRIPT" "$vflag" 2>&1)"
   assert_contains "$t10_out" "==> [1/4]" "backup ${vflag} prints step 1 header"
@@ -686,6 +692,70 @@ for vflag in -v --verbose; do
   assert_file_missing "${t10_home}/.cache/stack/stack-backup.log" "backup ${vflag} skips log file"
 done
 pass "-v and --verbose mode stream steps without creating stack-backup.log"
+
+# -----------------------------------------------------------------------------
+# Test 11: A Quadlet declared in backup.spec but missing on disk aborts early
+# -----------------------------------------------------------------------------
+t11_home="${TEST_ROOT}/t11-home"
+t11_bin="${TEST_ROOT}/t11-bin"
+t11_state="${TEST_ROOT}/t11-state"
+setup_base_home "$t11_home"
+create_mocks "$t11_bin" "$t11_state"
+printf 'schema\t1\nremote\tbackups\nservice\tapp\tapp\talpine:3\nunit\tapp.container\n' \
+  > "${t11_home}/.config/stack/backup.spec"
+
+if t11_out="$(HOME="$t11_home" PATH="${t11_bin}:${PATH}" MOCK_STATE_DIR="$t11_state" "$BACKUP_SCRIPT" 2>&1)"; then
+  fail "expected backup to fail when a declared Quadlet is missing"
+fi
+assert_contains "$t11_out" "Missing Quadlet declared in backup.spec: ${t11_home}/.config/containers/systemd/app.container" "missing Quadlet reported"
+assert_file_missing "${t11_state}/uploads.log" "missing Quadlet must not upload a backup"
+pass "missing declared Quadlet aborts backup before any upload"
+
+# -----------------------------------------------------------------------------
+# Test 12: Quadlet drop-ins for declared units are backed up, others are not
+# -----------------------------------------------------------------------------
+t12_home="${TEST_ROOT}/t12-home"
+t12_bin="${TEST_ROOT}/t12-bin"
+t12_state="${TEST_ROOT}/t12-state"
+t12_q="${t12_home}/.config/containers/systemd"
+setup_base_home "$t12_home"
+create_mocks "$t12_bin" "$t12_state"
+printf 'schema\t1\nremote\tbackups\nservice\tweb-app\tweb-app\talpine:3\nunit\tweb-app.container\nunit\tweb.network\n' \
+  > "${t12_home}/.config/stack/backup.spec"
+mkdir -p "$t12_q"/{web-app.container.d,web-.container.d,container.d,network.d,other.container.d}
+printf '[Container]\n' > "${t12_q}/web-app.container"
+printf '[Network]\n' > "${t12_q}/web.network"
+for d in web-app.container.d web-.container.d container.d network.d other.container.d; do
+  printf '# %s\n' "$d" > "${t12_q}/${d}/10 same.conf"
+done
+chmod 640 "${t12_q}/web-app.container.d/10 same.conf"
+printf 'x\n' > "${t12_q}/web-app.container.d/notes.txt"
+printf '# linked\n' > "${TEST_ROOT}/t12-linked"
+ln -s "${TEST_ROOT}/t12-linked" "${t12_q}/web-app.container.d/20-link.conf"
+ln -s /dev/null "${t12_q}/web-app.container.d/30-mask.conf"
+ln -s /nonexistent "${t12_q}/web-app.container.d/40-broken.conf"
+ln -s /dev/zero "${t12_q}/web-app.container.d/50-device.conf"
+
+t12_out="$(HOME="$t12_home" PATH="${t12_bin}:${PATH}" MOCK_STATE_DIR="$t12_state" "$BACKUP_SCRIPT" 2>&1)" \
+  || fail "backup with drop-ins failed: ${t12_out}"
+assert_contains "$t12_out" "broken symlink and is not in this backup: ${t12_q}/web-app.container.d/40-broken.conf" "broken drop-in reported"
+t12_bundle="$(find "${t12_state}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+t12_extract="${TEST_ROOT}/t12-extract"
+mkdir -p "$t12_extract"
+tar -xf "$t12_bundle" -C "$t12_extract"
+t12_want="container.d/10 same.conf
+network.d/10 same.conf
+web-.container.d/10 same.conf
+web-app.container
+web-app.container.d/10 same.conf
+web-app.container.d/20-link.conf
+web-app.container.d/30-mask.conf
+web.network"
+assert_eq "$t12_want" "$(cd "${t12_extract}/files/quadlets" && find . -type f -printf '%P\n' | LC_ALL=C sort)" "archived Quadlets and drop-ins"
+assert_eq "# linked" "$(cat "${t12_extract}/files/quadlets/web-app.container.d/20-link.conf")" "linked drop-in content saved"
+assert_eq "0" "$(stat -c '%s' "${t12_extract}/files/quadlets/web-app.container.d/30-mask.conf")" "masked drop-in saved as empty"
+assert_valid_checksums "$t12_extract"
+pass "Quadlet drop-ins for declared units are backed up"
 
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
@@ -757,6 +827,13 @@ case "${1:-}" in
       vol="${3:-}"
       cat > "${state}/imported-${vol}.tar"
       printf '%s\n' "$vol" >> "${state}/imported_volumes.log"
+    elif [[ "${2:-}" == "exists" ]]; then
+      [[ "${3:-}" != broken ]] || exit 125
+      [[ "${MOCK_EXISTING_VOLUME:-}" == "${3:-}" ]] || exit 1
+    elif [[ "${2:-}" == "inspect" && "${4:-}" == *CreatedAt* ]]; then
+      printf 'created %s\n' "${MOCK_VOLUME_CREATED:-1}"
+    elif [[ "${2:-}" == "inspect" ]]; then
+      printf '%s\n' "${MOCK_VOLUME_DIR:?}"
     else
       exit 2
     fi
@@ -790,6 +867,10 @@ case "${1:-}" in
       *)
         ;;
     esac
+    ;;
+  unshare)
+    shift
+    "$@"
     ;;
   exec)
     if [[ "${2:-}" == "-i" ]]; then
@@ -842,6 +923,10 @@ state="${MOCK_STATE_DIR:?}"
   done
   printf '\n'
 } >> "${state}/systemctl.log"
+if [[ "${2:-}" == restart && -n "${MOCK_FAIL_UNIT:-}" && " $* " == *" ${MOCK_FAIL_UNIT} "* ]]; then
+  printf 'Job for %s failed\n' "$MOCK_FAIL_UNIT" >&2
+  exit 1
+fi
 EOF
   chmod +x "${bin_dir}/systemctl"
 
@@ -1066,10 +1151,10 @@ HOME="$r2_home" PATH="${r2_bin}:${PATH}" MOCK_STATE_DIR="$r2_state" \
 
 r2_ev="${r2_state}/events.log"
 l_vol="$(line_of "$r2_ev" "podman volume import caddydata -")"
-l_db_start="$(line_of "$r2_ev" "systemctl --user start db.service")"
+l_db_start="$(line_of "$r2_ev" "systemctl --user restart db.service")"
 l_pg_ready="$(line_of "$r2_ev" "podman exec db pg_isready")"
 l_sql_restore="$(line_of "$r2_ev" "podman exec -i db sh -c")"
-l_app_start="$(line_of "$r2_ev" "systemctl --user start api.service caddy.service")"
+l_app_start="$(line_of "$r2_ev" "systemctl --user restart api.service caddy.service")"
 l_timer="$(line_of "$r2_ev" "systemctl --user enable --now stack-backup.timer")"
 l_curl="$(line_of "$r2_ev" "curl ")"
 
@@ -1158,7 +1243,7 @@ assert_eq "restore with spaces" "${r3_restore_argv[4]}" "restore preserves space
 assert_eq '$LITERAL' "${r3_restore_argv[5]}" 'restore preserves $LITERAL'
 assert_eq "-" "${r3_restore_argv[6]}" "restore preserves -"
 assert_contains "$(cat "${r3_state}/last_exec_i_stdin.bin")" "MOCK-DUMP:web-ctr" "command dump streamed to restore stdin"
-assert_contains "$(cat "${r3_state}/systemctl.log")" "[start] [web.service]" "systemd starts web.service not web-ctr.service"
+assert_contains "$(cat "${r3_state}/systemctl.log")" "[restart] [web.service]" "systemd starts web.service not web-ctr.service"
 assert_not_contains_file "${r3_state}/systemctl.log" "web-ctr.service" "must never start container_name.service"
 rpass "command hook argv fidelity + OCI fetch/verify/load + explicit 3rd-arg rclone.conf"
 
@@ -1195,7 +1280,7 @@ create_restore_mocks "$r4_bin" "$r4_state"
 HOME="$r4_home" PATH="${r4_bin}:${PATH}" MOCK_STATE_DIR="$r4_state" \
   "$RESTORE_SCRIPT" "$r4_archive" "$r1_key" >/dev/null
 
-assert_contains "$(cat "${r4_state}/systemctl.log")" "[start] [db.service]" "starts db.service"
+assert_contains "$(cat "${r4_state}/systemctl.log")" "[restart] [db.service]" "starts db.service"
 assert_not_contains_file "${r4_state}/systemctl.log" "pg-primary.service" "never starts pg-primary.service"
 assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec:pg-primary:pg_isready" "pg_isready targets pg-primary"
 assert_contains "$(cat "${r4_state}/exec_calls.log")" "exec-i:pg-primary:sh" "psql restore targets pg-primary"
@@ -1239,9 +1324,17 @@ rebuild_checksums "$r6_dir"
 r6_archive="${TEST_ROOT}/r6-hc.tar.age"
 tar -cf "$r6_archive" -C "$r6_dir" .
 
-r6_out="$(HOME="$r6_home" PATH="${r6_bin}:${PATH}" MOCK_STATE_DIR="$r6_state" MOCK_CURL_STATUS=503 MOCK_UNHEALTHY_CONTAINER=caddy "$RESTORE_SCRIPT" "$r6_archive" "$r1_key" 2>&1)"
+r6_rc=0
+r6_out="$(HOME="$r6_home" PATH="${r6_bin}:${PATH}" MOCK_STATE_DIR="$r6_state" MOCK_CURL_STATUS=503 MOCK_UNHEALTHY_CONTAINER=caddy "$RESTORE_SCRIPT" "$r6_archive" "$r1_key" 2>&1)" || r6_rc=$?
+assert_eq "1" "$r6_rc" "failed checks after a restore exit 1"
 assert_contains "$r6_out" "journalctl --user -u caddy.service -n 50 --no-pager" "journalctl hint for failing caddy.service"
-rpass "healthcheck failure warns with journalctl hint for actual service key"
+assert_contains "$(cat "${r6_state}/systemctl.log")" "[enable] [--now] [stack-backup.timer]" "failed checks leave the backup timer on"
+r6_log="$(cat "${r6_home}/.cache/stack/stack-restore.log")"
+assert_contains "$r6_log" "WARN: Healthcheck failed: " "healthcheck failure logged"
+assert_contains "$r6_log" "got 503" "healthcheck status logged"
+assert_contains "$r6_log" "WARN: Container 'caddy'" "unhealthy container logged"
+assert_contains "$r6_log" "with failing verification checks" "failed outcome logged"
+rpass "failed healthchecks are logged, exit 1, and hint at the actual service key"
 
 # -----------------------------------------------------------------------------
 # Restore Negative Test 7: tampered checksum rejected before any $HOME write
@@ -1842,7 +1935,7 @@ assert_eq "700" "$(stat -c '%a' "${r26_home}/.local/bin/stack-backup.sh")" "stac
 rpass "mode preservation roundtrip under umask 077 (0644 configs/units, 0600 secrets/spec/env, 0700 runner)"
 
 # -----------------------------------------------------------------------------
-# Restore Negative Test 27: validate_tar_archive rejects unsafe symlink,
+# Restore Negative Test 27: validate_tar_archive rejects root symlink,
 # unsafe hardlink, FIFO, block device, and socket entries (via ustar headers)
 # -----------------------------------------------------------------------------
 assert_inner_tar_rejected() {
@@ -1874,8 +1967,7 @@ assert_inner_tar_rejected() {
   assert_file_missing "${t_home}/.config" "rejected inner tar '${name}' must not write to ~/.config"
 }
 
-assert_inner_tar_rejected "symlink_abs" "badsym" "2" "/etc/passwd" "Unsafe symlink target"
-assert_inner_tar_rejected "symlink_dotdot" "badsym" "2" "a/../secret" "Unsafe symlink target"
+assert_inner_tar_rejected "symlink_root" "./" "2" "/etc" "Unsafe symlink at archive root"
 # Note: GNU tar -tvf (without -P) strips leading '/', '../', and 'a/../' from
 # hardlink targets; embedding ' link to /etc/passwd' exercises the 'h)' guard.
 assert_inner_tar_rejected "hardlink_abs" "badhl" "1" "foo link to /etc/passwd" "Unsafe hardlink target"
@@ -1883,7 +1975,7 @@ assert_inner_tar_rejected "hardlink_dotdot" "badhl" "1" "foo link to ../secret" 
 assert_inner_tar_rejected "fifo" "badfifo" "6" "" "Forbidden special file type 'p'"
 assert_inner_tar_rejected "block_dev" "badblk" "4" "" "Forbidden special file type 'b'"
 assert_inner_tar_rejected "socket" "badsock" "s" "" "Unsupported tar entry type '?'"
-rpass "validate_tar_archive rejects unsafe symlink, unsafe hardlink, FIFO, block device, and socket entries"
+rpass "validate_tar_archive rejects root symlink, unsafe hardlink, FIFO, block device, and socket entries"
 
 # -----------------------------------------------------------------------------
 # Restore Negative Test 28: missing rclone.conf when include_rclone_conf=false,
@@ -2151,5 +2243,450 @@ assert_eq "3" "$(cat "${t_dedup_state}/save_counter")" "dedup run 4 re-saves whe
 assert_eq "2" "$(wc -l < "${t_dedup_state}/uploads.log" | tr -d ' ')" "dedup run 4 uploads new OCI + bundle"
 assert_eq "600" "$(stat -c '%a' "${t_dedup_home}/.cache/stack/oci-save-cache.tsv")" "OCI save cache mode is 0600"
 pass "strategy=\"save\" deduplicates non-deterministic podman save archives by image ID"
+
+# -----------------------------------------------------------------------------
+# Restore Test 35: directories holding absolute and '../' symlinks roundtrip
+# -----------------------------------------------------------------------------
+r35_src="${TEST_ROOT}/r35-src"
+cp -a -- "$t4_home" "$r35_src"
+r35_site="${r35_src}/.config/stack/site"
+mkdir -p "${r35_site}/live"
+ln -s /etc/hostname "${r35_site}/abs"
+ln -s ../../shared/logo.png "${r35_site}/live/outside"
+ln -s index.html "${r35_site}/odd ] \$(name) -> x"
+r35_bbin="${TEST_ROOT}/r35-bbin"
+r35_bstate="${TEST_ROOT}/r35-bstate"
+create_mocks "$r35_bbin" "$r35_bstate"
+HOME="$r35_src" PATH="${r35_bbin}:${PATH}" MOCK_STATE_DIR="$r35_bstate" "$BACKUP_SCRIPT" >/dev/null
+r35_archive="$(find "${r35_bstate}/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+
+r35_home="${TEST_ROOT}/r35-home"
+r35_bin="${TEST_ROOT}/r35-bin"
+r35_state="${TEST_ROOT}/r35-state"
+mkdir -p "$r35_home"
+create_restore_mocks "$r35_bin" "$r35_state"
+HOME="$r35_home" PATH="${r35_bin}:${PATH}" MOCK_STATE_DIR="$r35_state" "$RESTORE_SCRIPT" "$r35_archive" "$r1_key" >/dev/null
+r35_out="${r35_home}/.config/stack/site"
+assert_eq "/etc/hostname" "$(readlink "${r35_out}/abs")" "absolute symlink restored"
+assert_eq "../../shared/logo.png" "$(readlink "${r35_out}/live/outside")" "'../' symlink restored"
+assert_eq "index.html" "$(readlink "${r35_out}/odd ] \$(name) -> x")" "oddly named symlink restored"
+rpass "directories holding absolute and '../' symlinks roundtrip"
+
+# -----------------------------------------------------------------------------
+# Restore Negative Tests 36-37: symlinks cannot redirect writes, and the outer
+# archive still rejects unsafe symlink targets
+# -----------------------------------------------------------------------------
+r36_victim="${TEST_ROOT}/r36-victim"
+r36_tar="${TEST_ROOT}/r36.tar"
+mkdir -p "$r36_victim" "${TEST_ROOT}/r36-a" "${TEST_ROOT}/r36-b/evil"
+ln -s "$r36_victim" "${TEST_ROOT}/r36-a/evil"
+printf 'pwned\n' > "${TEST_ROOT}/r36-b/evil/pwned"
+tar -cf "$r36_tar" -C "${TEST_ROOT}/r36-a" ./evil
+tar -rf "$r36_tar" -C "${TEST_ROOT}/r36-b" ./evil/pwned
+gzip "$r36_tar"
+
+for case_name in inner outer; do
+  r36_dir="${TEST_ROOT}/r36-${case_name}"
+  mkdir -p "$r36_dir"
+  tar -xf "$r1_archive" -C "$r36_dir"
+  if [[ "$case_name" == inner ]]; then
+    cp -- "${r36_tar}.gz" "${r36_dir}/files/paths/000.tar.gz"
+    r36_expect="Unsafe entry below symlink 'evil'"
+  else
+    ln -s "$r36_victim" "${r36_dir}/files/evil"
+    r36_expect="Unsafe symlink target"
+  fi
+  rebuild_checksums "$r36_dir"
+  tar -cf "${r36_dir}.tar.age" -C "$r36_dir" .
+  r36_home="${TEST_ROOT}/r36-home-${case_name}"
+  mkdir -p "$r36_home"
+  create_restore_mocks "${r36_dir}-bin" "${r36_dir}-state"
+  if r36_out="$(HOME="$r36_home" PATH="${r36_dir}-bin:${PATH}" MOCK_STATE_DIR="${r36_dir}-state" "$RESTORE_SCRIPT" "${r36_dir}.tar.age" "$r1_key" 2>&1)"; then
+    fail "expected ${case_name} symlink attack to be rejected"
+  fi
+  assert_contains "$r36_out" "$r36_expect" "${case_name} symlink attack error"
+  assert_file_missing "${r36_home}/.config" "${case_name} symlink attack must not write to ~/.config"
+  assert_file_missing "${r36_victim}/pwned" "${case_name} symlink attack must not write through link"
+done
+rpass "writes through archived symlinks and unsafe outer symlinks rejected"
+
+# -----------------------------------------------------------------------------
+# Restore Test 38: digest-pinned images are pulled by digest and never tagged;
+# archives missing a declared Quadlet still restore, with a warning
+# -----------------------------------------------------------------------------
+r38_dir="${TEST_ROOT}/r38-extract"
+r38_home="${TEST_ROOT}/r38-home"
+r38_digest="sha256:$(printf '5%.0s' {1..64})"
+mkdir -p "$r38_dir" "$r38_home"
+tar -xf "$r1_archive" -C "$r38_dir"
+{
+  printf 'app\tregistry.example:5000/team/app@%s\tnone\t-\t-\t-\n' "$r38_digest"
+  printf 'caddy\tdocker.io/library/caddy:2-alpine@%s\tdigest\tdocker.io/library/caddy@sha256:%s\t-\t-\n' \
+    "$r38_digest" "$(printf '1%.0s' {1..64})"
+} > "${r38_dir}/meta/images.tsv"
+rm -- "${r38_dir}/files/quadlets/web.network"
+rebuild_checksums "$r38_dir"
+tar -cf "${r38_dir}.tar.age" -C "$r38_dir" .
+create_restore_mocks "${r38_dir}-bin" "${r38_dir}-state"
+r38_out="$(HOME="$r38_home" PATH="${r38_dir}-bin:${PATH}" MOCK_STATE_DIR="${r38_dir}-state" "$RESTORE_SCRIPT" "${r38_dir}.tar.age" "$r1_key" 2>&1)" \
+  || fail "digest-pinned restore failed: ${r38_out}"
+r38_log="$(cat "${r38_dir}-state/podman.log")"
+assert_contains "$r38_log" "[pull] [docker.io/library/caddy@${r38_digest}]" "tag+digest image pulled by its pinned digest"
+assert_contains "$r38_log" "[pull] [registry.example:5000/team/app@${r38_digest}]" "registry port kept in pinned pull"
+assert_not_contains "$r38_log" "[tag]" "digest-pinned images must not be tagged"
+assert_contains "$(cat "${r38_home}/.cache/stack/stack-restore.log")" "using the digest pinned in its Quadlet" "digest mismatch noted in log"
+assert_not_contains "$r38_out" "mutable tag" "digest-pinned image is not reported as mutable"
+assert_contains "$r38_out" "Quadlet 'web.network' is declared in backup.spec but missing" "missing Quadlet warning"
+rpass "digest-pinned images restore without tagging; missing Quadlet warns"
+
+# -----------------------------------------------------------------------------
+# Restore Test 39: existing Postgres data is refused before any write, even with
+# --force, however the data directory is mounted
+# -----------------------------------------------------------------------------
+r39_dir="${TEST_ROOT}/r39-extract"
+mkdir -p "$r39_dir"
+tar -xf "$t5_bundle" -C "$r39_dir"
+r39_n=0
+
+# pg_case <expected: ok | error text> <existing volume> <data file> <[Container] lines> [VolumeName | none | default]
+# Files go to $R39_VOL, the mock volume; R39_HOME is prepared by the caller when set.
+pg_case() {
+  local expect="$1" volume="$2" data="$3" container="$4" vol_name="${5:-default}"
+  local rc=0 out="" before="" id
+  r39_n=$((r39_n + 1))
+  id="${TEST_ROOT}/r39-${r39_n}"
+  local home="${R39_HOME:-${id}-home}"
+  mkdir -p "$home" "${id}-vol"
+  if [[ -n "$data" ]]; then
+    mkdir -p "$(dirname -- "${id}-vol/${data}")"
+    printf '17\n' > "${id}-vol/${data}"
+  fi
+  printf '[Service]\nEnvironment=PGDATA=/ignored\n[Container]\n%b\n' "$container" > "${r39_dir}/files/quadlets/db.container"
+  case "$vol_name" in
+    none) rm -f -- "${r39_dir}/files/quadlets/dbdata.volume" ;;
+    default) printf '[Volume]\n' > "${r39_dir}/files/quadlets/dbdata.volume" ;;
+    *) printf '[Volume]\nVolumeName=%s\n' "$vol_name" > "${r39_dir}/files/quadlets/dbdata.volume" ;;
+  esac
+  rebuild_checksums "$r39_dir"
+  tar -cf "${id}.tar.age" -C "$r39_dir" .
+  create_restore_mocks "${id}-bin" "${id}-state"
+  before="$(find "${home}/.config" 2>/dev/null | sort || true)"
+  out="$(HOME="$home" PATH="${id}-bin:${PATH}" MOCK_STATE_DIR="${id}-state" \
+    MOCK_EXISTING_VOLUME="$volume" MOCK_VOLUME_DIR="${id}-vol" \
+    "$RESTORE_SCRIPT" --force "${id}.tar.age" "$r1_key" 2>&1)" || rc=$?
+  if [[ "$expect" == ok ]]; then
+    assert_eq "0" "$rc" "case ${r39_n} (${container}) should restore: ${out}"
+  else
+    assert_eq "1" "$rc" "case ${r39_n} (${container}) should be refused: ${out}"
+    assert_contains "$out" "$expect" "case ${r39_n} (${container}) error"
+    assert_eq "$before" "$(find "${home}/.config" 2>/dev/null | sort || true)" "case ${r39_n} must not write to ~/.config"
+    assert_file_missing "${id}-state/imported_volumes.log" "case ${r39_n} must not import volumes"
+    assert_file_missing "${id}-state/systemctl.log" "case ${r39_n} must not touch services"
+  fi
+  PG_CASE_OUT="$out"
+  unset R39_HOME
+}
+
+pgd=/var/lib/postgresql/data
+# Named volumes: custom, default systemd-* and bare names, mount options, empty volume
+pg_case "podman volume rm custom-pg" custom-pg PG_VERSION "Volume=dbdata.volume:${pgd}" custom-pg
+pg_case ok custom-pg "" "Volume=dbdata.volume:${pgd}" custom-pg
+pg_case "volume 'systemd-dbdata'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "Volume=plain:${pgd}:Z"
+pg_case ok other PG_VERSION "Volume=plain:${pgd}:Z"
+# /var/lib/postgresql: data directory depends on the major version
+pg_case "volume 'plain'" plain 18/docker/PG_VERSION "Volume=plain:/var/lib/postgresql"
+pg_case "volume 'plain'" plain data/PG_VERSION "Volume=plain:/var/lib/postgresql/"
+pg_case ok plain lost+found/x "Volume=plain:/var/lib/postgresql"
+# Mount=, PodmanArgs=, line continuation, unrelated mounts
+pg_case "volume 'plain'" plain PG_VERSION "Mount=type=volume,source=plain,destination=${pgd}"
+pg_case "volume 'systemd-dbdata'" systemd-dbdata PG_VERSION "Mount=type=volume,src=dbdata.volume,dst=${pgd},ro=false"
+pg_case "volume 'plain'" plain PG_VERSION "PodmanArgs=--shm-size=1g -v plain:${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "PodmanArgs=--mount=type=volume,source=plain,target=${pgd}"
+pg_case "volume 'plain'" plain PG_VERSION "Volume=\\\\\n  plain:${pgd}"
+pg_case ok plain PG_VERSION "Volume=plain:/backups"
+# Custom PGDATA from Environment= or PodmanArgs=; lost+found only matters inside it
+pg_case "already has data in volume 'plain'" plain pg/PG_VERSION "Volume=plain:/db\nEnvironment=A=1 \"PGDATA=/db/pg\""
+pg_case "volume 'plain'" plain PG_VERSION "Volume=plain:/db\nPodmanArgs=-e PGDATA=/db"
+pg_case ok plain lost+found/x "Volume=plain:${pgd}\nEnvironment=PGDATA=${pgd}/pg"
+pg_case "data directory is not empty" plain lost+found/x "Volume=plain:${pgd}"
+pg_case "podman exit 125" plain "" "Volume=broken:${pgd}"
+
+# Bind mounts, including PGDATA from an env file on disk
+R39_HOME="${TEST_ROOT}/r39-bind"
+mkdir -p "${R39_HOME}/pg/sub"
+touch "${R39_HOME}/pg/sub/PG_VERSION"
+printf 'PGDATA=/db/sub\n' > "${R39_HOME}/pg.env"
+pg_case "already has data in directory '${TEST_ROOT}/r39-bind/pg'" "" "" "Volume=%h/pg:/db:Z\nEnvironmentFile=%h/pg.env"
+pg_case ok "" "" "Volume=%h/absent:${pgd}"
+pg_case "resolved path contains '..' segment" "" "" "Volume=%h/../pg:${pgd}"
+
+# '%%' is a literal '%' in Volume=, Mount= and PodmanArgs=
+for r39_line in "Volume=%h/a%%b:${pgd}" "Mount=type=bind,source=%h/a%%b,destination=${pgd}" "PodmanArgs=-v %h/a%%b:${pgd}"; do
+  R39_HOME="${TEST_ROOT}/r39-percent"
+  mkdir -p "${R39_HOME}/a%b"
+  touch "${R39_HOME}/a%b/PG_VERSION"
+  pg_case "already has data in directory '${TEST_ROOT}/r39-percent/a%b'" "" "" "$r39_line"
+done
+
+# Drop-ins on disk apply to the restored unit, and can reset its mounts
+R39_HOME="${TEST_ROOT}/r39-dropin"
+mkdir -p "${R39_HOME}/.config/containers/systemd/db.container.d"
+printf '[Container]\nVolume=\nVolume=moved:%s\n' "$pgd" > "${R39_HOME}/.config/containers/systemd/db.container.d/10-data.conf"
+pg_case "volume 'moved'" moved PG_VERSION "Volume=plain:${pgd}"
+
+# Archived drop-ins replace those on disk; of equal names only the most specific counts
+R39_HOME="${TEST_ROOT}/r39-dropin2"
+mkdir -p "${R39_HOME}/.config/containers/systemd/db.container.d" "${r39_dir}/files/quadlets/"{db.container.d,container.d}
+printf '[Container]\nVolume=\nVolume=ondisk:%s\n' "$pgd" > "${R39_HOME}/.config/containers/systemd/db.container.d/10-data.conf"
+printf '[Container]\nVolume=\nVolume=archived:%s\n' "$pgd" > "${r39_dir}/files/quadlets/db.container.d/10-data.conf"
+printf '[Container]\nVolume=shadowed:%s\n' "$pgd" > "${r39_dir}/files/quadlets/container.d/10-data.conf"
+r39_dropin_home="$R39_HOME"
+pg_case "volume 'archived'" archived PG_VERSION "Volume=plain:${pgd}"
+pg_case ok shadowed PG_VERSION "Volume=plain:${pgd}"
+R39_HOME="$r39_dropin_home"
+pg_case ok ondisk PG_VERSION "Volume=plain:${pgd}"
+rm -r -- "${r39_dir}/files/quadlets/"{db.container.d,container.d}
+
+# Env files on disk, however they are referenced and quoted. The data is only
+# found in /db/pg if PGDATA was read.
+# env_case <expected> <env file line> <[Container] line> [data file] [mount path]
+env_case() {
+  R39_HOME="${TEST_ROOT}/r39-env-$((r39_n + 1))"
+  mkdir -p "$R39_HOME"
+  printf '%b\n' "$2" > "${R39_HOME}/p%g.env"
+  pg_case "$1" plain "${4:-pg/PG_VERSION}" "Volume=plain:${5:-/db}\n$3"
+}
+r39_found="already has data in volume 'plain'"
+env_case "$r39_found" 'PGDATA=/db/pg' 'EnvironmentFile=-%h/p%%g.env'
+env_case "$r39_found" 'PGDATA="/db/pg"' 'EnvironmentFile="%h/p%%g.env"'
+env_case "$r39_found" "  PGDATA='/db/pg'  # comment\r" 'EnvironmentFile=%h/none.env %h/p%%g.env'
+env_case "$r39_found" 'export PGDATA=/db/pg' 'PodmanArgs=--env-file=%h/p%%g.env'
+env_case "$r39_found" 'PGDATA=/db/pg' 'PodmanArgs=--env-file %h/p%%g.env'
+env_case ok '#PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env'
+env_case ok 'PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env\nEnvironment=PGDATA=/db/new'
+# Podman ignores this line, so the default data directory is still in use
+env_case "$r39_found" 'export PGDATA=/db/pg' 'EnvironmentFile=%h/p%%g.env' PG_VERSION "$pgd"
+
+# Env files inside files/paths/* archives win over those on disk
+cp -- "${r39_dir}/meta/paths.tsv" "${TEST_ROOT}/r39-paths.tsv"
+mkdir -p "${TEST_ROOT}/r39-src/sub"
+printf 'PGDATA="/db/pg"\n' | tee "${TEST_ROOT}/r39-src/pg.env" > "${TEST_ROOT}/r39-src/sub/pg.env"
+tar -czf "${r39_dir}/files/paths/900.tar.gz" -C "${TEST_ROOT}/r39-src" pg.env
+tar -czf "${r39_dir}/files/paths/901.tar.gz" -C "${TEST_ROOT}/r39-src" .
+printf 'files/paths/900.tar.gz\tfile\t%%h/one/pg.env\nfiles/paths/901.tar.gz\tdir\t%%h/conf/\n' >> "${r39_dir}/meta/paths.tsv"
+for r39_env in one/pg.env conf/sub/pg.env; do
+  R39_HOME="${TEST_ROOT}/r39-tar-${r39_env%%/*}"
+  mkdir -p "$(dirname -- "${R39_HOME}/${r39_env}")"
+  printf 'PGDATA=/db/stale\n' > "${R39_HOME}/${r39_env}"
+  pg_case "$r39_found" plain pg/PG_VERSION "Volume=plain:/db\nEnvironmentFile=-%h/${r39_env}"
+done
+# Not in the archived directory, so the copy on disk stays in use
+R39_HOME="${TEST_ROOT}/r39-tar-conf"
+printf 'PGDATA=/db/pg\n' > "${R39_HOME}/conf/other.env"
+pg_case "$r39_found" plain pg/PG_VERSION "Volume=plain:/db\nEnvironmentFile=%h/conf/other.env"
+rm -- "${r39_dir}/files/paths/"90[01].tar.gz
+mv -- "${TEST_ROOT}/r39-paths.tsv" "${r39_dir}/meta/paths.tsv"
+
+# A referenced .volume missing from the archive is never guessed: it must be on disk
+pg_case "needs the Quadlet 'dbdata.volume'" systemd-dbdata PG_VERSION "Volume=dbdata.volume:${pgd}" none
+R39_HOME="${TEST_ROOT}/r39-ondisk"
+mkdir -p "${R39_HOME}/.config/containers/systemd"
+printf '[Volume]\nVolumeName=on-disk\n' > "${R39_HOME}/.config/containers/systemd/dbdata.volume"
+pg_case "volume 'on-disk'" on-disk PG_VERSION "Volume=dbdata.volume:${pgd}" none
+rpass "existing Postgres data refused before any write across ${r39_n} mount layouts"
+
+# -----------------------------------------------------------------------------
+# Restore Test 39b: a raw copy of a Postgres volume at a custom path is skipped
+# in favour of the dump, while other volumes are still imported
+# -----------------------------------------------------------------------------
+mkdir -p "${TEST_ROOT}/r39b-raw/pg"
+printf '17\n' > "${TEST_ROOT}/r39b-raw/pg/PG_VERSION"
+tar -czf "${r39_dir}/volumes/dbdata.tar.gz" -C "${TEST_ROOT}/r39b-raw" .
+awk -F'\t' '$1 != "exclude_volume"' "${r39_dir}/files/stack/backup.spec" > "${TEST_ROOT}/r39b.spec"
+printf 'volume\tdbdata\tdbdata\n' >> "${TEST_ROOT}/r39b.spec"
+cp -- "${TEST_ROOT}/r39b.spec" "${r39_dir}/files/stack/backup.spec"
+# A second database in the same container must not repeat the warning
+awk -F'\t' -v OFS='\t' '$1 == "db_postgres" { $2 = "second"; $5 = "second"; print }' "${TEST_ROOT}/r39b.spec" >> "${r39_dir}/files/stack/backup.spec"
+cp -- "$(find "${r39_dir}/databases" -name '*.sql.gz')" "${r39_dir}/databases/second.sql.gz"
+pg_case ok "" "" "Volume=dbdata.volume:/db\nEnvironment=PGDATA=/db/pg" dbdata
+assert_eq "1" "$(grep -c "holds the raw files" <<< "$PG_CASE_OUT")" "raw volume warning shown once"
+r39b_log="$(cat "${TEST_ROOT}/r39-${r39_n}-state/imported_volumes.log")"
+assert_contains "$r39b_log" "caddydata" "other volumes still imported"
+assert_not_contains "$r39b_log" "dbdata" "raw Postgres volume not imported"
+rpass "raw Postgres volume at a custom path skipped in favour of its dump"
+
+# -----------------------------------------------------------------------------
+# Restore Test 40: queued warnings are shown even when a later step fails
+# -----------------------------------------------------------------------------
+r40_home="${TEST_ROOT}/r40-home"
+mkdir -p "$r40_home"
+create_restore_mocks "${r40_home}-bin" "${r40_home}-state"
+sed -i '2i [[ "$*" != "--user restart "* || "$*" == *-volume.service ]] || exit 5' "${r40_home}-bin/systemctl"
+for r40_flag in "" --verbose; do
+  rm -rf -- "${r40_home:?}/.config" "${r40_home:?}/.local"
+  if r40_out="$(HOME="$r40_home" PATH="${r40_home}-bin:${PATH}" MOCK_STATE_DIR="${r40_home}-state" \
+    "$RESTORE_SCRIPT" ${r40_flag:+"$r40_flag"} "${r38_dir}.tar.age" "$r1_key" 2>&1)"; then
+    fail "expected restore to fail when services cannot start"
+  fi
+  assert_contains "$r40_out" "Quadlet 'web.network' is declared in backup.spec but missing" "warning shown despite step 7 failure"
+  assert_not_contains "${r40_out%%"Quadlet 'web.network'"*}" "[3/7]" "warning shown before files are written"
+done
+rpass "queued warnings are shown before a later step fails"
+
+# -----------------------------------------------------------------------------
+# Restore Test 41: directory symlinks already on disk are refused, or replaced
+# with --force, and never written through
+# -----------------------------------------------------------------------------
+r41_dir="${TEST_ROOT}/r41-extract"
+r41_home="${TEST_ROOT}/r41-home"
+r41_out_dir="${TEST_ROOT}/r41-outside"
+mkdir -p "$r41_dir" "${TEST_ROOT}/r41-src/sub/deep" "${r41_home}/.config/stack/site" "${r41_out_dir}/deep"
+tar -xf "$r1_archive" -C "$r41_dir"
+printf 'restored\n' > "${TEST_ROOT}/r41-src/sub/deep/f"
+# No directory entries, so tar alone would follow the link
+tar -czf "${r41_dir}/files/paths/000.tar.gz" -C "${TEST_ROOT}/r41-src" ./sub/deep/f
+rebuild_checksums "$r41_dir"
+tar -cf "${r41_dir}.tar.age" -C "$r41_dir" .
+ln -s ../../../../r41-outside "${r41_home}/.config/stack/site/sub"
+create_restore_mocks "${r41_dir}-bin" "${r41_dir}-state"
+
+if r41_out="$(HOME="$r41_home" PATH="${r41_dir}-bin:${PATH}" MOCK_STATE_DIR="${r41_dir}-state" "$RESTORE_SCRIPT" "${r41_dir}.tar.age" "$r1_key" 2>&1)"; then
+  fail "expected on-disk directory symlink to be refused without --force"
+fi
+assert_contains "$r41_out" "Refusing to extract directory through symlink without --force: ${r41_home}/.config/stack/site/sub" "on-disk directory symlink refused"
+assert_file_missing "${r41_home}/.config/stack/backup.spec" "refusal must not write files"
+HOME="$r41_home" PATH="${r41_dir}-bin:${PATH}" MOCK_STATE_DIR="${r41_dir}-state" "$RESTORE_SCRIPT" --force "${r41_dir}.tar.age" "$r1_key" >/dev/null
+[[ ! -L "${r41_home}/.config/stack/site/sub" ]] || fail "--force must replace the directory symlink"
+assert_eq "restored" "$(cat "${r41_home}/.config/stack/site/sub/deep/f")" "file restored into a real directory"
+[[ -d "${r41_out_dir}/deep" ]] || fail "--force must leave the symlink target alone"
+assert_file_missing "${r41_out_dir}/deep/f" "--force must not write through the symlink"
+rpass "on-disk directory symlinks refused, or replaced with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 42: Quadlet drop-ins roundtrip, and existing ones are protected
+# -----------------------------------------------------------------------------
+r42_home="${TEST_ROOT}/r42-home"
+r42_q="${r42_home}/.config/containers/systemd"
+mkdir -p "$r42_home"
+create_restore_mocks "${r42_home}-bin" "${r42_home}-state"
+r42_restore() {
+  HOME="$r42_home" PATH="${r42_home}-bin:${PATH}" MOCK_STATE_DIR="${r42_home}-state" "$RESTORE_SCRIPT" "$@" "$t12_bundle" "$r1_key" 2>&1
+}
+r42_out="$(r42_restore)" || fail "drop-in restore failed: ${r42_out}"
+diff -r "${t12_extract}/files/quadlets" "$r42_q" || fail "restored Quadlets differ from the archive"
+assert_eq "640" "$(stat -c '%a' "${r42_q}/web-app.container.d/10 same.conf")" "drop-in mode preserved"
+assert_eq "644" "$(stat -c '%a' "${r42_q}/web-app.container.d/30-mask.conf")" "masked drop-in mode"
+
+# Only a drop-in exists on disk
+rm -rf -- "${r42_home:?}/.config" "${r42_home:?}/.local"
+mkdir -p "${r42_q}/web-app.container.d"
+printf 'mine\n' > "${r42_q}/web-app.container.d/10 same.conf"
+printf 'extra\n' > "${r42_q}/web-app.container.d/99-extra.conf"
+if r42_out="$(r42_restore)"; then fail "expected existing drop-in to be refused without --force"; fi
+assert_contains "$r42_out" "Refusing to overwrite existing Quadlet without --force: ${r42_q}/web-app.container.d/10 same.conf" "existing drop-in refused"
+assert_file_missing "${r42_q}/web-app.container" "refusal must not write Quadlets"
+r42_out="$(r42_restore --force)" || fail "forced drop-in restore failed: ${r42_out}"
+assert_eq "# web-app.container.d" "$(cat "${r42_q}/web-app.container.d/10 same.conf")" "--force replaces the drop-in"
+assert_eq "extra" "$(cat "${r42_q}/web-app.container.d/99-extra.conf")" "drop-ins not in the archive are kept"
+
+# A symlinked drop-in directory is never written through
+rm -rf -- "${r42_home:?}/.config" "${r42_home:?}/.local"
+mkdir -p "$r42_q" "${TEST_ROOT}/r42-outside"
+ln -s "${TEST_ROOT}/r42-outside" "${r42_q}/web-app.container.d"
+if r42_out="$(r42_restore)"; then fail "expected symlinked drop-in directory to be refused"; fi
+assert_contains "$r42_out" "through symlink without --force: ${r42_q}/web-app.container.d" "symlinked drop-in directory refused"
+r42_out="$(r42_restore --force)" || fail "forced restore over symlinked drop-ins failed: ${r42_out}"
+[[ ! -L "${r42_q}/web-app.container.d" ]] || fail "--force must replace the drop-in directory symlink"
+assert_file_exists "${r42_q}/web-app.container.d/10 same.conf"
+assert_eq "" "$(ls -A "${TEST_ROOT}/r42-outside")" "--force must not write through the symlink"
+rpass "Quadlet drop-ins roundtrip; existing ones refused, or replaced with --force"
+
+# -----------------------------------------------------------------------------
+# Restore Test 43: a rerun after step 7 failed only repeats step 7
+# -----------------------------------------------------------------------------
+r43_dir="${TEST_ROOT}/r43-extract"
+r43_vol="${TEST_ROOT}/r43-vol"
+mkdir -p "$r43_dir"
+tar -xf "$t5_bundle" -C "$r43_dir"
+printf '[Container]\nVolume=dbdata.volume:/var/lib/postgresql/data\n' > "${r43_dir}/files/quadlets/db.container"
+printf '[Volume]\nVolumeName=pg\n' > "${r43_dir}/files/quadlets/dbdata.volume"
+rebuild_checksums "$r43_dir"
+tar -cf "${r43_dir}.tar.age" -C "$r43_dir" .
+r43_marker="${TEST_ROOT}/r43-home/.cache/stack/stack-restore.resume"
+
+# r43_run <expected exit code> [restore args]: one run with fresh mock logs
+r43_run() {
+  local expect="$1" rc=0
+  shift
+  rm -rf -- "${r43_dir}-state"
+  create_restore_mocks "${r43_dir}-bin" "${r43_dir}-state"
+  mkdir -p "${TEST_ROOT}/r43-home"
+  r43_out="$(HOME="${TEST_ROOT}/r43-home" PATH="${r43_dir}-bin:${PATH}" MOCK_STATE_DIR="${r43_dir}-state" \
+    MOCK_EXISTING_VOLUME=pg MOCK_VOLUME_DIR="$r43_vol" "$RESTORE_SCRIPT" "$@" "${R43_ARCHIVE:-${r43_dir}.tar.age}" "$r1_key" 2>&1)" || rc=$?
+  assert_eq "$expect" "$rc" "restore exit code: ${r43_out}"
+}
+# r43_fail_late: a new home whose restore stopped at step 7, with its data loaded
+r43_fail_late() {
+  rm -rf -- "${TEST_ROOT}/r43-home" "$r43_vol"
+  mkdir -p "$r43_vol"
+  MOCK_FAIL_UNIT=caddy.service r43_run 1
+  assert_contains "$r43_out" "run the same command again without --force" "late failure says how to finish"
+  assert_not_contains_file "${r43_dir}-state/systemctl.log" "stack-backup.timer" "timer stays off after a late failure"
+  assert_eq "600" "$(stat -c '%a' "$r43_marker")" "resume file mode"
+  touch "${r43_vol}/PG_VERSION"
+}
+
+r43_fail_late
+r43_quadlet="${TEST_ROOT}/r43-home/.config/containers/systemd/caddy.container"
+printf '# fixed by hand\n' > "$r43_quadlet"
+MOCK_FAIL_UNIT=caddy.service r43_run 1 # still broken: can be repeated
+r43_run 0
+assert_contains "$r43_out" "steps 3 to 6 are skipped" "rerun says what it skips"
+assert_eq "# fixed by hand" "$(cat "$r43_quadlet")" "rerun keeps files fixed by hand"
+assert_file_missing "${r43_dir}-state/imported_volumes.log" "rerun must not import volumes"
+assert_file_missing "${r43_dir}-state/exec_calls.log" "rerun must not load dumps"
+r43_log="$(cat "${r43_dir}-state/systemctl.log")"
+assert_contains "$r43_log" "[start] [db.service]" "rerun starts the database if stopped"
+assert_not_contains "$r43_log" "[restart] [db.service]" "rerun must not restart the database"
+assert_contains "$r43_log" "caddy.service]" "rerun starts the remaining services"
+assert_contains "$r43_log" "[enable] [--now] [stack-backup.timer]" "rerun enables the backup timer"
+assert_file_missing "$r43_marker" "finished restore forgets the late failure"
+r43_run 1
+assert_contains "$r43_out" "Refusing to overwrite" "a finished restore is not repeated"
+
+# Failed checks can be repeated the same way
+rm -rf -- "${TEST_ROOT}/r43-home" "$r43_vol"
+mkdir -p "$r43_vol"
+MOCK_UNHEALTHY_CONTAINER=caddy r43_run 1
+touch "${r43_vol}/PG_VERSION"
+r43_run 0
+assert_contains "$r43_out" "steps 3 to 6 are skipped" "rerun after failed checks"
+
+# --force never resumes, and says how to
+r43_fail_late
+r43_run 1 --force
+assert_contains "$r43_out" "already has data in volume 'pg'" "--force still protects the data"
+assert_contains "$r43_out" "run this again without --force" "--force refusal mentions the rerun"
+assert_file_exists "$r43_marker" "a refusal changes nothing"
+
+# Anything else than the same backup with its restored data starts over
+r43_not_resumed() {
+  r43_run 1
+  assert_contains "$r43_out" "Refusing to overwrite" "$1"
+  assert_file_missing "${r43_dir}-state/systemctl.log" "$1: no services touched"
+}
+rm -- "${r43_vol}/PG_VERSION"
+r43_not_resumed "database removed"
+touch "${r43_vol}/PG_VERSION"
+MOCK_VOLUME_CREATED=2 r43_not_resumed "volume recreated"
+printf 'other\n' > "${r43_dir}/files/quadlets/other.container"
+rebuild_checksums "$r43_dir"
+tar -cf "${r43_dir}-other.tar.age" -C "$r43_dir" .
+R43_ARCHIVE="${r43_dir}-other.tar.age" r43_not_resumed "different backup"
+rm -- "${r43_vol}/PG_VERSION"
+MOCK_FAIL_UNIT=db.service r43_run 1 --force
+assert_file_missing "$r43_marker" "a new restore that fails earlier cannot be resumed"
+rpass "a rerun after a late failure only repeats step 7, for the same backup and data"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

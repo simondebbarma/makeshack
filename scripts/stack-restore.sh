@@ -62,6 +62,7 @@ RCLONE_CONF_ARG="${3:-}"
 RUN_STARTED=$SECONDS
 LOG_DIR="${HOME}/.cache/stack"
 LOG_FILE="${LOG_DIR}/stack-restore.log"
+RESUME_FILE="${LOG_DIR}/stack-restore.resume"
 
 USE_FANCY=false
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
@@ -118,6 +119,17 @@ init_log() {
 STEP_ACTIVE=false
 STEP_LABEL=""
 WORK=""
+declare -a PENDING_WARNINGS=()
+
+# Steps log their output, so they queue warnings here. They are shown as soon
+# as the step ends, or right after its error if it fails.
+print_pending_warnings() {
+  local w
+  for w in "${PENDING_WARNINGS[@]}"; do
+    print_warn "$w"
+  done
+  PENDING_WARNINGS=()
+}
 
 on_exit() {
   local rc=$?
@@ -130,6 +142,9 @@ on_exit() {
     printf -- '--- last 25 lines of %s ---\n' "$LOG_FILE" >&2
     tail -n 25 "$LOG_FILE" >&2 || true
     printf 'Full log: %s\n' "$LOG_FILE" >&2
+  fi
+  if (( rc != 0 )); then
+    print_pending_warnings
   fi
   if [[ -n "$WORK" ]]; then
     rm -rf "$WORK"
@@ -144,7 +159,8 @@ run_step() {
   if [[ "$VERBOSE" == true ]]; then
     printf '==> %s\n' "$label"
     "$@"
-    return $?
+    print_pending_warnings
+    return 0
   fi
 
   printf '\n--- %s ---\n' "$label" >> "$LOG_FILE"
@@ -169,6 +185,7 @@ run_step() {
     else
       printf '%s... done (%s)\n' "$label" "$dur"
     fi
+    print_pending_warnings
   else
     if [[ "$USE_FANCY" == true ]]; then
       printf '\r\033[K'
@@ -329,16 +346,32 @@ validate_regular_file() {
   fi
 }
 
-# Pre-validate a tar archive (.tar or .tar.gz) before extraction
+normalize_entry_name() {
+  local p="/$1/"
+  while [[ "$p" == *"/./"* ]]; do p="${p//\/.\//\/}"; done
+  while [[ "$p" == *"//"* ]]; do p="${p//\/\//\/}"; done
+  p="${p#/}"
+  NORMALIZED_ENTRY="${p%/}"
+}
+
+# Pre-validate a tar archive (.tar or .tar.gz) before extraction.
+#
+# With links=any, symlinks may point anywhere, because backed-up directories
+# legitimately contain absolute and '../' links. That is safe only because no
+# entry may be extracted *through* a symlink from the same archive (checked
+# below), so a link can never redirect a write outside the destination.
 validate_tar_archive() {
   local archive="$1"
   local mode="$2"
   local label="$3"
+  local links="${4:-strict}"
   local list_flag="-tf"
   local verb_flag="-tvf"
   local list_tmp="${WORK}/tar-list.tmp"
   local verb_tmp="${WORK}/tar-verb.tmp"
-  local entry line ftype target rest
+  local entry line ftype target rest ancestor i=0
+  local -a entries=()
+  local -A symlinks=() dirs=()
 
   if [[ "$mode" == "gzip" ]]; then
     list_flag="-tzf"
@@ -355,15 +388,35 @@ validate_tar_archive() {
     if has_dotdot_segment "$entry"; then
       die "Unsafe '..' path component in ${label}: ${entry}"
     fi
+    normalize_entry_name "$entry"
+    entries+=("$NORMALIZED_ENTRY")
   done < "$list_tmp"
 
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     ftype="${line:0:1}"
+    # Both listings print one line per entry in the same order.
+    if (( i >= ${#entries[@]} )); then
+      die "Inconsistent tar listings for ${label}"
+    fi
+    entry="${entries[$i]}"
+    i=$((i + 1))
     case "$ftype" in
-      -|d)
+      -)
+        ;;
+      d)
+        if [[ -n "$entry" ]]; then
+          dirs["$entry"]=1
+        fi
         ;;
       l)
+        if [[ -z "$entry" ]]; then
+          die "Unsafe symlink at archive root in ${label}: ${line}"
+        fi
+        symlinks["$entry"]=1
+        if [[ "$links" == "any" ]]; then
+          continue
+        fi
         if [[ "$line" != *" -> "* ]]; then
           die "Malformed symlink entry in ${label}: ${line}"
         fi
@@ -398,7 +451,50 @@ validate_tar_archive() {
     esac
   done < "$verb_tmp"
 
+  if (( i != ${#entries[@]} )); then
+    die "Inconsistent tar listings for ${label}"
+  fi
+  for entry in "${entries[@]}"; do
+    ancestor="$entry"
+    while [[ "$ancestor" == */* ]]; do
+      ancestor="${ancestor%/*}"
+      if [[ -n "${symlinks[$ancestor]+x}" ]]; then
+        die "Unsafe entry below symlink '${ancestor}' in ${label}: ${entry}"
+      fi
+      dirs["$ancestor"]=1
+    done
+  done
+  ARCHIVE_DIRS=("${!dirs[@]}")
+
   rm -f -- "$list_tmp" "$verb_tmp"
+}
+
+# Find symlinks on disk where the archive (ARCHIVE_DIRS) has a real directory.
+# Extraction must not write through them: refuse, or with --force queue them
+# for removal, the same as for the destination directory itself.
+check_stale_dir_links() {
+  local dest="$1"
+  local rel="$2"
+  local d prefix rest
+
+  if [[ -L "$dest" ]]; then
+    return 0 # replaced as a whole with --force, refused earlier without it
+  fi
+  for d in "${ARCHIVE_DIRS[@]}"; do
+    prefix="$dest"
+    rest="${d}/"
+    while [[ -n "$rest" ]]; do
+      prefix="${prefix%/}/${rest%%/*}"
+      rest="${rest#*/}"
+      if [[ -L "$prefix" ]]; then
+        if [[ "$FORCE" != true ]]; then
+          die "Refusing to extract directory through symlink without --force: ${prefix} (from ${rel})"
+        fi
+        STALE_DIR_LINKS+=("$prefix")
+        break # anything deeper is outside the destination
+      fi
+    done
+  done
 }
 
 check_dir_writability() {
@@ -518,6 +614,7 @@ declare -A EXCLUDED_VOLS=()
 
 declare -a STACK_FILES=()
 declare -a UNITS=()
+declare -a QUADLET_FILES=() # relative to files/quadlets: units and <dir>.d/*.conf drop-ins
 
 declare -A IMG_LOCAL_SVC_SEEN=()
 declare -A IMG_LOCAL_KEY_SEEN=()
@@ -565,7 +662,21 @@ declare -a PATH_DESTS=()
 RCLONE_CONF=""
 BACKUP_BUCKET=""
 declare -A STARTED_SERVICES=()
-declare -a NONE_IMAGE_WARNINGS=()
+declare -a ARCHIVE_DIRS=()
+declare -a STALE_DIR_LINKS=()
+declare -A RAW_PG_VOLS=()
+
+# Set by load_unit_settings / split_quoted / collect_unit_*
+declare -a WORDS=()
+declare -a PGDATAS=()
+declare -a UNIT_VOLUMES=()
+declare -a UNIT_MOUNTS=()
+declare -a UNIT_ENVS=()
+declare -a UNIT_ENV_FILES=()
+declare -a UNIT_ARGS=()
+UNIT_VOLUME_NAME=""
+declare -a MOUNT_SRCS=()
+declare -a MOUNT_DESTS=()
 
 validate_format_txt() {
   local format_file="$1"
@@ -1034,18 +1145,15 @@ check_no_overwrites() {
     return 0
   fi
 
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" ]] || continue
-      base="$(basename -- "$f")"
-      target="${HOME}/.config/containers/systemd/${base}"
-      if [[ -e "$target" || -L "$target" ]]; then
-        die "Refusing to overwrite existing Quadlet without --force: ${target}"
-      fi
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    target="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* && -L "${target%/*}" ]]; then
+      die "Refusing to write Quadlet drop-ins through symlink without --force: ${target%/*}"
+    fi
+    if [[ -e "$target" || -L "$target" ]]; then
+      die "Refusing to overwrite existing Quadlet without --force: ${target}"
+    fi
+  done
 
   if [[ -d "${EXTRACT}/files/stack" ]]; then
     shopt -s nullglob
@@ -1140,6 +1248,460 @@ step_decrypt_validate_outer() {
   validate_regular_file "${EXTRACT}/files/stack/backup.spec" "files/stack/backup.spec"
 }
 
+# Split a systemd-style value into words, honouring quotes and backslashes.
+split_quoted() {
+  local s="$1" c quote="" word="" have=false i
+  WORDS=()
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    if [[ "$c" == \\ && "$quote" != "'" ]] && (( i + 1 < ${#s} )); then
+      i=$((i + 1))
+      word+="${s:i:1}"
+      have=true
+    elif [[ -n "$quote" ]]; then
+      if [[ "$c" == "$quote" ]]; then quote=""; else word+="$c"; fi
+    elif [[ "$c" == '"' || "$c" == "'" ]]; then
+      quote="$c"
+      have=true
+    elif [[ "$c" == [[:space:]] ]]; then
+      if [[ "$have" == true ]]; then WORDS+=("$word"); fi
+      word=""
+      have=false
+    else
+      word+="$c"
+      have=true
+    fi
+  done
+  if [[ "$have" == true ]]; then WORDS+=("$word"); fi
+}
+
+# Print the drop-in directories Quadlet reads for a unit, highest precedence
+# first: app-web.container uses app-web.container.d, app-.container.d, container.d.
+unit_dropin_dirs() {
+  local stem="${1%.*}" type="${1##*.}"
+  printf '%s.%s.d\n' "$stem" "$type"
+  while [[ "$stem" == *-* ]]; do
+    stem="${stem%-*}"
+    printf '%s-.%s.d\n' "$stem" "$type"
+  done
+  printf '%s.d\n' "$type"
+}
+
+# Read the settings that decide where a unit keeps its data into the UNIT_*
+# globals: the archived Quadlet (or the one on disk if the archive lacks it),
+# then the drop-ins Quadlet will merge after the restore, archived or on disk.
+# Returns 1 when the unit exists in neither place.
+load_unit_settings() {
+  local unit="$1"
+  local section="$2"
+  local quadlet_dir="${HOME}/.config/containers/systemd"
+  local file base root dir raw joined current key val dropin
+  local -a files=() dropins=() sources=()
+  local -A seen=()
+
+  UNIT_VOLUMES=()
+  UNIT_MOUNTS=()
+  UNIT_ENVS=()
+  UNIT_ENV_FILES=()
+  UNIT_ARGS=()
+  UNIT_VOLUME_NAME=""
+
+  if [[ -f "${EXTRACT}/files/quadlets/${unit}" ]]; then
+    files+=("${EXTRACT}/files/quadlets/${unit}")
+  elif [[ -f "${quadlet_dir}/${unit}" ]]; then
+    files+=("${quadlet_dir}/${unit}")
+  else
+    return 1
+  fi
+
+  # Of several drop-ins with the same name, Quadlet only reads the first
+  for root in "$quadlet_dir" "/etc/containers/systemd/users/${UID}" /etc/containers/systemd/users; do
+    while IFS= read -r dir; do
+      sources=()
+      if [[ "$root" == "$quadlet_dir" ]]; then
+        sources+=("${EXTRACT}/files/quadlets/${dir}/"*.conf)
+      fi
+      # A symlinked directory is replaced when the archive has its own
+      if [[ ! -L "${root}/${dir}" || ! -d "${EXTRACT}/files/quadlets/${dir}" || "$root" != "$quadlet_dir" ]]; then
+        sources+=("${root}/${dir}/"*.conf)
+      fi
+      for dropin in "${sources[@]}"; do
+        base="${dropin##*/}"
+        if [[ -e "$dropin" && ! -d "$dropin" && -z "${seen[$base]+x}" ]]; then
+          seen["$base"]=1
+          dropins+=("${base}"$'\t'"$dropin")
+        fi
+      done
+    done < <(unit_dropin_dirs "$unit")
+  done
+  if (( ${#dropins[@]} > 0 )); then
+    while IFS=$'\t' read -r base file; do
+      files+=("$file")
+    done < <(printf '%s\n' "${dropins[@]}" | LC_ALL=C sort -s -t $'\t' -k1,1)
+  fi
+
+  for file in "${files[@]}"; do
+    current=""
+    joined=""
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+      raw="${raw#"${raw%%[![:space:]]*}"}"
+      raw="${raw%"${raw##*[![:space:]]}"}"
+      if [[ "$raw" == \#* || "$raw" == \;* ]]; then
+        continue
+      fi
+      # Unlike systemd, Quadlet also continues the line after a double backslash
+      if [[ "$raw" == *\\ ]]; then
+        joined+="${raw%\\} "
+        continue
+      fi
+      raw="${joined}${raw}"
+      joined=""
+      if [[ "$raw" == \[*\] ]]; then
+        current="${raw:1:${#raw}-2}"
+        continue
+      fi
+      [[ "$current" == "$section" && "$raw" == *=* ]] || continue
+      key="${raw%%=*}"
+      key="${key%"${key##*[![:space:]]}"}"
+      val="${raw#*=}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      # An empty value resets a list, as in systemd
+      case "$key" in
+        Volume)          if [[ -n "$val" ]]; then UNIT_VOLUMES+=("$val"); else UNIT_VOLUMES=(); fi ;;
+        Mount)           if [[ -n "$val" ]]; then UNIT_MOUNTS+=("$val"); else UNIT_MOUNTS=(); fi ;;
+        Environment)     if [[ -n "$val" ]]; then UNIT_ENVS+=("$val"); else UNIT_ENVS=(); fi ;;
+        EnvironmentFile) if [[ -n "$val" ]]; then UNIT_ENV_FILES+=("$val"); else UNIT_ENV_FILES=(); fi ;;
+        PodmanArgs)      if [[ -n "$val" ]]; then UNIT_ARGS+=("$val"); else UNIT_ARGS=(); fi ;;
+        VolumeName)      UNIT_VOLUME_NAME="$val" ;;
+      esac
+    done < "$file"
+  done
+}
+
+# Print an env file as the unit will see it after the restore: the archived
+# copy if there is one, otherwise the file on disk.
+read_env_file() {
+  local file="$1"
+  local i src dest member
+
+  for i in "${!PATH_DESTS[@]}"; do
+    src="${EXTRACT}/${PATH_RELS[$i]}"
+    dest="${PATH_DESTS[$i]%/}"
+    if [[ "${PATH_KINDS[$i]}" == file && "$file" == "$dest" ]]; then
+      member="${file##*/}"
+    elif [[ "${PATH_KINDS[$i]}" == dir && "$file" == "$dest"/* ]]; then
+      member="${file#"$dest"/}"
+    else
+      continue
+    fi
+    if [[ "${PATH_RELS[$i]}" == files/env/* ]]; then
+      cat -- "$src"
+      return 0
+    elif tar -xOzf "$src" -- "./${member}" 2>/dev/null || tar -xOzf "$src" -- "$member" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [[ -f "$file" ]]; then cat -- "$file"; fi
+}
+
+# Collect the PGDATA values the loaded unit may use into PGDATAS; an empty one
+# means the image decides. As in podman, explicit variables win over env files.
+collect_unit_pgdata() {
+  local val word next j file line
+  local export_re='^export[[:space:]]+PGDATA='
+  local -a explicit=() files=()
+
+  for val in "${UNIT_ENV_FILES[@]}"; do
+    split_quoted "${val//%%/%}"
+    for word in "${WORDS[@]}"; do files+=("${word#-}"); done
+  done
+  for val in "${UNIT_ENVS[@]}"; do
+    split_quoted "${val//%%/%}"
+    for word in "${WORDS[@]}"; do
+      if [[ "$word" == PGDATA=* ]]; then explicit=("${word#PGDATA=}"); fi
+    done
+  done
+  for val in "${UNIT_ARGS[@]}"; do
+    split_quoted "${val//%%/%}"
+    for j in "${!WORDS[@]}"; do
+      word="${WORDS[$j]}"
+      next="${WORDS[$((j + 1))]:-}"
+      case "$word" in
+        -e|--env) if [[ "$next" == PGDATA=* ]]; then explicit=("${next#PGDATA=}"); fi ;;
+        --env=PGDATA=*) explicit=("${word#--env=PGDATA=}") ;;
+        -ePGDATA=*) explicit=("${word#-ePGDATA=}") ;;
+        --env-file) files+=("$next") ;;
+        --env-file=*) files+=("${word#--env-file=}") ;;
+      esac
+    done
+  done
+
+  PGDATAS=("")
+  if (( ${#explicit[@]} > 0 )); then
+    PGDATAS=("${explicit[0]}")
+    return 0
+  fi
+  for file in "${files[@]}"; do
+    file="${file/#%h\//"${HOME}/"}"
+    if [[ "$file" != /* ]]; then
+      file="${HOME}/.config/containers/systemd/${file#./}"
+    fi
+    # Podman takes quotes, comments and 'export' in env files literally. Where
+    # a shell would read the line differently, keep both values to check.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      if [[ "$line" == PGDATA=* ]]; then
+        PGDATAS=("${line#PGDATA=}")
+      elif [[ ! "$line" =~ $export_re ]]; then
+        continue
+      fi
+      split_quoted "${line#*PGDATA=}"
+      if [[ "${WORDS[0]:-}" != "${PGDATAS[0]}" ]]; then
+        PGDATAS=("${PGDATAS[0]}" "${WORDS[0]:-}")
+      fi
+    done < <(read_env_file "$file")
+  done
+}
+
+# Collect the loaded unit's mounts into MOUNT_SRCS / MOUNT_DESTS, from
+# Volume=, Mount= and the equivalent PodmanArgs= flags.
+collect_unit_mounts() {
+  local val word next j field src dest rest
+  local -a specs=() mounts=() fields=()
+
+  MOUNT_SRCS=()
+  MOUNT_DESTS=()
+  specs=("${UNIT_VOLUMES[@]//%%/%}")
+  mounts=("${UNIT_MOUNTS[@]//%%/%}")
+  for val in "${UNIT_ARGS[@]}"; do
+    split_quoted "${val//%%/%}"
+    for j in "${!WORDS[@]}"; do
+      word="${WORDS[$j]}"
+      next="${WORDS[$((j + 1))]:-}"
+      case "$word" in
+        -v|--volume) specs+=("$next") ;;
+        --volume=*)  specs+=("${word#--volume=}") ;;
+        -v?*)        specs+=("${word#-v}") ;;
+        --mount)     mounts+=("$next") ;;
+        --mount=*)   mounts+=("${word#--mount=}") ;;
+      esac
+    done
+  done
+
+  for val in "${specs[@]}"; do
+    [[ "$val" == *:* ]] || continue # anonymous volume: always starts empty
+    rest="${val#*:}"
+    MOUNT_SRCS+=("${val%%:*}")
+    MOUNT_DESTS+=("${rest%%:*}")
+  done
+  for val in "${mounts[@]}"; do
+    src=""
+    dest=""
+    IFS=, read -r -a fields <<< "$val"
+    for field in "${fields[@]}"; do
+      case "$field" in
+        source=*|src=*) src="${field#*=}" ;;
+        destination=*|dst=*|target=*) dest="${field#*=}" ;;
+      esac
+    done
+    if [[ -n "$src" && -n "$dest" ]]; then
+      MOUNT_SRCS+=("$src")
+      MOUNT_DESTS+=("$dest")
+    fi
+  done
+}
+
+die_missing_db_unit() {
+  die "Postgres database '$1' needs the Quadlet '$2', which is neither in this archive nor in ~/.config/containers/systemd. Nothing was changed. Recreate it there${3:-}, then run this restore again"
+}
+
+# Refuse if a Postgres mount already holds data. $4 is the data directory
+# inside the mount, or '?' when it depends on the image version.
+check_postgres_mount() {
+  local db_id="$1"
+  local svc_key="$2"
+  local src="$3"
+  local subdir="$4"
+  local name dir where hint state vol_key rc=0
+
+  if [[ "$src" == ./* ]]; then
+    src="${HOME}/.config/containers/systemd/${src#./}"
+  fi
+  if [[ "$src" == /* || "$src" == %h/* ]]; then
+    dir="$(resolve_path_spec "$src" "Postgres mount for '${db_id}'")" || exit $?
+    [[ -d "$dir" ]] || return 0
+    where="directory '${dir}'"
+    hint="move its contents away"
+  elif [[ "$src" == *%* ]]; then
+    PENDING_WARNINGS+=("Could not check whether Postgres database '${db_id}' already has data: unsupported mount source '${src}'")
+    return 0
+  else
+    name="$src"
+    if [[ "$src" == *.volume ]]; then
+      load_unit_settings "$src" Volume \
+        || die_missing_db_unit "$db_id" "$src" ", with its original VolumeName="
+      name="${UNIT_VOLUME_NAME:-systemd-${src%.volume}}"
+    fi
+    # The runner only knows the default data paths, so for others the archive
+    # holds a raw copy of the live files too. The dump would clash with it.
+    for vol_key in "${VOL_KEYS[@]}"; do
+      if [[ "${VOL_NAMES[$vol_key]}" == "$name" && -z "${RAW_PG_VOLS[$vol_key]+x}" ]] \
+        && tar -tzf "${EXTRACT}/volumes/${vol_key}.tar.gz" 2>/dev/null | grep -E '(^|/)PG_VERSION$' >/dev/null; then
+        RAW_PG_VOLS["$vol_key"]="$db_id"
+        PENDING_WARNINGS+=("Volume '${name}' holds the raw files of Postgres database '${db_id}'; restoring the dump instead of the volume. Any other files in it stay in the archive (volumes/${vol_key}.tar.gz)")
+      fi
+    done
+    podman volume exists "$name" || rc=$?
+    if (( rc == 1 )); then
+      return 0
+    elif (( rc != 0 )); then
+      die "Could not check for existing Postgres volume '${name}' (podman exit ${rc})"
+    fi
+    dir="$(podman volume inspect --format '{{.Mountpoint}}' "$name")" \
+      || die "Could not inspect Postgres volume '${name}'"
+    where="volume '${name}'"
+    hint="run: podman volume rm ${name}"
+  fi
+
+  # Data files belong to a mapped container user, so look in its namespace.
+  # PG_VERSION marks a database; initdb refuses any other non-empty directory.
+  # shellcheck disable=SC2016
+  state="$(podman unshare sh -c '
+    if [ "$2" = "?" ]; then
+      found=$(find "$1" -maxdepth 3 -name PG_VERSION -print) || exit 1
+      [ -z "$found" ] || echo data
+      exit 0
+    fi
+    dir=$1${2:+/$2}
+    [ -d "$dir" ] || exit 0
+    if [ -e "$dir/PG_VERSION" ]; then echo data; exit 0; fi
+    found=$(ls -A "$dir") || exit 1
+    [ -z "$found" ] || echo other
+  ' _ "$dir" "$subdir")" || die "Could not look inside Postgres ${where}"
+
+  case "$state" in
+    data)
+      PG_WITH_DATA["$db_id"]=1
+      [[ "$RESUMING" != true ]] || return 0
+      if [[ "$FORCE" == true ]] && resume_file_matches; then
+        hint+=". Or, to finish the earlier restore of this backup and keep that data, run this again without --force"
+      fi
+      die "Postgres database '${db_id}' already has data in ${where}, and its dump can only be restored into an empty database (even with --force). Nothing was changed. Back up that data if you need it, stop ${svc_key}.service, then ${hint}"
+      ;;
+    other)
+      die "Postgres database '${db_id}' cannot be created in ${where}: its data directory is not empty (for example lost+found on a mount point), and Postgres refuses that. Nothing was changed. Empty the directory, or point PGDATA at a subdirectory"
+      ;;
+  esac
+}
+
+# Logical dumps only load into an empty database. Refuse up front when a
+# Postgres service would start on existing data, instead of failing in step 6
+# after files and volumes were already replaced. Applies with --force too.
+# A PGDATA built into a custom image is not visible here.
+check_postgres_targets_empty() {
+  local i m db_id svc_key unit dest pgdata subdir
+  local -a srcs=() dests=()
+
+  for i in "${!DB_PG_IDS[@]}"; do
+    db_id="${DB_PG_IDS[$i]}"
+    svc_key="${CONTAINER_TO_SVC[${DB_PG_CONTAINERS[$i]}]}"
+    unit="${svc_key}.container"
+    load_unit_settings "$unit" Container || die_missing_db_unit "$db_id" "$unit"
+    collect_unit_pgdata
+    collect_unit_mounts
+    srcs=("${MOUNT_SRCS[@]}")
+    dests=("${MOUNT_DESTS[@]}")
+
+    for pgdata in "${PGDATAS[@]}"; do
+      pgdata="${pgdata%/}"
+      for m in "${!srcs[@]}"; do
+        dest="${dests[$m]%/}"
+        if [[ -n "$pgdata" ]]; then
+          if [[ "$pgdata" == "$dest" ]]; then
+            subdir=""
+          elif [[ "$pgdata" == "$dest"/* ]]; then
+            subdir="${pgdata#"$dest"/}"
+          else
+            continue
+          fi
+        elif [[ "$dest" == /var/lib/postgresql/data ]]; then
+          subdir=""
+        elif [[ "$dest" == /var/lib/postgresql ]]; then
+          subdir="?"
+        else
+          continue
+        fi
+        check_postgres_mount "$db_id" "$svc_key" "${srcs[$m]}" "$subdir"
+      done
+    done
+  done
+}
+
+# -----------------------------------------------------------------------------
+# Finishing an earlier restore of the same backup
+#
+# Once every volume and database is restored, only starting the remaining
+# services is left. If that fails (say, a port is not allowed), a rerun must
+# not load the data again, so record what was restored and pick up from there.
+# -----------------------------------------------------------------------------
+RESUMING=false
+declare -A PG_WITH_DATA=()
+
+# Identifies the backup and the volumes and containers its data went into. A
+# removed or recreated one no longer matches, so the restore starts over.
+print_resume_state() {
+  local sum vol_key i container id
+  sum="$(sha256sum < "$ARCHIVE")" || return 1
+  printf 'archive\t%s\n' "${sum%% *}"
+  for vol_key in "${VOL_KEYS[@]}"; do
+    [[ -z "${RAW_PG_VOLS[$vol_key]+x}" ]] || continue
+    id="$(podman volume inspect --format '{{.CreatedAt}}' "${VOL_NAMES[$vol_key]}" 2>/dev/null)" || return 1
+    printf 'volume\t%s\t%s\n' "${VOL_NAMES[$vol_key]}" "$id"
+  done
+  # Command databases may live inside the container itself. Postgres data is
+  # looked up in its volume or directory instead.
+  for i in "${!DB_CMD_IDS[@]}"; do
+    container="${DB_CMD_CONTAINERS[$i]}"
+    id="$(podman inspect --format '{{.Id}}' "$container" 2>/dev/null)" || return 1
+    printf 'container\t%s\t%s\n' "$container" "$id"
+  done
+}
+
+resume_file_matches() {
+  local state
+  [[ -f "$RESUME_FILE" && ! -L "$RESUME_FILE" ]] || return 1
+  state="$(print_resume_state)" || return 1
+  [[ "$state" == "$(cat -- "$RESUME_FILE")" ]]
+}
+
+write_resume_file() {
+  local state
+  state="$(print_resume_state)" || return 1
+  mkdir -p "$LOG_DIR" || return 1
+  rm -f -- "$RESUME_FILE" || return 1
+  printf '%s\n' "$state" > "$RESUME_FILE"
+}
+
+# --force asks for everything to be replaced, so it never resumes.
+check_resume() {
+  local db_id
+  local -a warnings=("${PENDING_WARNINGS[@]}")
+
+  [[ "$FORCE" != true ]] || return 0
+  [[ -f "$RESUME_FILE" ]] || return 0
+  RESUMING=true
+  check_postgres_targets_empty # with RESUMING, only notes which have data
+  for db_id in "${DB_PG_IDS[@]}"; do
+    [[ -n "${PG_WITH_DATA[$db_id]+x}" ]] || RESUMING=false
+  done
+  resume_file_matches || RESUMING=false
+  if [[ "$RESUMING" != true ]]; then
+    RAW_PG_VOLS=()
+  fi
+  PENDING_WARNINGS=("${warnings[@]}")
+}
+
 # -----------------------------------------------------------------------------
 # Step 2: Verify checksums & validate spec/metadata
 # -----------------------------------------------------------------------------
@@ -1147,7 +1709,7 @@ step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
   local find_list="${WORK}/extracted-files.nul"
   local bad_list="${WORK}/extracted-unexpected.nul"
-  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit f
   local -A csum_seen=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
@@ -1243,7 +1805,27 @@ step_verify_checksums_and_spec() {
     fi
   done
 
+  for f in "${EXTRACT}/files/quadlets/"* "${EXTRACT}/files/quadlets/"*.d/*.conf; do
+    if [[ -f "$f" ]]; then
+      QUADLET_FILES+=("${f#"${EXTRACT}/files/quadlets/"}")
+    fi
+  done
+
+  # Archives from older runners may lack a declared Quadlet. Warn rather than
+  # refuse, so the data in them can still be recovered.
+  for unit in "${UNITS[@]}"; do
+    if [[ ! -f "${EXTRACT}/files/quadlets/${unit}" && ! -f "${HOME}/.config/containers/systemd/${unit}" ]]; then
+      PENDING_WARNINGS+=("Quadlet '${unit}' is declared in backup.spec but missing from this archive; services that use it will not start until you recreate it in ~/.config/containers/systemd")
+    fi
+  done
+
+  check_resume
+  if [[ "$RESUMING" == true ]]; then
+    printf 'This backup was already restored up to step 6; only step 7 is left\n'
+    return 0
+  fi
   check_no_overwrites
+  check_postgres_targets_empty
 }
 
 # -----------------------------------------------------------------------------
@@ -1262,7 +1844,7 @@ step_restore_files() {
     src="${EXTRACT}/${rel}"
 
     if [[ "$rel" == files/paths/* ]]; then
-      validate_tar_archive "$src" gzip "$rel"
+      validate_tar_archive "$src" gzip "$rel" any
       if [[ "$kind" == "file" ]]; then
         expected_base="$(basename -- "$dest")"
         entry_count=0
@@ -1290,21 +1872,20 @@ step_restore_files() {
 
     if [[ "$kind" == "dir" ]]; then
       check_dir_writability "$dest" "$rel"
+      check_stale_dir_links "$dest" "$rel"
     else
       check_file_writability "$dest" "$rel"
     fi
   done
 
   # Pre-check target writability for quadlets, stack files, systemd user units, and backup runner
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" && ! -L "$f" ]] || continue
-      base="$(basename -- "$f")"
-      check_file_writability "${HOME}/.config/containers/systemd/${base}" "files/quadlets/${base}"
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    dest="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* && -L "${dest%/*}" ]]; then
+      dest="${dest%/*}" # the link itself is replaced
+    fi
+    check_file_writability "$dest" "files/quadlets/${rel}"
+  done
 
   if [[ -d "${EXTRACT}/files/stack" ]]; then
     shopt -s nullglob
@@ -1340,6 +1921,9 @@ step_restore_files() {
     fi
   done
 
+  # From here on, files and data change
+  rm -f -- "$RESUME_FILE" || return $?
+
   # 2. Create base directories
   mkdir -p \
     "${HOME}/.config/containers/systemd" \
@@ -1349,14 +1933,16 @@ step_restore_files() {
     "${HOME}/.local/share/stack/images" || return $?
 
   # 3. Restore files/quadlets/*
-  if [[ -d "${EXTRACT}/files/quadlets" ]]; then
-    shopt -s nullglob
-    for f in "${EXTRACT}/files/quadlets/"*; do
-      [[ -f "$f" && ! -L "$f" ]] || continue
-      cp --remove-destination -p -- "$f" "${HOME}/.config/containers/systemd/$(basename -- "$f")" || return $?
-    done
-    shopt -u nullglob
-  fi
+  for rel in "${QUADLET_FILES[@]}"; do
+    dest="${HOME}/.config/containers/systemd/${rel}"
+    if [[ "$rel" == */* ]]; then
+      if [[ -L "${dest%/*}" ]]; then
+        rm -f -- "${dest%/*}" || return $?
+      fi
+      mkdir -p -- "${dest%/*}" || return $?
+    fi
+    cp --remove-destination -p -- "${EXTRACT}/files/quadlets/${rel}" "$dest" || return $?
+  done
 
   # 4. Restore files/stack/*
   shopt -s nullglob
@@ -1367,6 +1953,9 @@ step_restore_files() {
   shopt -u nullglob
 
   # 5. Restore files/env/* and files/paths/*
+  if (( ${#STALE_DIR_LINKS[@]} > 0 )); then
+    rm -f -- "${STALE_DIR_LINKS[@]}" || return $?
+  fi
   for i in "${!PATH_RELS[@]}"; do
     rel="${PATH_RELS[$i]}"
     kind="${PATH_KINDS[$i]}"
@@ -1452,6 +2041,24 @@ step_fetch_load_images() {
     sha="${IMG_SHAS[$i]}"
     dest_spec="${IMG_DESTS[$i]}"
 
+    # Digest-pinned service images: pull exactly that digest. Podman refuses to
+    # tag a digest reference, and the Quadlet resolves it without a tag. The
+    # Quadlet wins over the recorded digest: that one is read from the running
+    # container, and may name the same image by its per-platform digest.
+    if [[ "$kind" != "oci" && "$expected_tag" == *@*:* ]]; then
+      if [[ "$kind" == "digest" && "${ref#*@}" != "${expected_tag#*@}" ]]; then
+        printf 'Note: image %s was recorded as %s; using the digest pinned in its Quadlet\n' "$img_id" "$ref"
+      fi
+      ref="${expected_tag%%@*}"
+      if [[ "${ref##*/}" == *:* ]]; then
+        ref="${ref%:*}"
+      fi
+      ref="${ref}@${expected_tag#*@}"
+      printf 'Pulling digest-pinned image %s: %s\n' "$img_id" "$ref"
+      podman pull "$ref" || return $?
+      continue
+    fi
+
     case "$kind" in
       oci)
         image_archive="${WORK}/${img_id}.oci.tar.age"
@@ -1480,7 +2087,7 @@ step_fetch_load_images() {
         ;;
       none)
         printf 'WARN: image %s has no pinned digest or OCI archive; pulling mutable tag %s\n' "$img_id" "$expected_tag"
-        NONE_IMAGE_WARNINGS+=("Image '${img_id}' has no pinned digest or OCI archive; pulled mutable tag ${expected_tag}")
+        PENDING_WARNINGS+=("Image '${img_id}' has no pinned digest or OCI archive; using mutable tag ${expected_tag}")
         podman pull "$expected_tag" || return $?
         ;;
     esac
@@ -1504,6 +2111,10 @@ step_restore_volumes() {
   mapfile -t sorted_keys < <(printf '%s\n' "${VOL_KEYS[@]}" | LC_ALL=C sort)
   for vol_key in "${sorted_keys[@]}"; do
     vol_name="${VOL_NAMES[$vol_key]}"
+    if [[ -n "${RAW_PG_VOLS[$vol_key]+x}" ]]; then
+      printf 'Skipping volume %s: database %s is restored from its dump\n' "$vol_key" "${RAW_PG_VOLS[$vol_key]}"
+      continue
+    fi
     printf 'Restoring volume %s (%s)\n' "$vol_key" "$vol_name"
     systemctl --user restart "${vol_key}-volume.service" || return $?
     gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" | podman volume import "$vol_name" - || return $?
@@ -1535,10 +2146,17 @@ wait_for_container_running() {
   return 1
 }
 
+# Services whose databases are restored in step 6, one <service_key> per line
+print_db_services() {
+  local container
+  for container in "${DB_PG_CONTAINERS[@]}" "${DB_CMD_CONTAINERS[@]}"; do
+    printf '%s\n' "${CONTAINER_TO_SVC[$container]}"
+  done | LC_ALL=C sort -u
+}
+
 step_restore_databases() {
   local i j n db_id container user db_name pw_env timeout svc_key attempts ready
   local -a db_svc_keys=()
-  local -A db_svc_seen=()
   local -a ready_argv=()
   local -a restore_argv=()
 
@@ -1547,28 +2165,12 @@ step_restore_databases() {
     return 0
   fi
 
-  # Collect unique <service_key> units strictly via container_name -> service_key mapping
-  for i in "${!DB_PG_IDS[@]}"; do
-    container="${DB_PG_CONTAINERS[$i]}"
-    svc_key="${CONTAINER_TO_SVC[$container]}"
-    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
-      db_svc_seen["$svc_key"]=1
-      db_svc_keys+=("$svc_key")
-    fi
-  done
-  for i in "${!DB_CMD_IDS[@]}"; do
-    container="${DB_CMD_CONTAINERS[$i]}"
-    svc_key="${CONTAINER_TO_SVC[$container]}"
-    if [[ -z "${db_svc_seen[$svc_key]+x}" ]]; then
-      db_svc_seen["$svc_key"]=1
-      db_svc_keys+=("$svc_key")
-    fi
-  done
-
-  mapfile -t db_svc_keys < <(printf '%s\n' "${db_svc_keys[@]}" | LC_ALL=C sort)
+  mapfile -t db_svc_keys < <(print_db_services)
+  # Restart, so a service that is already running picks up the restored files.
+  # One call, so services that depend on each other restart only once.
+  printf 'Starting database/command services: %s\n' "${db_svc_keys[*]}"
+  systemctl --user restart "${db_svc_keys[@]/%/.service}" || return $?
   for svc_key in "${db_svc_keys[@]}"; do
-    printf 'Starting database/command service %s.service\n' "$svc_key"
-    systemctl --user start "${svc_key}.service" || return $?
     STARTED_SERVICES["$svc_key"]=1
   done
 
@@ -1664,10 +2266,21 @@ step_restore_databases() {
 # -----------------------------------------------------------------------------
 # Step 7: Start remaining services & enable backup timer
 # -----------------------------------------------------------------------------
-step_start_remaining_services() {
+start_remaining_services() {
   local svc_key
+  local -a db_svcs=()
   local -a sorted_svcs=()
   local -a start_units=()
+
+  if [[ "$RESUMING" == true ]] && (( ${#DB_PG_IDS[@]} + ${#DB_CMD_IDS[@]} > 0 )); then
+    # 'start' leaves running databases alone, with the data restored earlier
+    mapfile -t db_svcs < <(print_db_services)
+    printf 'Starting database/command services if stopped: %s\n' "${db_svcs[*]}"
+    systemctl --user start "${db_svcs[@]/%/.service}" || return $?
+    for svc_key in "${db_svcs[@]}"; do
+      STARTED_SERVICES["$svc_key"]=1
+    done
+  fi
 
   if (( ${#SVC_KEYS[@]} > 0 )); then
     mapfile -t sorted_svcs < <(printf '%s\n' "${SVC_KEYS[@]}" | LC_ALL=C sort)
@@ -1686,7 +2299,8 @@ step_start_remaining_services() {
 
   if (( ${#start_units[@]} > 0 )); then
     printf 'Starting remaining services: %s\n' "${start_units[*]}"
-    systemctl --user start "${start_units[@]}" || return $?
+    # As above: 'start' would leave a running container on its old settings
+    systemctl --user restart "${start_units[@]}" || return $?
   else
     printf 'All declared services already started\n'
   fi
@@ -1696,20 +2310,32 @@ step_start_remaining_services() {
   fi
 }
 
+step_start_remaining_services() {
+  local rc=0
+  start_remaining_services || rc=$?
+  if (( rc != 0 )) && [[ -f "$RESUME_FILE" ]]; then
+    printf '\nAll files, volumes and databases were restored, but not every service started and the backup timer may be off.\n'
+    printf 'Fix the cause, then run the same command again without --force. It will only repeat this step.\n'
+  fi
+  return "$rc"
+}
+
 # -----------------------------------------------------------------------------
 # Execute 7-step restore
 # -----------------------------------------------------------------------------
 run_step "[1/7] Decrypting and pre-validating archive" step_decrypt_validate_outer
 run_step "[2/7] Verifying checksums and validating spec/metadata" step_verify_checksums_and_spec
-run_step "[3/7] Pre-checking archives, writability, and restoring files" step_restore_files
-run_step "[4/7] Fetching, verifying, and loading images" step_fetch_load_images
-run_step "[5/7] Restoring named volumes" step_restore_volumes
-run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
+if [[ "$RESUMING" == true ]]; then
+  printf 'Finishing the earlier restore of this backup: its files, images, volumes and databases are already in place, so steps 3 to 6 are skipped.\n'
+else
+  run_step "[3/7] Pre-checking archives, writability, and restoring files" step_restore_files
+  run_step "[4/7] Fetching, verifying, and loading images" step_fetch_load_images
+  run_step "[5/7] Restoring named volumes" step_restore_volumes
+  run_step "[6/7] Starting databases, waiting for readiness, and restoring dumps" step_restore_databases
+  # Without it a rerun starts over, so failing to write it is no reason to stop
+  write_resume_file || true
+fi
 run_step "[7/7] Starting remaining services and enabling backup timer" step_start_remaining_services
-
-for w in "${NONE_IMAGE_WARNINGS[@]}"; do
-  print_warn "$w"
-done
 
 # -----------------------------------------------------------------------------
 # Post-start verification: healthchecks & container state
@@ -1717,6 +2343,22 @@ done
 ALL_OK=true
 declare -a FAIL_UNITS=()
 declare -A FAIL_UNIT_SEEN=()
+
+# These run outside the steps, so add them to the log here
+log_line() {
+  if [[ "$VERBOSE" != true ]]; then
+    printf '%s\n' "$*" >> "$LOG_FILE"
+  fi
+}
+
+check_failed() {
+  ALL_OK=false
+  print_warn "$*"
+  log_line "WARN: $*"
+}
+
+log_line ""
+log_line "--- Verifying healthchecks and containers ---"
 
 record_fail_unit() {
   local unit="$1"
@@ -1777,14 +2419,12 @@ if (( ${#HC_URLS[@]} > 0 )); then
       fi
 
       if [[ "$hc_ok" != true ]]; then
-        ALL_OK=false
-        print_warn "Healthcheck failed: ${hc_url} (expected HTTP ${hc_expect}, got ${last_code}, timeout ${hc_timeout}s)"
+        check_failed "Healthcheck failed: ${hc_url} (expected HTTP ${hc_expect}, got ${last_code}, timeout ${hc_timeout}s)"
         record_fail_unit "$hc_svc"
       fi
     done
   else
-    ALL_OK=false
-    print_warn "curl not found; skipping HTTP healthcheck verification"
+    check_failed "curl not found; skipping HTTP healthcheck verification"
   fi
 fi
 
@@ -1807,18 +2447,20 @@ for i in "${!CHECK_CONTAINERS[@]}"; do
   c_status="${info%% *}"
   c_health="${info#* }"
   if [[ "$c_status" != "running" || "$c_health" == "unhealthy" ]]; then
-    ALL_OK=false
-    print_warn "Container '${ctr}' (service ${svc_key}.service) is not healthy (status=${c_status}, health=${c_health})"
+    check_failed "Container '${ctr}' (service ${svc_key}.service) is not healthy (status=${c_status}, health=${c_health})"
     record_fail_unit "$svc_key"
   fi
 done
 
 TOTAL_DUR="$(human_dur "$((SECONDS - RUN_STARTED))")"
 if [[ "$ALL_OK" == true ]]; then
+  rm -f -- "$RESUME_FILE"
+  log_line "Restore complete (${TOTAL_DUR})"
   print_ok "Restore complete (${TOTAL_DUR})"
 else
-  print_warn "Restore finished (${TOTAL_DUR}) with failing verification checks."
+  check_failed "Restore finished (${TOTAL_DUR}) with failing verification checks."
   for unit in "${FAIL_UNITS[@]}"; do
     printf 'Inspect logs with: journalctl --user -u %s.service -n 50 --no-pager\n' "$unit" >&2
   done
+  exit 1
 fi
