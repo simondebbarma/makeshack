@@ -1911,6 +1911,16 @@ exclude_paths = ["%h/.config/stack", "%h/.config"]
         let write_script = |body: &str| {
             fs::write(&runner, body).unwrap();
             fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+            // A process that a parallel test is starting can still have the script
+            // open for writing. Until that ends, running it fails with ETXTBSY (26).
+            for _ in 0..500 {
+                match Command::new(&runner).output() {
+                    Err(e) if e.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
         };
 
         // A runner up to v0.2.1 knows --spec-version, but not --version

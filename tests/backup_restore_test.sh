@@ -1760,9 +1760,9 @@ HOME="$r15b_home" PATH="${r15b_bin}:${PATH}" MOCK_STATE_DIR="$r15b_state" \
 rpass "backup bundle with db_cmd_dump/restore before db_cmd_meta restores cleanly"
 
 # -----------------------------------------------------------------------------
-# Restore Negative Test 16: load_paths_tsv rejects backslash, leading '-', '..'
+# Restore Negative Test 16: load_paths_tsv rejects backslash, leading '-', '.' and '..'
 # -----------------------------------------------------------------------------
-for bad_case in 'backslash:files/env/000-bad\\name.env' 'leading_dash:files/env/-bad.env' 'dotdot:files/env/000-a..b.env'; do
+for bad_case in 'backslash:files/env/000-bad\\name.env' 'leading_dash:files/env/-bad.env' 'dot:files/env/.' 'dotdot:files/env/..'; do
   case_name="${bad_case%%:*}"
   bad_rel="${bad_case#*:}"
   n16_dir="${TEST_ROOT}/n16-${case_name}"
@@ -1783,7 +1783,7 @@ for bad_case in 'backslash:files/env/000-bad\\name.env' 'leading_dash:files/env/
     fail "expected load_paths_tsv to reject ${case_name}"
   fi
 done
-rpass "load_paths_tsv rejects backslash, leading '-', and '..' in files/env/*"
+rpass "load_paths_tsv rejects backslash, leading '-', '.' and '..' in files/env/*"
 
 # -----------------------------------------------------------------------------
 # Restore Test 17: dir symlink refused without --force, unlinked with --force
@@ -3100,5 +3100,81 @@ assert_contains "$r44_out" "Unsafe entry below symlink 'top'" "write through a s
 assert_eq "" "$(ls -A "$r46_vol")" "refusal must not write to the volume"
 assert_file_missing "${r44_home}/.config/stack/backup.spec" "refusal must not write files"
 rpass "volumes with symlinks leading above their top folder restored with tar"
+
+# -----------------------------------------------------------------------------
+# Restore Test 47: backup paths that are links, and unusual file names, roundtrip
+# -----------------------------------------------------------------------------
+r47_src="${TEST_ROOT}/r47-src"
+r47_q="${r47_src}/.config/containers/systemd"
+setup_base_home "$r47_src"
+create_mocks "${r47_src}-bin" "${r47_src}-state"
+mkdir -p "${r47_src}/real/folder" "${r47_q}/app.container.d"
+printf 'settings\n' > "${r47_src}/real/settings-v2.conf"
+chmod 640 "${r47_src}/real/settings-v2.conf"
+printf 'page\n' > "${r47_src}/real/folder/page"
+ln -s page "${r47_src}/real/folder/inner"
+ln -s real/settings-v2.conf "${r47_src}/settings.conf"
+ln -s real/folder "${r47_src}/folder"
+ln -s /etc/passwd "${r47_src}/not-mine"
+printf 'A=1\n' > "${r47_src}/.config/stack/app..env"
+printf '[Container]\nImage=localhost:5000/team/app:1.2\n' > "${r47_q}/app.container"
+printf '# odd\n' > "${r47_q}/app.container.d/"'10-a\nb.conf'
+cat > "${r47_src}/.config/stack/backup.spec" <<'EOF'
+schema	1
+remote	backups
+include_rclone_conf	true
+service	app	reg-c	localhost:5000/team/app:1.2
+env_file	%h/.config/stack/app..env
+path	%h/folder
+path	%h/not-mine
+path	%h/settings.conf
+unit	app.container
+EOF
+HOME="$r47_src" PATH="${r47_src}-bin:${PATH}" MOCK_STATE_DIR="${r47_src}-state" "$BACKUP_SCRIPT" >/dev/null
+r47_archive="$(find "${r47_src}-state/remote/backups/test-bucket/backups" -type f -name 'stack-*.tar.age')"
+if (( EUID != 0 )); then
+  r47_list="$(tar -tf "$r47_archive")"
+  assert_contains "$r47_list" "files/paths/000.owners" "owners of a linked folder saved"
+  assert_not_contains "$r47_list" "files/paths/001.owners" "the owner of a link's target decides, not that of the link"
+fi
+
+r47_home="${TEST_ROOT}/r47-home"
+mkdir -p "$r47_home"
+create_restore_mocks "${r47_home}-bin" "${r47_home}-state"
+r47_out="$(HOME="$r47_home" PATH="${r47_home}-bin:${PATH}" MOCK_STATE_DIR="${r47_home}-state" \
+  "$RESTORE_SCRIPT" "$r47_archive" "$r1_key" 2>&1)" || fail "restore of links and unusual names failed: ${r47_out}"
+[[ -f "${r47_home}/settings.conf" && ! -L "${r47_home}/settings.conf" ]] || fail "expected a linked file to be restored as a file"
+assert_eq "settings" "$(cat "${r47_home}/settings.conf")" "content of a linked file restored"
+assert_eq "640" "$(stat -c '%a' "${r47_home}/settings.conf")" "mode of a linked file restored"
+assert_eq "page" "$(cat "${r47_home}/folder/page")" "content of a linked folder restored"
+assert_eq "page" "$(readlink "${r47_home}/folder/inner")" "a link inside a folder stays a link"
+assert_eq "A=1" "$(cat "${r47_home}/.config/stack/app..env")" "env file with two dots in its name restored"
+assert_eq "# odd" "$(cat "${r47_home}/.config/containers/systemd/app.container.d/"'10-a\nb.conf')" "drop-in with a backslash in its name restored"
+rpass "backup paths that are links, and unusual file names, roundtrip"
+
+# A damaged file with an escaped name is still noticed, and so is an unsafe name
+r47_dir="${TEST_ROOT}/r47-extract"
+mkdir -p "$r47_dir"
+tar -xf "$r47_archive" -C "$r47_dir"
+cp -- "${r47_dir}/meta/checksums.sha256" "${TEST_ROOT}/r47-sums"
+r47_refused() {
+  local out
+  tar -cf "${TEST_ROOT}/r47-bad.tar.age" -C "$r47_dir" .
+  rm -rf -- "${r47_home:?}" && mkdir "$r47_home"
+  if out="$(HOME="$r47_home" PATH="${r47_home}-bin:${PATH}" MOCK_STATE_DIR="${r47_home}-state" \
+    "$RESTORE_SCRIPT" "${TEST_ROOT}/r47-bad.tar.age" "$r1_key" 2>&1)"; then
+    fail "expected to be refused: $2"
+  fi
+  assert_contains "$out" "$1" "$2"
+  assert_file_missing "${r47_home}/.config/stack" "nothing written: $2"
+}
+printf 'changed\n' > "${r47_dir}/files/quadlets/app.container.d/"'10-a\nb.conf'
+r47_refused "FAILED" "changed file with an escaped name"
+printf '# odd\n' > "${r47_dir}/files/quadlets/app.container.d/"'10-a\nb.conf'
+for r47_name in '../a\\b' 'files/a\tb'; do
+  { cat "${TEST_ROOT}/r47-sums"; printf '\\%064d  %s\n' 0 "$r47_name"; } > "${r47_dir}/meta/checksums.sha256"
+  r47_refused "meta/checksums.sha256:" "checksum name ${r47_name}"
+done
+rpass "escaped checksum names are verified, and unsafe or malformed ones refused"
 
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

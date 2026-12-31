@@ -34,6 +34,7 @@ Makes backups complete and restores dependable, and fixes three problems in the 
 - After a change of the backup key, images encrypted with the old key are no longer reused. (#46)
 - A file that changes while it is saved no longer cancels the whole backup. (#55)
 - Files and folders owned by a container's user are saved with the right owner. (#55)
+- A path in `[backup].paths` that is a link to a file is saved with the file's content, not only as a link. (#62)
 
 ### Fixed: restore
 
@@ -41,6 +42,7 @@ Makes backups complete and restores dependable, and fixes three problems in the 
 - Volumes with symlinks leading above their top folder can be restored, also from older backups. (#44)
 - Existing data in Postgres or in a volume is no longer overwritten without `--force`. Postgres data is refused even with it. (#36, #55)
 - Apps are restarted after a restore, so they don't keep using old settings or an old SQLite file. (#36, #42)
+- Backups with an env file such as `app..env`, or with a Quadlet drop-in that has a backslash in its name, are no longer refused. (#62)
 
 ### Fixed: apps and setup
 
