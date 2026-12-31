@@ -41,7 +41,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 Installs `podman >= 5.4.0`, `passt`, `uidmap`, `age`, and `rclone`, and enables systemd user lingering. Because host setup uses `sudo`, `apt-get`, and optional `sysctl`, download, verify, and inspect it first:
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.2.1 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.2.2 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-host.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -58,7 +58,7 @@ Run it as your regular user; it calls `sudo` itself. Or run `./scripts/setup-hos
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.2.1/scripts/install.sh | MAKESHACK_VERSION=v0.2.1 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.2.2/scripts/install.sh | MAKESHACK_VERSION=v0.2.2 bash
 ```
 
 <details>
@@ -94,7 +94,7 @@ makeshack init --template multi-app --force # Static site + isolated blog & API 
 To enable offsite backups: add `[backup]` to `makeshack.toml` (`schema_version = "0.2.0"`), run `makeshack apply`, then run `setup-backup.sh`:
 
 ```bash
-# Latest stable release (replace latest/download with download/v0.2.1 to pin a tag)
+# Latest stable release (replace latest/download with download/v0.2.2 to pin a tag)
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/setup-backup.sh
 curl -fsSLO https://github.com/simondebbarma/makeshack/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
