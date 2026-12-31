@@ -155,7 +155,7 @@ Optional manifest-driven backup & restore config. Omitting `[backup]` or setting
 | **`env_files`** | Deduplicated and sorted across services; must be absolute or `%h/...` with no `..` or `\`. |
 | **Named volumes** | All `[volumes.*]` except `exclude_volumes` and volumes auto-excluded by Postgres hooks. |
 | **Bind mounts & paths** | Paths under `%h/.config/stack/` (excluding `Caddyfile` and `exclude_paths`) are auto-included and normalized (collapses trailing `/`, `//`, `.`; deduplicates). Mounting `%h/.config/stack` skips auto-discovery with a warning; strict ancestors (`%h/.config`, `%h`, `/`) and uncovered external mounts warn (suppressed via `exclude_paths`). `[backup].paths` rejects `%h/.config/stack` and strict ancestors unconditionally. `\` is rejected in all backup paths. |
-| **Local images** | `localhost/*` images without a `[backup.images.*]` entry emit a warning on `BackupIr`. |
+| **Local images** | `localhost/*` images without a `[backup.images.*]` entry make `makeshack apply` print a warning. |
 | **TSV safety** | Rejects `\t`, `\n`, `\r`, `\0` in all `backup.spec` fields. Optional sentinel fields (`healthcheck.service`, `archive`) reject literal `"-"` (allowed in `db_cmd_*` argv, e.g. `psql -f -`). |
 
 <details>
@@ -229,7 +229,7 @@ Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is [not supported yet]
 - [`makeshack.static-site.toml`](../examples/makeshack.static-site.toml) — Caddy-only static site with internal TLS
 - [`makeshack.generalized.toml`](../examples/makeshack.generalized.toml) — PostgreSQL + API + Caddy reverse proxy
 - [`makeshack.multi-app.toml`](../examples/makeshack.multi-app.toml) — isolated `blog` and `api` networks + static site
-- [`makeshack.backup-static-site.toml`](../examples/makeshack.backup-static-site.toml) — opt-in `v0.2.0` backup manifest (static site)
-- [`makeshack.backup-app-db.toml`](../examples/makeshack.backup-app-db.toml) — opt-in `v0.2.0` backup manifest (PostgreSQL + API + Caddy)
-- [`makeshack.backup-multi-app.toml`](../examples/makeshack.backup-multi-app.toml) — opt-in `v0.2.0` backup manifest (`postgres` + `command` hooks, OCI strategies, custom paths)
+- [`makeshack.backup-static-site.toml`](../examples/makeshack.backup-static-site.toml) — backups for a static site
+- [`makeshack.backup-app-db.toml`](../examples/makeshack.backup-app-db.toml) — backups for PostgreSQL + API + Caddy
+- [`makeshack.backup-multi-app.toml`](../examples/makeshack.backup-multi-app.toml) — backups with `postgres` + `command` hooks, OCI strategies and custom paths
 - [`makeshack.toml`](../makeshack.toml) — legacy Rails + PostgreSQL + Caddy demo reference (`schema_version = "0.1.1"`)

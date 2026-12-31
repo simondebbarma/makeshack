@@ -20,7 +20,7 @@ One-way dependencies only: if `makeshack` is removed tomorrow, the node keeps se
 
 ## Single-crate pure Rust
 
-`Cargo.toml` stays limited to `serde`, `serde_json`, and `toml` — no C bindings, OpenSSL, HTTP, or TLS crates. The CLI shells out to stock binaries (`podman`, `systemctl`, `age`, `rclone`) so static `musl` builds for `x86_64` and `aarch64` stay ~1.2–1.3 MB.
+`Cargo.toml` stays limited to `serde`, `serde_json`, and `toml` — no C bindings, OpenSSL, HTTP, or TLS crates. The CLI shells out to stock binaries (`podman`, `systemctl`, `age`, `rclone`) so static `musl` builds for `x86_64` and `aarch64` stay under 2 MB.
 
 ---
 
@@ -58,7 +58,7 @@ Scripts touching `sudo`, secrets, or systemd units ship on GitHub Releases along
 - Keyed tables (`networks`, `volumes`, `services`, inline `env`) use `BTreeMap` for byte-for-byte determinism across runs and architectures.
 - Expected outputs live under `tests/fixtures/` (`demo`, `generalized`, `static_site`, `backup_static_site`, `backup_app_db`, `backup_multi_app`, redacted `podman_inspect_5x.json`).
 - Update fixtures **before** changing `src/`, and treat `tests/fixtures/demo/` parity as a hard regression check.
-- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `shellcheck scripts/*.sh`, `bash tests/backup_restore_test.sh`, `bash tests/setup_backup_test.sh`, and `tests/e2e/*_test.sh` (a real backup and restore, with systemd, Podman and Postgres, on Ubuntu 26.04).
+- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, ShellCheck, `tests/setup_host_test.sh`, `tests/backup_restore_test.sh`, `tests/setup_backup_test.sh`, and `tests/e2e/*_test.sh` (a real backup and restore, with systemd, Podman and Postgres, on Ubuntu 26.04).
 
 ---
 
