@@ -442,3 +442,47 @@ fn apply_rejects_user_systemd_dir_alone_and_skips_home_runner_probe_when_staged(
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn apply_reloads_again_after_a_failed_reload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("reload-again");
+    let bin_dir = temp.path().join("bin");
+    let log = temp.path().join("reloads");
+    let config = temp.path().join("makeshack.toml");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(&config, "[services.app]\nimage = \"alpine\"\n").unwrap();
+
+    let apply = |systemctl_exit: u8, extra: &[&str]| {
+        let systemctl = bin_dir.join("systemctl");
+        fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit {systemctl_exit}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_makeshack"))
+            .env("HOME", temp.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .args(["apply", "--config", config.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let reloads = fs::read_to_string(&log).unwrap_or_default().lines().count();
+        (out.status.code(), reloads)
+    };
+
+    assert_eq!(apply(1, &[]), (Some(1), 1), "a failed reload is an error");
+    assert_eq!(
+        apply(0, &[]),
+        (Some(0), 2),
+        "it is repeated without changes"
+    );
+    assert_eq!(apply(0, &["--no-reload"]), (Some(0), 2));
+    assert_eq!(apply(0, &["--dry-run"]), (Some(0), 2));
+}

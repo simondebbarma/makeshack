@@ -13,7 +13,7 @@ Accepts `schema_version = "0.2.0"` (recommended with `[backup]`), `"0.1.1"`, `"1
 | **Control characters** | String fields reject `\n`, `\r`, and `\0`. |
 | **Unit keys & names** | `[networks.<name>]`, `[volumes.<name>]`, `[services.<name>]`, `name`, and `container_name` must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no `..`). Duplicate `NetworkName` / `VolumeName` values are rejected. |
 | **Caddy route tokens** | `host`, `path`, `upstream`, and `root` reject `{`, `}`, and whitespace. `tls` rejects `{`, `}`, and control chars. Duplicate `path` entries or multiple pathless routes for one `host` are rejected. |
-| **Systemd escaping** | `%` becomes `%%` in `description`, `exec`, `podman_args`, `healthcheck.cmd`, and `env` keys/values. `env` entries with whitespace, `"`, `'`, or `\` are quoted (with `\` and `"` escaped). |
+| **Systemd escaping** | `%` becomes `%%` in `description`, `exec`, `podman_args`, `healthcheck.cmd`, and `env` keys/values, and `$` becomes `$$` in all of them except `description`. So what you write reaches Podman unchanged: `pa$$word` stays `pa$$word`, and only a shell in the container expands `$NAME`. (Up to `v0.2.1`, `$` was not escaped: if you doubled it yourself, undo that.) `env` entries with whitespace, `"`, `'`, or `\` are quoted (with `\` and `"` escaped). |
 
 ---
 
@@ -60,7 +60,7 @@ Generates `<name>.volume` in `~/.config/containers/systemd/`.
 
 ## `[services.<name>]`
 
-Generates `<name>.container` in `~/.config/containers/systemd/`.
+Generates `<name>.container` in `~/.config/containers/systemd/`, with `TimeoutStartSec=900`: the first start also downloads the image, which can take longer than systemd's usual 90 seconds.
 
 | Field | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
