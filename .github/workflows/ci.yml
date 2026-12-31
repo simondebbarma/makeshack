@@ -47,3 +47,6 @@ jobs:
 
       - name: Run setup-backup tests
         run: bash tests/setup_backup_test.sh
+
+      - name: Run setup-host tests
+        run: sudo bash tests/setup_host_test.sh

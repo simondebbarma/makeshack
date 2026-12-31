@@ -58,7 +58,7 @@ Scripts touching `sudo`, secrets, or systemd units ship on GitHub Releases along
 - Keyed tables (`networks`, `volumes`, `services`, inline `env`) use `BTreeMap` for byte-for-byte determinism across runs and architectures.
 - Expected outputs live under `tests/fixtures/` (`demo`, `generalized`, `static_site`, `backup_static_site`, `backup_app_db`, `backup_multi_app`, redacted `podman_inspect_5x.json`).
 - Update fixtures **before** changing `src/`, and treat `tests/fixtures/demo/` parity as a hard regression check.
-- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `shellcheck scripts/*.sh`, `bash tests/backup_restore_test.sh`, and `bash tests/setup_backup_test.sh`.
+- Release builds run with `--locked` and are gated on `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `shellcheck scripts/*.sh`, `bash tests/backup_restore_test.sh`, `bash tests/setup_backup_test.sh`, and `sudo bash tests/setup_host_test.sh`.
 
 ---
 

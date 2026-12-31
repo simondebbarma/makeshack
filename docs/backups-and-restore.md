@@ -194,7 +194,7 @@ Helper scripts stay quiet by default, accept `-v`/`--verbose` (`MAKESHACK_VERBOS
 
 | Script | Log file |
 | :--- | :--- |
-| `setup-host.sh` | `~/.cache/stack/setup-host.log` *(skipped under `--check-only`)* |
+| `setup-host.sh` | `~/.cache/stack/setup-host.log`, or a new `/tmp/makeshack-setup-host.*` file when run with `sudo` or for another user *(skipped under `--check-only`)* |
 | `stack-backup.sh` | `~/.cache/stack/stack-backup.log` |
 | `stack-restore.sh` | `~/.cache/stack/stack-restore.log` |
 
