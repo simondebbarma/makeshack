@@ -43,6 +43,9 @@ jobs:
           shellcheck scripts/*.sh
           shellcheck -x tests/e2e/*.sh
 
+      - name: Run setup-host tests
+        run: sudo bash tests/setup_host_test.sh
+
       - name: Run backup and restore tests
         run: bash tests/backup_restore_test.sh
 
