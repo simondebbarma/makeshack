@@ -1,6 +1,6 @@
 # Rails Demo
 
-Legacy reference Rails + PostgreSQL + Caddy demo app used with the root [`makeshack.toml`](../../makeshack.toml) manifest (`schema_version = "0.1.1"`). In `v0.2.0`, `scripts/stack-backup.sh` and `scripts/stack-restore.sh` are generic manifest-driven runners driven by `~/.config/stack/backup.spec`—backing up this demo with `v0.2.0` requires adding a `[backup]` section (and running `makeshack apply`), or using the pinned `v0.1.10` backup/restore scripts.
+Legacy reference Rails + PostgreSQL + Caddy demo app used with the root [`makeshack.toml`](../../makeshack.toml) manifest (`schema_version = "0.1.1"`). Since `v0.2.0`, `scripts/stack-backup.sh` and `scripts/stack-restore.sh` are generic manifest-driven runners driven by `~/.config/stack/backup.spec`—backing up this demo requires adding a `[backup]` section (and running `makeshack apply`), or using the pinned `v0.1.10` backup/restore scripts.
 
 ## 1. Build the local OCI image
 
@@ -12,7 +12,7 @@ podman build -t localhost/demo-rails:local examples/rails-demo
 
 ## 2. Export the OCI archive (optional, for backup/restore drills)
 
-The generic `v0.2.0` `stack-backup.sh` runner does not read `~/.local/share/stack/images/demo-rails.oci.tar` automatically; if you add a `[backup]` section for this demo, point `[backup.images.rails]` (`strategy = "file"`) at `%h/.local/share/stack/images/demo-rails.oci.tar`:
+`stack-backup.sh` does not read `~/.local/share/stack/images/demo-rails.oci.tar` automatically; if you add a `[backup]` section for this demo, point `[backup.images.rails]` (`strategy = "file"`) at `%h/.local/share/stack/images/demo-rails.oci.tar`:
 
 ```bash
 mkdir -p ~/.local/share/stack/images

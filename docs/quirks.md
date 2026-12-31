@@ -140,7 +140,7 @@ If `POSTGRES_USER` or `POSTGRES_DB` lives only in `env_files` (not inline `[serv
 
 ### `kind = "sqlite"` is not supported yet
 
-Rejected by `apply`; see [issue 41](https://github.com/simondebbarma/makeshack/issues/41). Use `kind = "command"` with stopped writers or WAL-safe `.backup`, and guard against volume snapshots shadowing restored logical dumps. See [Backups and Restore](backups-and-restore.md#sqlite-in-v020).
+Rejected by `apply`; see [issue 41](https://github.com/simondebbarma/makeshack/issues/41). Use `kind = "command"` with stopped writers or WAL-safe `.backup`, and guard against volume snapshots shadowing restored logical dumps. See [Backups and Restore](backups-and-restore.md#sqlite).
 
 ### `v0.1.10` unmanaged backup unit migration
 

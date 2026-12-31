@@ -1,6 +1,6 @@
 # Clean-Room Restore (No Makeshack Required)
 
-Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files/stack/backup.spec` onto a blank Ubuntu 26.04+ or Debian 13+ host using only stock Linux tools.
+Restores any backup made with Makeshack `v0.2.0` or newer, strictly from its embedded `files/stack/backup.spec` onto a blank Ubuntu 26.04+ or Debian 13+ host using only stock Linux tools.
 
 ## Prerequisites
 - Stock packages: `podman`, `passt`, `uidmap`, `age`, `rclone`, `curl`, `ca-certificates`
@@ -10,7 +10,7 @@ Restores any `v0.2.0` Makeshack backup archive strictly from its embedded `files
 - Offline `age` private key (`/tmp/recovery.key`, `0600`). If restoring an image fails with `no identity matched any of the recipients`, the backup key was changed before that backup: put the old private key in the same file too, on its own line
 - Bucket name and R2/B2/S3 read credentials (`/tmp/rclone.conf`) to fetch the backup bundle (and any `oci` image archives)
 
-> **Legacy `v0.1.x` archives:** Older archives containing `manifest.txt` without `files/stack/backup.spec` cannot be restored by the `v0.2.0` runner. Download and verify the pinned `v0.1.10` `stack-restore.sh` from GitHub Releases to restore them.
+> **Legacy `v0.1.x` archives:** Older archives containing `manifest.txt` without `files/stack/backup.spec` cannot be restored by this script. Download and verify the pinned `v0.1.10` `stack-restore.sh` from GitHub Releases to restore them.
 
 ## 1. Fetch `stack-restore.sh` and download the encrypted backup
 
