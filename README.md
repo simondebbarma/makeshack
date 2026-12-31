@@ -30,7 +30,7 @@ Rootless Podman Quadlets · Static Caddy · Systemd Timers · Client-Side `age` 
 | **Zero daemons** | Stateless single binary (~1.3 MB static `musl`, 3 Rust crates: `serde`, `serde_json`, `toml`). |
 | **Standard runtime units** | Emits plain rootless Podman Quadlets (`~/.config/containers/systemd/`) and a static `Caddyfile` (`admin off`). |
 | **Clean exit anytime** | `makeshack eject` strips `# managed-by: makeshack` headers with **zero container restarts**. |
-| **Encrypted backups** | Plain POSIX archives encrypted with `age` (private key kept offline), pushed via `rclone` to Object Lock storage. |
+| **Encrypted backups** | Plain POSIX archives encrypted with `age` (private key kept offline), pushed via `rclone` to R2, B2 or other S3-compatible storage. |
 
 ---
 
@@ -238,6 +238,7 @@ In `v0.2.0`, backups are manifest-driven:
 > **Retention rule:** Scope any lifecycle expiry strictly to `backups/` so content-addressed OCI archives under `images/` never expire out from under older backups.
 
 - **Guides:** [Backups and Restore](docs/backups-and-restore.md) (archive layout, `v0.1.10` → `v0.2.0` migration, SQLite recipe)
+- **Updating:** [Updating](docs/updating.md) the CLI, the backup scripts and your apps
 - **Disaster recovery (no `makeshack` required):** [**RESTORE.md**](RESTORE.md) with [`scripts/stack-restore.sh`](scripts/stack-restore.sh) *(legacy `v0.1.x` archives require the pinned `v0.1.10` `stack-restore.sh` asset)*
 
 ---
@@ -248,7 +249,7 @@ In `v0.2.0`, backups are manifest-driven:
 | :--- | :--- | :--- | :--- | :--- |
 | Ubuntu 26.04 (WSL2) | `x86_64` | `5.7.0` | `check`, `apply`, `eject`, `backup`, `install.sh` | — |
 | Raspberry Pi 4 (Debian 13 / Trixie) | `aarch64` | `5.4.2` | `check`, `apply`, `eject`, `install.sh` | — |
-| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Full `v0.2.0` E2E (see below) | Public `:80`/`:443` ACME; B2/generic S3 on `rclone v1.60.1-DEV`; blank-user restore without `makeshack` |
+| Ubuntu 26.04.1 LTS (VPS) | `x86_64` | `5.7.0` | Full `v0.2.0` E2E (see below) | Public `:80`/`:443` ACME; B2/generic S3 on `rclone v1.60.1-DEV` |
 
 <details>
 <summary>Ubuntu 26.04.1 LTS (VPS) verified checklist</summary>

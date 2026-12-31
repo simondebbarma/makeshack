@@ -13,7 +13,7 @@ Known platform, runtime, and tooling behaviors to expect when running Makeshack.
 | [`apply` rejects partial dir overrides](#--systemd-dir---stack-dir-and---user-systemd-dir-pairing-on-apply) | Pass `--systemd-dir` + `--stack-dir` (+ `--user-systemd-dir` with `[backup]`). |
 | [`rclone` bucket-scoped token errors](#bucket-scoped-tokens--no_check_bucket--true) | Keep `no_check_bucket = true` in `[backups]`. |
 | [`POSTGRES_USER` missing with `[backup]`](#env_files-are-not-read-during-apply) | Set `user` / `database` explicitly under `[backup.databases.<id>]`. |
-| [`kind = "sqlite"` rejected](#kind--sqlite-deferred-to-v021) | Use `kind = "command"` with WAL-safe `.backup` in `v0.2.0`. |
+| [`kind = "sqlite"` rejected](#kind--sqlite-is-not-supported-yet) | Use `kind = "command"` with WAL-safe `.backup`. |
 
 ---
 
@@ -70,7 +70,7 @@ Linux blocks unprivileged binds below `1024` by default (`net.ipv4.ip_unprivileg
 
 ### Static `Caddyfile` enforces `admin off`
 
-Caddy's runtime admin API is never enabled. Config changes apply via standard unit restarts/reloads, keeping runtime state identical to disk.
+Caddy's runtime admin API is never enabled. That also means Caddy can't reload its config: after `apply` changes the `Caddyfile`, run `systemctl --user restart caddy.service`.
 
 ### Stale managed units are warned, never auto-deleted
 
@@ -136,9 +136,9 @@ If `POSTGRES_USER` or `POSTGRES_DB` lives only in `env_files` (not inline `[serv
 - Host bind mounts outside `%h/.config/stack/` are not auto-discovered into `backup.spec`; `apply` warns unless covered by `paths` or `exclude_paths`.
 - `localhost/*` service images warn unless declared under `[backup.images.<id>]` (`file`, `save`, or `skip`).
 
-### `kind = "sqlite"` deferred to `v0.2.1`
+### `kind = "sqlite"` is not supported yet
 
-Rejected by `v0.2.0` schema validation. Use `kind = "command"` with stopped writers or WAL-safe `.backup`, and guard against volume snapshots shadowing restored logical dumps. See [Backups and Restore](backups-and-restore.md#sqlite-in-v020).
+Rejected by `apply`; see [issue 41](https://github.com/simondebbarma/makeshack/issues/41). Use `kind = "command"` with stopped writers or WAL-safe `.backup`, and guard against volume snapshots shadowing restored logical dumps. See [Backups and Restore](backups-and-restore.md#sqlite-in-v020).
 
 ### `v0.1.10` unmanaged backup unit migration
 

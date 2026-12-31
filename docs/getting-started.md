@@ -137,5 +137,6 @@ After `makeshack eject`, your node keeps running strictly on plain Quadlets, a s
 
 - [`makeshack.toml` Schema Reference](schema.md)
 - [Backups and Restore](backups-and-restore.md) and standalone [RESTORE.md](../RESTORE.md)
+- [Updating](updating.md)
 - [Quirks and Sharp Edges](quirks.md)
 - [Conventions and Design Rules](conventions.md)

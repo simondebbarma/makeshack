@@ -109,7 +109,7 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ## SQLite in `v0.2.0`
 
-First-class `kind = "sqlite"` is planned for `v0.2.1` and rejected during schema validation. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
+`kind = "sqlite"` is [not supported yet](https://github.com/simondebbarma/makeshack/issues/41) and is rejected. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
 
 ```toml
 [backup.databases.app_sqlite]

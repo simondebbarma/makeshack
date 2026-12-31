@@ -191,7 +191,7 @@ Generated at `~/.config/stack/backup.spec` (`0600`, prefixed with `# managed-by:
 
 ### `[backup.databases.<id>]`
 
-Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is deferred to `v0.2.1` and rejected cleanly).
+Tagged by `kind` (`"postgres"` or `"command"`; `"sqlite"` is [not supported yet](https://github.com/simondebbarma/makeshack/issues/41) and rejected).
 
 | Kind | Fields & rules |
 | :--- | :--- |
