@@ -141,7 +141,7 @@ snapshot() {
   printf -- '--- site\n'
   curl -ksS --max-time 5 --retry 10 --retry-delay 1 --retry-all-errors https://localhost:8443/
   printf -- '--- files\n'
-  (cd "$HOME" && find .config/stack .config/containers/systemd -type f ! -path '*/private/*' -printf '%p %m\n' -exec sha256sum {} + | sort)
+  (cd "$HOME" && find .config/stack .config/containers/systemd -path '*/private' -prune -o -type f -printf '%p %m\n' -exec sha256sum {} + | sort)
 }
 
 # Back up through the systemd unit; sets ARCHIVE to the new archive
