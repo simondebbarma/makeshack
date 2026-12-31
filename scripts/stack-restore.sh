@@ -1164,7 +1164,7 @@ load_paths_tsv() {
 
     if [[ "$rel" == files/env/* ]]; then
       rel_base="${rel#files/env/}"
-      if [[ -z "$rel_base" || "$rel_base" == */* || "$rel_base" == -* || "$rel_base" == *".."* || "$rel_base" == *"\\"* || "$rel_base" =~ [[:cntrl:]] ]]; then
+      if [[ -z "$rel_base" || "$rel_base" == */* || "$rel_base" == -* || "$rel_base" == "." || "$rel_base" == ".." || "$rel_base" == *"\\"* || "$rel_base" =~ [[:cntrl:]] ]]; then
         die "${ctx}: invalid archive path: ${rel}"
       fi
     elif [[ ! "$rel" =~ ^files/paths/[A-Za-z0-9._-]+$ ]] || has_dotdot_segment "$rel"; then
@@ -1793,23 +1793,44 @@ step_verify_checksums_and_spec() {
   local csum_file="${EXTRACT}/meta/checksums.sha256"
   local find_list="${WORK}/extracted-files.nul"
   local bad_list="${WORK}/extracted-unexpected.nul"
-  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit f
+  local plain_sums="${WORK}/plain.sha256"
+  local line lineno=0 csum_path sf i vol_key db_id req_rel d found_path rel unit f sum
   local -A csum_seen=()
+  local -a escaped_sums=() escaped_paths=()
 
   validate_regular_file "$csum_file" "meta/checksums.sha256"
+  : > "$plain_sums" || return $?
   while IFS= read -r line || [[ -n "$line" ]]; do
     lineno=$((lineno + 1))
-    if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]]; then
+    if [[ "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]]; then
+      csum_path="${BASH_REMATCH[1]}"
+      printf '%s\n' "$line" >> "$plain_sums" || return $?
+    elif [[ "$line" =~ ^\\([0-9a-f]{64})\ \ (([^\\]|\\[\\nr])+)$ ]]; then
+      # sha256sum starts the line with a backslash when it escaped the name.
+      # Not every `sha256sum -c` reads such lines (uutils skips them), so these
+      # files are compared below.
+      printf -v csum_path '%b' "${BASH_REMATCH[2]}"
+      escaped_sums+=("${BASH_REMATCH[1]}")
+      escaped_paths+=("$csum_path")
+    else
       die "meta/checksums.sha256:${lineno}: invalid checksum line"
     fi
-    csum_path="${BASH_REMATCH[1]}"
     if [[ "$csum_path" == /* ]] || has_dotdot_segment "$csum_path"; then
       die "meta/checksums.sha256:${lineno}: unsafe path '${csum_path}'"
     fi
     csum_seen["$csum_path"]=1
   done < "$csum_file"
 
-  (cd "$EXTRACT" && sha256sum -c meta/checksums.sha256) || return $?
+  (cd "$EXTRACT" && sha256sum -c "$plain_sums") || return $?
+  for i in "${!escaped_paths[@]}"; do
+    sum="$(sha256sum < "${EXTRACT}/${escaped_paths[$i]}")" || return $?
+    if [[ "${sum%% *}" != "${escaped_sums[$i]}" ]]; then
+      printf '%q: FAILED\n' "${escaped_paths[$i]}" >&2
+      return 1
+    fi
+    printf '%q: OK\n' "${escaped_paths[$i]}"
+  done
+  rm -f -- "$plain_sums"
 
   for req_rel in \
     meta/images.tsv \

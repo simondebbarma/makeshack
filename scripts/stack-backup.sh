@@ -1145,17 +1145,21 @@ load_path_owner_test() {
 }
 
 # archive_path <path> <archive> <directory> <entry>: save a file or folder.
+# A path that is itself a link is followed; links inside a folder stay links.
 # When containers can see all its owners, save them the way containers do, and
 # mark that with a .owners file. Otherwise everything is restored as this user.
 archive_path() {
   local path="$1" archive="$2" dir="$3" entry="$4" rc=0
-  local -a tar_cmd=(tar)
+  local -a tar_cmd=(tar) follow=()
 
-  if (( ${#PATH_OWNER_TEST[@]} > 0 )) && [[ -z "$(find "$path" "(" "${PATH_OWNER_TEST[@]}" ")" -print -quit 2>/dev/null)" ]]; then
+  if [[ "$entry" != . ]]; then
+    follow=(--dereference) # a single file
+  fi
+  if (( ${#PATH_OWNER_TEST[@]} > 0 )) && [[ -z "$(find -H "$path" "(" "${PATH_OWNER_TEST[@]}" ")" -print -quit 2>/dev/null)" ]]; then
     tar_cmd=(podman unshare tar --numeric-owner)
     : > "${archive%.tar.gz}.owners" || return $?
   fi
-  "${tar_cmd[@]}" -czf "$archive" -C "$dir" -- "$entry" || rc=$?
+  "${tar_cmd[@]}" ${follow[@]+"${follow[@]}"} -czf "$archive" -C "$dir" -- "$entry" || rc=$?
   if (( rc == 1 )); then
     # The archive is complete, but a file changed while tar was reading it
     PENDING_WARNINGS+=("Files changed while they were being saved, so their copies in this backup may be damaged: ${path}. ${LOG_FILE} names them")
