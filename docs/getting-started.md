@@ -22,6 +22,8 @@ less setup-host.sh
 bash setup-host.sh                    # Add --set-low-ports (:80/:443) or --fix-pasta-apparmor (Ubuntu 26.04.1)
 ```
 
+Run it as your regular user, without `sudo`: it asks for `sudo` itself when it needs to. `sudo bash setup-host.sh` from that same user also works, but a root login needs `--user <name>`.
+
 For a read-only readiness check (no installs or `sysctl` changes):
 
 ```bash
@@ -30,7 +32,7 @@ bash setup-host.sh --check-only
 
 | Flag / Action | What `setup-host.sh` does |
 | :--- | :--- |
-| *(default)* | Installs `podman`, `passt`, `uidmap`, `age`, `rclone` via `apt-get` (warns on other distros); enables `loginctl enable-linger`; checks `podman >= 5.4.0`. |
+| *(default)* | Installs `podman`, `passt`, `uidmap`, `age`, `rclone` via `apt-get`, or skips `apt-get` if all five are already there (warns on other distros); enables `loginctl enable-linger`; checks `podman >= 5.4.0`. |
 | `--set-low-ports` | Writes `/etc/sysctl.d/99-makeshack-ports.conf` (`net.ipv4.ip_unprivileged_port_start=80`). |
 | `--fix-pasta-apparmor` | Adds `signal (receive) peer=podman,` to `/etc/apparmor.d/usr.bin.pasta` and reloads it (brace-depth validated, rolls back on `apparmor_parser` failure). |
 | `--check-only` | Reports readiness without mutating packages, `sysctl`, or logs. |

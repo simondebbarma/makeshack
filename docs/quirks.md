@@ -41,7 +41,7 @@ Error: rootless netns: cleanup: 1 error occurred: * rootless netns: kill network
   3. Reload with `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`.
   4. Verify with `makeshack check` (`podman unshare --rootless-netns true`).
 
-> Survives reboots, but future `passt` package upgrades can overwrite `/etc/apparmor.d/usr.bin.pasta`—re-run `makeshack check` after upgrades. For other userns errors, adjust your host AppArmor profile before starting containers.
+> Survives reboots and normal `passt` upgrades. If a new `passt` version changes this file, `apt` asks which copy to keep: choose `N` (the default) to keep the fix, then run `makeshack check`. Ubuntu's automatic updates can't ask, so they **skip** that `passt` upgrade, including security fixes, until you run `sudo apt upgrade` yourself. Purging and reinstalling `passt` removes the fix. For other userns errors, adjust your host AppArmor profile before starting containers.
 
 ### Rootless low ports (`:80` / `:443`)
 
