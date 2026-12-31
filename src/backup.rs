@@ -355,6 +355,23 @@ fn resolve_postgres_field(
     ))
 }
 
+/// The database a container image runs, judged by the image's name.
+fn database_image_kind(image: &str) -> Option<&'static str> {
+    let without_digest = image.split('@').next().unwrap_or(image);
+    let name = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    match name.split(':').next().unwrap_or(name) {
+        "postgres" | "postgresql" | "postgis" | "pgvector" | "timescaledb" | "timescaledb-ha" => {
+            Some("Postgres")
+        }
+        "mysql" | "mysql-server" | "percona" | "percona-server" => Some("MySQL"),
+        "mariadb" => Some("MariaDB"),
+        "mongo" | "mongodb" | "mongodb-community-server" => Some("MongoDB"),
+        "redis" | "redis-stack" | "redis-stack-server" => Some("Redis"),
+        "valkey" => Some("Valkey"),
+        _ => None,
+    }
+}
+
 pub(crate) fn lower_backup(
     cfg: &BackupConfig,
     networks: &BTreeMap<String, NetworkIr>,
@@ -607,6 +624,43 @@ pub(crate) fn lower_backup(
             warnings.push(format!(
                 "service '{svc_key}' uses local image '{}' without a [backup.images.*] policy",
                 svc.image
+            ));
+        }
+    }
+
+    // Databases without an entry: their files are copied while they are in use
+    for (svc_key, svc) in services {
+        let Some(kind) = database_image_kind(&svc.image) else {
+            continue;
+        };
+        let declared = cfg.databases.values().any(|db| match db {
+            BackupDatabaseConfig::Postgres(pg) => &pg.service == svc_key,
+            BackupDatabaseConfig::Command(cmd) => &cmd.service == svc_key,
+        });
+        if declared {
+            continue;
+        }
+        let data = svc.volumes.iter().find_map(|spec| {
+            let mut parts = spec.split(':');
+            let src = parts.next()?;
+            let read_only = parts
+                .nth(1)
+                .is_some_and(|o| o.split(',').any(|o| o == "ro"));
+            let excluded = if is_path_mount(src) {
+                excluded_path_norms.contains(&normalize_path_for_match(src))
+            } else {
+                excluded_volumes.contains_key(src)
+            };
+            (!read_only && !excluded).then_some(src)
+        });
+        if let Some(src) = data {
+            let hint = if kind == "Postgres" {
+                "kind = \"postgres\""
+            } else {
+                "kind = \"command\""
+            };
+            warnings.push(format!(
+                "service '{svc_key}' runs {kind} without a [backup.databases.*] entry, so '{src}' is copied while the database uses it and may not work after a restore — add an entry with {hint}"
             ));
         }
     }
@@ -947,6 +1001,50 @@ pub(crate) fn check_backup_spec(stack_dir: &Path) -> Option<String> {
     }
 }
 
+/// The first three numbers of a version such as "0.2.2" or "v0.3.0-rc1".
+fn parse_version(raw: &str) -> Option<[u64; 3]> {
+    let core = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
+}
+
+/// Compare the installed runner with this CLI. Updating the CLI does not update
+/// the runner, and runners up to v0.2.1 don't know `--version`.
+fn check_backup_runner_version(runner: &Path, cli_version: &str) -> String {
+    let installed = Command::new(runner)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .strip_prefix("stack-backup.sh ")
+                .map(str::to_string)
+        });
+    let is_older = match installed.as_deref().and_then(parse_version) {
+        Some(version) => parse_version(cli_version).is_some_and(|cli| version < cli),
+        None => true,
+    };
+    let label = installed.unwrap_or_else(|| "0.2.1 or older".to_string());
+    if is_older {
+        format!(
+            "WARN stack-backup.sh: version {label} is older than makeshack {cli_version}, so backups miss its fixes (run setup-backup.sh again to update it) ({})",
+            runner.display()
+        )
+    } else {
+        format!(
+            "OK   stack-backup.sh: version {label}, spec version 1 ({})",
+            runner.display()
+        )
+    }
+}
+
 pub(crate) fn check_backup_runner(runner: &Path) -> String {
     let meta = match fs::symlink_metadata(runner) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -979,10 +1077,7 @@ pub(crate) fn check_backup_runner(runner: &Path) -> String {
         Ok(out) if out.status.success() => {
             let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if ver == "1" {
-                format!(
-                    "OK   stack-backup.sh: spec version 1 ({})",
-                    runner.display()
-                )
+                check_backup_runner_version(runner, env!("CARGO_PKG_VERSION"))
             } else {
                 format!(
                     "WARN stack-backup.sh: spec version '{ver}' (expected '1') ({})",
@@ -1402,6 +1497,72 @@ ready_cmd = ["sh", "-c", "test -n ok"]
     }
 
     #[test]
+    fn shipped_runner_is_not_older_than_the_cli() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/stack-backup.sh");
+        let line = check_backup_runner(Path::new(script));
+        assert!(
+            line.starts_with("OK   stack-backup.sh: version "),
+            "got: {line}"
+        );
+    }
+
+    #[test]
+    fn warns_on_database_images_without_a_database_entry() {
+        let warnings = |service: &str, backup: &str| {
+            let toml = format!(
+                "schema_version = \"0.2.0\"\n[volumes.data]\n[services.db]\n{service}\n[backup]\n{backup}\n"
+            );
+            parse_stack(&toml).unwrap().backup.unwrap().warnings
+        };
+        let named = "volumes = [\"data:/data\"]";
+        for (image, kind, hint) in [
+            ("docker.io/library/mysql:8", "MySQL", "command"),
+            ("mariadb", "MariaDB", "command"),
+            (
+                "localhost:5000/team/mongo:7@sha256:abc",
+                "MongoDB",
+                "command",
+            ),
+            ("docker.io/library/redis:7-alpine", "Redis", "command"),
+            ("docker.io/valkey/valkey:8", "Valkey", "command"),
+            ("docker.io/postgis/postgis:17-3.5", "Postgres", "postgres"),
+        ] {
+            let found = warnings(&format!("image = \"{image}\"\n{named}"), "");
+            assert_eq!(found.len(), 1, "{image}: {found:?}");
+            assert!(
+                found[0].contains(&format!("service 'db' runs {kind} without"))
+                    && found[0].contains(&format!("kind = \"{hint}\"")),
+                "{image}: {found:?}"
+            );
+        }
+
+        let redis = "image = \"docker.io/library/redis:7\"\n";
+        let command = "[backup.databases.x]\nkind = \"command\"\nservice = \"db\"\ndump_cmd = [\"a\"]\nrestore_cmd = [\"b\"]";
+        let bind = "volumes = [\"%h/.config/stack/redis:/data\"]";
+        assert_eq!(warnings(&format!("{redis}{bind}"), "").len(), 1);
+        for (service, backup) in [
+            (format!("{redis}{named}"), command),
+            (format!("{redis}{named}"), "exclude_volumes = [\"data\"]"),
+            (
+                format!("{redis}{bind}"),
+                "exclude_paths = [\"%h/.config/stack/redis/\"]",
+            ),
+            (redis.to_string(), ""),
+            (
+                format!("{redis}volumes = [\"%h/.config/stack/redis.conf:/redis.conf:ro,Z\"]"),
+                "",
+            ),
+            (
+                format!("image = \"docker.io/prom/mysqld-exporter:1\"\n{named}"),
+                "",
+            ),
+        ] {
+            let found = warnings(&service, backup);
+            assert!(found.is_empty(), "{service} {backup}: {found:?}");
+        }
+    }
+
+    #[test]
     fn validates_image_strategy_and_archive_combinations() {
         let missing_both = r#"
 schema_version = "0.2.0"
@@ -1752,12 +1913,34 @@ exclude_paths = ["%h/.config/stack", "%h/.config"]
             fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
         };
 
-        write_script("#!/bin/sh\necho 1\n");
-        let ok = check_backup_runner(&runner);
+        // A runner up to v0.2.1 knows --spec-version, but not --version
+        write_script("#!/bin/sh\n[ \"$1\" = --spec-version ] || exit 1\necho 1\n");
+        let old = check_backup_runner(&runner);
         assert!(
-            ok.starts_with("OK   stack-backup.sh: spec version 1"),
-            "got: {ok}"
+            old.starts_with("WARN stack-backup.sh: version 0.2.1 or older is older than makeshack"),
+            "got: {old}"
         );
+        assert!(old.contains("run setup-backup.sh again"), "got: {old}");
+
+        write_script("#!/bin/sh\necho 'stack-backup.sh 0.9.10'\n");
+        for (cli, expected) in [
+            (
+                "0.9.9",
+                "OK   stack-backup.sh: version 0.9.10, spec version 1",
+            ),
+            (
+                "0.9.10",
+                "OK   stack-backup.sh: version 0.9.10, spec version 1",
+            ),
+            ("0.9.10-rc1", "OK   stack-backup.sh: version 0.9.10"),
+            (
+                "0.10.0",
+                "WARN stack-backup.sh: version 0.9.10 is older than makeshack 0.10.0",
+            ),
+        ] {
+            let line = check_backup_runner_version(&runner, cli);
+            assert!(line.starts_with(expected), "got: {line}");
+        }
 
         write_script("#!/bin/sh\necho 2\n");
         let mismatch = check_backup_runner(&runner);

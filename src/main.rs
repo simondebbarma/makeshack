@@ -697,6 +697,22 @@ fn cmd_check() -> ExitCode {
     let timer_line = format_backup_timer_status(enabled_str.as_deref(), active_str.as_deref());
     print_check_line(&style, &timer_line, &mut warn_count);
 
+    let last_run = Command::new("systemctl")
+        .env("LC_ALL", "C")
+        .args([
+            "--user",
+            "show",
+            "stack-backup.service",
+            "--property=LoadState,ActiveState,Result,ExecMainExitTimestamp",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(line) = last_run.as_deref().and_then(format_last_backup_status) {
+        print_check_line(&style, &line, &mut warn_count);
+    }
+
     let summary = format_check_summary(failed_count, warn_count);
     let styled_summary = if failed_count > 0 {
         style.red(&summary)
@@ -741,6 +757,40 @@ fn format_backup_timer_status(enabled: Option<&str>, active: Option<&str>) -> St
             "WARN stack-backup.timer: enabled={e} active={a} (enable with: systemctl --user enable --now stack-backup.timer)"
         )
     }
+}
+
+/// The result of the last backup, from `systemctl show stack-backup.service`.
+/// systemd forgets it at a reboot, and a successful one also while the timer is
+/// off. `None` when there is no such unit.
+fn format_last_backup_status(show: &str) -> Option<String> {
+    let property = |name: &str| {
+        show.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or("")
+            .trim()
+    };
+    if property("LoadState") != "loaded" {
+        return None;
+    }
+    let result = property("Result");
+    let finished = property("ExecMainExitTimestamp");
+    let when = if finished.is_empty() {
+        String::new()
+    } else {
+        format!(" on {finished}")
+    };
+    Some(if property("ActiveState") == "activating" {
+        "OK   stack-backup.service: a backup is running now".to_string()
+    } else if result != "success" {
+        format!(
+            "WARN stack-backup.service: the last backup failed{when} ({result}; see: journalctl --user -u stack-backup.service -n 50 --no-pager)"
+        )
+    } else if finished.is_empty() {
+        "OK   stack-backup.service: no result yet (systemd keeps it while the timer is on, until a reboot)"
+            .to_string()
+    } else {
+        format!("OK   stack-backup.service: the last backup succeeded{when}")
+    })
 }
 
 fn is_unit_not_found(stderr: &str) -> bool {
@@ -1885,6 +1935,41 @@ mod tests {
 
         let missing = format_backup_timer_status(Some("not-found"), Some("inactive"));
         assert!(missing.starts_with("WARN stack-backup.timer: not installed"));
+    }
+
+    #[test]
+    fn formats_last_backup_status() {
+        let show = |active: &str, result: &str, exit: &str| {
+            format_last_backup_status(&format!(
+                "Result={result}\nExecMainExitTimestamp={exit}\nLoadState=loaded\nActiveState={active}\n"
+            ))
+            .unwrap()
+        };
+        let at = "Thu 2026-12-31 03:41:07 UTC";
+
+        let failed = show("failed", "exit-code", at);
+        assert!(
+            failed.starts_with(&format!(
+                "WARN stack-backup.service: the last backup failed on {at} (exit-code;"
+            )),
+            "got: {failed}"
+        );
+        assert!(failed.contains("journalctl --user -u stack-backup.service"));
+        // The runner could not be started at all
+        assert!(show("failed", "resources", "").contains("the last backup failed (resources;"));
+
+        assert_eq!(
+            show("inactive", "success", at),
+            format!("OK   stack-backup.service: the last backup succeeded on {at}")
+        );
+        assert!(
+            show("inactive", "success", "").starts_with("OK   stack-backup.service: no result yet")
+        );
+        assert!(show("activating", "success", "").contains("running now"));
+
+        let not_found = "LoadState=not-found\nActiveState=inactive\nResult=success\n";
+        assert_eq!(format_last_backup_status(not_found), None);
+        assert_eq!(format_last_backup_status(""), None);
     }
 
     #[test]

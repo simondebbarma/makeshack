@@ -12,6 +12,7 @@ Volume=%h/.config/stack/site:/srv/static:ro,Z
 
 [Service]
 Restart=always
+TimeoutStartSec=900
 
 [Install]
 WantedBy=default.target

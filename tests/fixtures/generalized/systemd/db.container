@@ -17,6 +17,7 @@ HealthTimeout=5s
 
 [Service]
 Restart=always
+TimeoutStartSec=900
 
 [Install]
 WantedBy=default.target

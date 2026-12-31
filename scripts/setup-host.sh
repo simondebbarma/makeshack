@@ -81,22 +81,15 @@ resolve_user_home() {
 
 init_log() {
   umask 077
-  local parent_dir parent_existed=false
-  parent_dir="$(dirname "$LOG_DIR")"
-  [[ -d "$parent_dir" ]] && parent_existed=true
-  mkdir -p "$LOG_DIR"
-  chmod 700 "$LOG_DIR"
+  # For another user, log outside that user's home
+  if [[ "$(id -u "$TARGET_USER")" != "$EUID" ]]; then
+    LOG_FILE="$(mktemp /tmp/makeshack-setup-host.XXXXXX)"
+  else
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+  fi
   printf '=== setup-host.sh started at %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOG_FILE"
   chmod 600 "$LOG_FILE"
-  if [[ $EUID -eq 0 && "$TARGET_USER" != "root" ]]; then
-    local target_uid target_gid
-    target_uid="$(id -u "$TARGET_USER")"
-    target_gid="$(id -g "$TARGET_USER")"
-    if [[ "$parent_existed" != true ]]; then
-      chown "${target_uid}:${target_gid}" "$parent_dir" || true
-    fi
-    chown "${target_uid}:${target_gid}" "$LOG_DIR" "$LOG_FILE" || true
-  fi
 }
 
 run_step() {
@@ -374,7 +367,7 @@ check_rootless_netns() {
     print_fail "netns hint:   3. Reload:  sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta"
     print_fail "netns hint:   4. Verify:  podman unshare --rootless-netns true"
     print_fail "netns hint: Or re-run this script with --fix-pasta-apparmor to apply and verify it automatically."
-    print_fail "netns hint: Note: future 'passt' package upgrades can overwrite /etc/apparmor.d/usr.bin.pasta."
+    print_fail "netns hint: Note: 'passt' upgrades keep this edit. If apt asks about the file, choose N (the default); automatic upgrades skip passt until you upgrade it yourself."
     print_fail "netns hint: see docs/quirks.md for details."
     FAILED=true
   else
@@ -502,7 +495,7 @@ fix_pasta_apparmor() {
   "${SUDO[@]}" rm -f "$backup_file"
 
   print_ok "apparmor: added 'signal (receive) peer=podman,' to ${profile} and reloaded it"
-  print_warn "apparmor: future 'passt' package upgrades can overwrite ${profile}; re-run --fix-pasta-apparmor if needed"
+  print_warn "apparmor: 'passt' upgrades keep this edit; if apt asks about ${profile}, choose N (the default). Automatic upgrades skip passt until you upgrade it yourself"
 }
 
 if [[ "$FIX_PASTA_APPARMOR" == true ]]; then

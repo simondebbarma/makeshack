@@ -9,6 +9,8 @@
 set -euo pipefail
 umask 077
 
+# The Makeshack release this script belongs to; `makeshack check` compares it
+RUNNER_VERSION="0.2.2"
 SPEC_VERSION="1"
 FORMAT_VERSION="2"
 VERBOSE=false
@@ -20,17 +22,21 @@ while [[ $# -gt 0 ]]; do
       VERBOSE=true
       shift
       ;;
+    --version)
+      printf 'stack-backup.sh %s\n' "$RUNNER_VERSION"
+      exit 0
+      ;;
     --spec-version)
       printf '%s\n' "$SPEC_VERSION"
       exit 0
       ;;
     -h|--help)
-      printf 'Usage: %s [-v|--verbose] [--spec-version] [-h|--help]\n' "$0"
+      printf 'Usage: %s [-v|--verbose] [--version] [--spec-version] [-h|--help]\n' "$0"
       exit 0
       ;;
     *)
       printf 'Unknown argument: %s\n' "$1" >&2
-      printf 'Usage: %s [-v|--verbose] [--spec-version] [-h|--help]\n' "$0" >&2
+      printf 'Usage: %s [-v|--verbose] [--version] [--spec-version] [-h|--help]\n' "$0" >&2
       exit 1
       ;;
   esac
@@ -1121,6 +1127,43 @@ copy_quadlet_dropins() {
 # -----------------------------------------------------------------------------
 # Step 3: Export volumes, files, units, script, and metadata
 # -----------------------------------------------------------------------------
+# Set PATH_OWNER_TEST to a find test for files whose owner or group containers
+# can't see: those that belong to other users of this server.
+PATH_OWNER_TEST=()
+load_path_owner_test() {
+  local kind map inside outside count
+  for kind in uid gid; do
+    map="$(podman unshare cat "/proc/self/${kind}_map")" || return $?
+    PATH_OWNER_TEST+=(${PATH_OWNER_TEST[@]+-o} "(")
+    while read -r inside outside count; do
+      # No range starts at 0: that would be root, who has no user namespace here
+      [[ "$inside" =~ ^[0-9]+$ && "$outside" =~ ^[1-9][0-9]*$ && "$count" =~ ^[1-9][0-9]*$ ]] || return 1
+      PATH_OWNER_TEST+=(! "(" "-${kind}" "+$((outside - 1))" "-${kind}" "-$((outside + count))" ")")
+    done <<< "$map"
+    PATH_OWNER_TEST+=(")")
+  done
+}
+
+# archive_path <path> <archive> <directory> <entry>: save a file or folder.
+# When containers can see all its owners, save them the way containers do, and
+# mark that with a .owners file. Otherwise everything is restored as this user.
+archive_path() {
+  local path="$1" archive="$2" dir="$3" entry="$4" rc=0
+  local -a tar_cmd=(tar)
+
+  if (( ${#PATH_OWNER_TEST[@]} > 0 )) && [[ -z "$(find "$path" "(" "${PATH_OWNER_TEST[@]}" ")" -print -quit 2>/dev/null)" ]]; then
+    tar_cmd=(podman unshare tar --numeric-owner)
+    : > "${archive%.tar.gz}.owners" || return $?
+  fi
+  "${tar_cmd[@]}" -czf "$archive" -C "$dir" -- "$entry" || rc=$?
+  if (( rc == 1 )); then
+    # The archive is complete, but a file changed while tar was reading it
+    PENDING_WARNINGS+=("Files changed while they were being saved, so their copies in this backup may be damaged: ${path}. ${LOG_FILE} names them")
+    return 0
+  fi
+  return "$rc"
+}
+
 step_export_volumes_and_configs() {
   local i vol_key vol_name sf ef resolved base parent idx_str rel path_spec unit
   local svc_key container image_ref expected_repo digest_ref
@@ -1174,6 +1217,10 @@ step_export_volumes_and_configs() {
   done
 
   # files/paths/<index>.tar.gz
+  if (( ${#BACKUP_PATHS[@]} > 0 )) && ! load_path_owner_test; then
+    PATH_OWNER_TEST=()
+    PENDING_WARNINGS+=("Could not read this user's container user IDs, so the owners of files in backup paths are not saved")
+  fi
   for i in "${!BACKUP_PATHS[@]}"; do
     path_spec="${BACKUP_PATHS[$i]}"
     resolved="$(resolve_path_spec "$path_spec" 0)" || return $?
@@ -1183,12 +1230,12 @@ step_export_volumes_and_configs() {
     printf -v idx_str '%03d' "$i"
     rel="files/paths/${idx_str}.tar.gz"
     if [[ -d "$resolved" ]]; then
-      tar -czf "${PAYLOAD}/${rel}" -C "$resolved" . || return $?
+      archive_path "$resolved" "${PAYLOAD}/${rel}" "$resolved" . || return $?
       printf '%s\tdir\t%s\n' "$rel" "$path_spec" >> "$paths_raw"
     elif [[ -f "$resolved" ]]; then
       parent="$(dirname -- "$resolved")"
       base="$(basename -- "$resolved")"
-      tar -czf "${PAYLOAD}/${rel}" -C "$parent" "$base" || return $?
+      archive_path "$resolved" "${PAYLOAD}/${rel}" "$parent" "$base" || return $?
       printf '%s\tfile\t%s\n' "$rel" "$path_spec" >> "$paths_raw"
     else
       printf 'ERROR: Missing backup path: %s (from %s)\n' "$resolved" "$path_spec" >&2

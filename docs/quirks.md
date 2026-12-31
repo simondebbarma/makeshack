@@ -99,7 +99,9 @@ Disable, remove, and run `systemctl --user daemon-reload` yourself once verified
 
 ### `makeshack check` warns on backups, never fails
 
-Missing `backup.pub`, `rclone.conf`, `backup.env`, missing/mismatched/symlinked `stack-backup.sh` (`--spec-version`, refusing non-regular files), malformed/symlinked `backup.spec`, or an inactive `stack-backup.timer` emit `WARN` rather than `FAIL`.
+Missing `backup.pub`, `rclone.conf`, `backup.env`, missing/mismatched/symlinked `stack-backup.sh` (`--spec-version`, refusing non-regular files), a `stack-backup.sh` older than the CLI (`--version`), malformed/symlinked `backup.spec`, an inactive `stack-backup.timer`, or a failed last backup emit `WARN` rather than `FAIL`.
+
+The result of the last backup comes from systemd, which forgets it at a reboot, and forgets a successful one while the timer is off. To hear about a failure when it happens, see [Alerts when a backup fails](backups-and-restore.md#alerts-when-a-backup-fails).
 
 ### `makeshack apply` rejects `services.caddy` with top-level `[caddy]`
 

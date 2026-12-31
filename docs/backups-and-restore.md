@@ -107,6 +107,43 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ---
 
+## Other databases
+
+`makeshack apply` warns when a service runs MySQL, MariaDB, MongoDB, Redis, Valkey or Postgres and keeps data in a volume or folder without a `[backup.databases.<id>]` entry. Its files are then copied while the database uses them, and may not work after a restore. The backup still runs. To fix it, add an entry with `kind = "postgres"`, or `kind = "command"` with that database's own dump and restore commands. If you don't need the data, add the volume to `exclude_volumes`.
+
+---
+
+## Alerts when a backup fails
+
+`makeshack check` shows whether the last backup worked, but only when you run it. systemd can also run something of yours when a backup fails. Create `~/.config/systemd/user/backup-alert.service`:
+
+```ini
+[Unit]
+Description=Tell me that a backup failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS -m 30 -d "Backup failed on %H" https://ntfy.sh/<your-secret-topic>
+```
+
+Then create `~/.config/systemd/user/stack-backup.service.d/alert.conf`, which `makeshack apply` leaves alone:
+
+```ini
+[Unit]
+OnFailure=backup-alert.service
+```
+
+Load both and send a test alert:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start backup-alert.service
+```
+
+Replace the `curl` command with any service you use. This doesn't tell you when no backup runs at all, for example because the server is off: for that, let a monitoring service expect a regular ping. Backups don't include these two files, so create them again after a restore.
+
+---
+
 ## SQLite in `v0.2.0`
 
 `kind = "sqlite"` is [not supported yet](https://github.com/simondebbarma/makeshack/issues/41) and is rejected. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
@@ -154,6 +191,7 @@ files/
   stack/                # backup.spec, backup.pub, backup.env, optional Caddyfile, optional rclone.conf
   env/<index>-<name>    # service env_files
   paths/<index>.tar.gz  # auto-discovered %h/.config/stack/* and explicit paths
+  paths/<index>.owners  # empty; says that the archive above holds owners as containers see them
   quadlets/*            # declared .network, .volume, .container units
   quadlets/*.d/*.conf   # your drop-ins for those units
   systemd-user/*        # stack-backup.service and stack-backup.timer
@@ -165,7 +203,12 @@ bin/
 </details>
 
 > [!NOTE]
-> **Older backups** without `<id>.roles.gz`, `<vol_key>.owner` or `bin/stack-restore.sh` still restore, but without what those files add. If an app can't write to a volume restored from one, set the owner of its top folder yourself: `podman unshare chown <uid>:<gid> "$(podman volume inspect --format '{{.Mountpoint}}' <volume>)"`.
+> **Older backups** without `<id>.roles.gz`, `<vol_key>.owner`, `paths/<index>.owners` or `bin/stack-restore.sh` still restore, but without what those files add. If an app can't write to a volume restored from one, set the owner of its top folder yourself: `podman unshare chown <uid>:<gid> "$(podman volume inspect --format '{{.Mountpoint}}' <volume>)"`.
+
+> [!NOTE]
+> **Folders and files in `paths`, and those your containers mount,** are saved with the owners that containers see, so a private folder of a container user comes back the same. If one holds files of other users of the server, everything in it is restored as your user instead, and must be readable by you.
+>
+> If a file changes while it is being saved, the backup finishes with a warning, and that copy may be damaged. Use a [database hook](#sqlite-in-v020) for files that are always in use.
 
 > [!NOTE]
 > **Quadlet drop-ins:** Backups include the `*.conf` drop-ins in `~/.config/containers/systemd/` that apply to your units (such as `app.container.d/`, `container.d/`, and prefix directories like `app-.container.d/`). Files or volumes that only a drop-in refers to are not found automatically: add files to `[backup].paths`, and declare volumes in `makeshack.toml`. Drop-ins under `/etc/containers/systemd/` and systemd's own `~/.config/systemd/user/*.service.d/` are not included. On restore, drop-ins already on the host that are not in the archive are kept and still apply.
@@ -181,7 +224,8 @@ Follow [**RESTORE.md**](../RESTORE.md) on a blank host (zero dependency on `make
 | **Checksums** | Verifies `meta/checksums.sha256` against `databases/`, `volumes/`, `files/`, `bin/`, `meta/images.tsv`, and `meta/paths.tsv` (excluding `meta/format.txt`, validated separately, and `meta/checksums.sha256` itself). Requires core metadata, `backup.{spec,pub,env}`, `stack-backup.sh`, `rclone.conf` (when `include_rclone_conf = true`), and declared stack/volume/DB entries. Warns when a declared Quadlet is missing (`stack-backup.sh` refuses to create such a backup). |
 | **Tarball safety** | Rejects absolute paths (`/*`), `..` traversal, unsafe hardlink targets, and device/FIFO/socket entries. Symlinks inside backed-up directories and volumes may point anywhere, but an entry that would be written through one is rejected; the outer archive also rejects symlinks with absolute or `..` targets. Single-file `files/paths/*` archives must contain one matching regular file. |
 | **Writability pre-check** | Verifies every target dir, file, external absolute path, and OCI destination (`strategy = "file"` custom path or `strategy = "save"` default `~/.local/share/stack/images/<service_key>.oci.tar`) is writable by the unprivileged user. |
-| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh` and `stack-restore.sh` (a `stack-restore.sh` already on the host is kept, even with `--force`); preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets and drop-ins refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first (does not stop running containers before importing volumes, but restarts all declared services afterwards). |
+| **Modes & overwrites** | Restores `0600` on `backup.{spec,pub,env}`, `rclone.conf`, and `files/env/*`; `0700` on `stack-backup.sh` and `stack-restore.sh` (a `stack-restore.sh` already on the host is kept, even with `--force`); preserves original modes on `Caddyfile`, Quadlets, units, and `files/paths/*` under `umask 077`. Without `--force`: Quadlets and drop-ins refuse `-e`/`-L`; stack/env/file-paths/units/custom-OCI/`stack-backup.sh` refuse `-s`/`-L`; dirs refuse `-L`, including symlinks already on disk below a restored directory. Default `save` OCI paths replace via `mv -f`. With `--force`: uses `cp --remove-destination`, `tar --no-same-owner -xzpf`, `mv -f`, and unlinks directory symlinks first. |
+| **Existing volumes** | Refuses a volume that isn't empty without `--force`. With `--force`, stops the declared services, **deletes everything in each volume in the backup** and fills it from the backup, so nothing newer is left in it. Your apps are down until step 7. Refuses if a container outside the backup uses the volume. |
 | **Existing Postgres data** | Refuses, even with `--force`, when a `postgres` database's volume or directory already holds data, because a dump only loads into an empty database. Follows `Volume=`, `Mount=`, `PodmanArgs=`, `PGDATA` and drop-ins, but not a `PGDATA` built into a custom image. The error names what to remove. If the archive also holds a raw copy of that volume (data mounted at a non-default path), only the dump is restored, with a warning. `command` databases are not checked. |
 | **Healthchecks & exit status** | Validates `http://`/`https://` URLs and clamps `curl` `--connect-timeout` (max 5s) and `--max-time` to `timeout_secs`. Set `service` on `[[backup.healthchecks]]` for targeted `journalctl` hints. **Exits `1`** when a post-start check fails, and writes the failure to the log; the data is restored and the backup timer is on by then. |
 | **Rerun after a late failure** | If only step 7 or the checks after it failed, the same command without `--force` repeats just those. `~/.cache/stack/stack-restore.resume` records the archive checksum and the restored volumes and containers; if any of them changed, or a Postgres database has no data, the restore starts over. `--force` never resumes. |
@@ -194,7 +238,7 @@ Helper scripts stay quiet by default, accept `-v`/`--verbose` (`MAKESHACK_VERBOS
 
 | Script | Log file |
 | :--- | :--- |
-| `setup-host.sh` | `~/.cache/stack/setup-host.log` *(skipped under `--check-only`)* |
+| `setup-host.sh` | `~/.cache/stack/setup-host.log`, or a new `/tmp/makeshack-setup-host.*` file when run with `sudo` or for another user *(skipped under `--check-only`)* |
 | `stack-backup.sh` | `~/.cache/stack/stack-backup.log` |
 | `stack-restore.sh` | `~/.cache/stack/stack-restore.log` |
 
@@ -202,7 +246,8 @@ On failure, each script prints the last 25 lines and full log path. `makeshack b
 
 | Symptom | Check |
 | :--- | :--- |
+| `stack-backup.sh` is older than `makeshack` | Updating the CLI doesn't update the scripts. Run `setup-backup.sh` again, from the same release, and keep your existing key and credentials when asked. |
 | Runner / spec mismatch | `~/.local/bin/stack-backup.sh --spec-version` (expects `1`) vs `schema` in `~/.config/stack/backup.spec`; re-run `makeshack apply` if stale. |
-| Backup failed | `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`. |
+| Backup failed | `makeshack check` shows the result of the last run. `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`. |
 | Restore failed | `~/.cache/stack/stack-restore.log`. For legacy `v0.1.x` archives (`manifest.txt`, no `backup.spec`), use pinned `v0.1.10` `stack-restore.sh`. |
-| Missing `[rclone-conf]` | Required only when restoring `oci` image archives and `files/stack/rclone.conf` wasn't embedded (`include_rclone_conf = false`) or already present on the host. |
+| Missing `[rclone-conf]` | The restore stops before it changes anything. Required only when restoring `oci` image archives and `files/stack/rclone.conf` wasn't embedded (`include_rclone_conf = false`) or already present on the host. |

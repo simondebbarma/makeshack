@@ -113,7 +113,7 @@ bash setup-backup.sh                  # Add --version <tag> to pin remote stack-
 | `makeshack check` | Read-only host probes (`podman`, `pasta`, `netns`, `ports`, `linger`, `age`, `rclone`) + backup readiness (`OK`/`WARN`, never `FAIL`). | — |
 | `makeshack init` | Scaffolds user-owned `makeshack.toml` (and `index.html` for `static-site`). Fails closed on existing files/symlinks unless `--force`; always refuses directories. | `--template static-site\|app\|app-db\|multi-app`, `--dir <path>`, `--site-dir <path>`, `--force` |
 | `makeshack status` | Inspects containers from `--config` / `./makeshack.toml` (`status=missing` for uncreated ones), or falls back to `podman ps -aq`. Exits `0` like `ps`. | `--config <path>`, `--fixture <path>` |
-| `makeshack apply` | Atomically renders Quadlets, `Caddyfile` (`admin off`), and (with `[backup]`) `backup.spec` (`0600`) + `stack-backup.{service,timer}`. Refuses unmanaged files/symlinks without `--force`. | `--config <path>`, `--systemd-dir <path>`, `--stack-dir <path>`, `--user-systemd-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
+| `makeshack apply` | Atomically renders Quadlets, `Caddyfile` (`admin off`), and (with `[backup]`) `backup.spec` (`0600`) + `stack-backup.{service,timer}`. Refuses unmanaged files/symlinks without `--force`. Always reloads systemd, unless `--no-reload` or another directory is given. | `--config <path>`, `--systemd-dir <path>`, `--stack-dir <path>`, `--user-systemd-dir <path>`, `--dry-run`, `--force`, `--no-reload` |
 | `makeshack eject` | Strips `# managed-by: makeshack` headers across `~/.config/containers/systemd`, `~/.config/stack`, and `~/.config/systemd/user`. Never touches `.env` secrets, symlinks, or running containers. | `--systemd-dir <path>`, `--stack-dir <path>`, `--user-systemd-dir <path>`, `--dry-run` |
 | `makeshack backup` | Starts `stack-backup.service` with live elapsed time and journal tail on error (falls back to `~/.local/bin/stack-backup.sh` if the unit isn't installed). | `--verbose`, `-v` |
 
@@ -123,7 +123,7 @@ bash setup-backup.sh                  # Add --version <tag> to pin remote stack-
 - **Flags:** Top-level `-h`/`--help` and `-V`/`--version` are supported. `init`, `status`, `apply`, and `eject` accept `--flag=value` syntax.
 - **Directory overrides:** `apply` rejects partial overrides (`--systemd-dir` + `--stack-dir`, plus `--user-systemd-dir` when `[backup]` is enabled; disables reload). `eject` accepts all three independently.
 - **Exit codes:** `0` success, `1` runtime/check failure, `2` usage/parse/status-probe error.
-- **Output & logs:** Interactive TTYs use symbols and color (`✓` / `!` / `✗`). Set `NO_COLOR=1`, `TERM=dumb`, or pipe output for plain ASCII. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`) and write detailed logs to `~/.cache/stack/*.log` (`0600`; skipped under verbose mode or `setup-host.sh --check-only`). `makeshack backup --verbose` streams summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager`.
+- **Output & logs:** Interactive TTYs use symbols and color (`✓` / `!` / `✗`). Set `NO_COLOR=1`, `TERM=dumb`, or pipe output for plain ASCII. Helper scripts (`setup-host.sh`, `stack-backup.sh`, `stack-restore.sh`) accept `-v`/`--verbose` (or `MAKESHACK_VERBOSE=1`) and write detailed logs to `~/.cache/stack/*.log` (`0600`; skipped under verbose mode or `setup-host.sh --check-only`; `setup-host.sh` logs to `/tmp` when run with `sudo` or for another user). `makeshack backup --verbose` streams summaries via `journalctl --user -u stack-backup.service -f -n 0 --no-pager`.
 - **Stale managed units:** `apply` warns about removed `# managed-by: makeshack` units and backup files instead of auto-deleting them:
   ```text
   WARN stale managed unit (not deleted): /home/<user>/.config/containers/systemd/old-worker.container
@@ -279,7 +279,7 @@ In `v0.2.0`, backups are manifest-driven:
 | [`.github/workflows/`](.github/workflows/) | `ci.yml` (push/PR checks) and `release.yml` (tag-triggered static `musl` release pipeline) |
 | [`docs/`](docs/) | [Getting Started](docs/getting-started.md) · [Schema](docs/schema.md) · [Backups & Restore](docs/backups-and-restore.md) · [Quirks](docs/quirks.md) · [Conventions](docs/conventions.md) |
 | [`RESTORE.md`](RESTORE.md) | Standalone clean-room disaster recovery runbook |
-| [`tests/`](tests/) | CLI integration tests, mock-binary backup/restore tests, and byte-for-byte fixtures |
+| [`tests/`](tests/) | CLI integration tests, mock-binary backup/restore tests, a real backup and restore ([`tests/e2e/`](tests/e2e/), run in CI), and byte-for-byte fixtures |
 
 </details>
 

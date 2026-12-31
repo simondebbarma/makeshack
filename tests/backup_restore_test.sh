@@ -211,9 +211,22 @@ case "${1:-}" in
     esac
     ;;
   unshare)
-    # podman unshare stat -c <format> -- <mountpoint>
-    [[ "${2:-}" == stat ]] || exit 2
-    printf '%s\n' "${MOCK_VOLUME_OWNER:-0:0 755}"
+    if [[ "${2:-}" == stat ]]; then
+      # podman unshare stat -c <format> -- <mountpoint>
+      printf '%s\n' "${MOCK_VOLUME_OWNER:-0:0 755}"
+    elif [[ "${2:-}" == cat && "${3:-}" == /proc/self/[ug]id_map ]]; then
+      id=1000000
+      if [[ "${MOCK_FOREIGN_OWNER:-0}" != 1 ]]; then
+        [[ "$3" == *uid_map ]] && id="$(id -u)" || id="$(id -g)"
+      fi
+      # Two ranges; root (0) has none in a real map
+      printf '%10s %10s %10s\n' 0 "$((id > 0 ? id : 1))" 1 1 2000000 65536
+    elif [[ "${2:-}" == tar ]]; then
+      shift
+      "$@"
+    else
+      exit 2
+    fi
     ;;
   volume)
     if [[ "${2:-}" == "inspect" ]]; then
@@ -349,6 +362,9 @@ setup_base_home() {
 spec_ver="$(HOME="${TEST_ROOT}/empty-home" "$BACKUP_SCRIPT" --spec-version)"
 assert_eq "1" "$spec_ver" "--spec-version output"
 pass "--spec-version prints 1"
+runner_ver="$(HOME="${TEST_ROOT}/empty-home" "$BACKUP_SCRIPT" --version)"
+[[ "$runner_ver" =~ ^stack-backup\.sh\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--version output: '${runner_ver}'"
+pass "--version prints the release"
 
 # -----------------------------------------------------------------------------
 # Test 2: Missing backup.spec fails loudly
@@ -836,6 +852,62 @@ T13_SCRIPT="${TEST_ROOT}/t14-alone/stack-backup.sh" t13_run 0
 assert_contains "$t13_out" "no copy of stack-restore.sh" "missing restore script reported"
 pass "roles, volume owner and stack-restore.sh are saved"
 
+# -----------------------------------------------------------------------------
+# Test 15: files that change while they are saved give a warning, and other tar
+# errors still stop the backup. The owners of files in backup paths are saved.
+# -----------------------------------------------------------------------------
+t15_home="${TEST_ROOT}/t15-home"
+setup_base_home "$t15_home"
+mkdir -p "${t15_home}/data" "${TEST_ROOT}/t15-tar"
+printf 'data\n' | tee "${t15_home}/data/f" > "${t15_home}/one"
+{
+  printf '# managed-by: makeshack\nschema\t1\nremote\tbackups\ninclude_rclone_conf\ttrue\n'
+  printf 'path\t%%h/data\npath\t%%h/one\n'
+} > "${t15_home}/.config/stack/backup.spec"
+# Real tar, with another exit code for the archives of backup paths
+cat > "${TEST_ROOT}/t15-tar/tar" <<EOF2
+#!/usr/bin/env bash
+"$(command -v tar)" "\$@" || exit \$?
+if [[ "\$*" == */files/paths/* ]]; then exit "\${MOCK_TAR_EXIT:-0}"; fi
+EOF2
+chmod +x "${TEST_ROOT}/t15-tar/tar"
+# t15_run <expected exit code>: back up with fresh mocks, and extract the archive
+t15_run() {
+  local rc=0 archive
+  rm -rf -- "${TEST_ROOT}/t15-state" "${TEST_ROOT}/t15-extract"
+  create_mocks "${TEST_ROOT}/t15-bin" "${TEST_ROOT}/t15-state"
+  t15_out="$(HOME="$t15_home" PATH="${TEST_ROOT}/t15-tar:${TEST_ROOT}/t15-bin:${PATH}" MOCK_STATE_DIR="${TEST_ROOT}/t15-state" \
+    "$BACKUP_SCRIPT" 2>&1)" || rc=$?
+  assert_eq "$1" "$rc" "backup exit code: ${t15_out}"
+  archive="$(find "${TEST_ROOT}/t15-state/remote" -name 'stack-*.tar.age')"
+  if [[ -n "$archive" ]]; then
+    mkdir "${TEST_ROOT}/t15-extract"
+    tar -xf "$archive" -C "${TEST_ROOT}/t15-extract"
+  fi
+}
+MOCK_TAR_EXIT=1 t15_run 0
+for t15_path in data one; do
+  assert_contains "$t15_out" "Files changed while they were being saved, so their copies in this backup may be damaged: ${t15_home}/${t15_path}." "changed files reported"
+done
+assert_eq "data" "$(tar -xzOf "${TEST_ROOT}/t15-extract/files/paths/000.tar.gz" ./f)" "changed files are still saved"
+MOCK_TAR_EXIT=2 t15_run 2
+assert_file_missing "${TEST_ROOT}/t15-extract" "nothing may be uploaded after a tar error"
+pass "changed files give a warning, and tar errors stop the backup"
+
+t15_run 0
+assert_not_contains_file "${t15_home}/.cache/stack/stack-backup.log" "WARN" "no warning without changes"
+if (( EUID != 0 )); then
+  for t15_path in 000 001; do
+    assert_file_exists "${TEST_ROOT}/t15-extract/files/paths/${t15_path}.owners"
+  done
+  assert_contains "$(cat "${TEST_ROOT}/t15-state/podman.log")" "[unshare] [tar] [--numeric-owner]" "owners saved as containers see them"
+fi
+assert_valid_checksums "${TEST_ROOT}/t15-extract"
+MOCK_FOREIGN_OWNER=1 t15_run 0
+assert_file_missing "${TEST_ROOT}/t15-extract/files/paths/000.owners" "files of other host users are saved without owners"
+assert_not_contains_file "${TEST_ROOT}/t15-state/podman.log" "[tar]" "files of other host users are saved by this user"
+pass "owners in backup paths saved, unless other host users own files there"
+
 printf '\nAll %d backup test(s) passed.\n' "$PASS_COUNT"
 
 # =============================================================================
@@ -909,6 +981,8 @@ case "${1:-}" in
     elif [[ "${2:-}" == "exists" ]]; then
       [[ "${3:-}" != broken ]] || exit 125
       [[ "${MOCK_EXISTING_VOLUME:-}" == "${3:-}" ]] || exit 1
+    elif [[ "${2:-}" == "rm" && $# == 3 ]]; then
+      printf 'Removed %s\n' "$3"
     elif [[ "${2:-}" == "inspect" && "${4:-}" == *CreatedAt* ]]; then
       printf 'created %s\n' "${MOCK_VOLUME_CREATED:-1}"
     elif [[ "${2:-}" == "inspect" ]]; then
@@ -948,6 +1022,10 @@ case "${1:-}" in
       *)
         ;;
     esac
+    ;;
+  ps)
+    # podman ps -a --filter volume=<name> --format '{{.Names}}'
+    printf '%b' "${MOCK_VOLUME_USERS:-}"
     ;;
   unshare)
     shift
@@ -1019,6 +1097,10 @@ state="${MOCK_STATE_DIR:?}"
   done
   printf '\n'
 } >> "${state}/systemctl.log"
+if [[ "$*" == "--user show --property=ActiveState --value "* ]]; then
+  # A unit that does not exist is inactive too
+  if [[ " ${MOCK_ACTIVE_UNITS:-} " == *" $5 "* ]]; then printf 'active\n'; else printf 'inactive\n'; fi
+fi
 if [[ "${2:-}" == restart && -n "${MOCK_FAIL_UNIT:-}" && " $* " == *" ${MOCK_FAIL_UNIT} "* ]]; then
   printf 'Job for %s failed\n' "$MOCK_FAIL_UNIT" >&2
   exit 1
@@ -2086,6 +2168,7 @@ if n28_out="$(HOME="$n28_home" PATH="${n28_bin}:${PATH}" MOCK_STATE_DIR="$n28_st
   fail "expected missing rclone.conf with include_rclone_conf=false and OCI image to fail"
 fi
 assert_contains "$n28_out" "Missing rclone config required for OCI image download" "missing rclone.conf error"
+assert_file_missing "${n28_home}/.config" "missing rclone.conf must be noticed before files are written"
 rpass "missing rclone.conf rejected when include_rclone_conf=false and archive has OCI image"
 
 # -----------------------------------------------------------------------------
@@ -2904,6 +2987,70 @@ for r45_mounts in "" "volume:$(printf 'a%.0s' {1..64})\\n"; do
   assert_contains "$r44_out" "is only inside the container" "container-only database reported"
 done
 rpass "command database services restart after their data is loaded"
+
+# -----------------------------------------------------------------------------
+# Restore Test 45b: data in a volume is only replaced with --force, as a whole,
+# while the services that run are stopped
+# -----------------------------------------------------------------------------
+r45b_vol="${TEST_ROOT}/r45b-vol"
+mkdir -p "$r45b_vol"
+export MOCK_EXISTING_VOLUME=caddydata MOCK_VOLUME_DIR="$r45b_vol"
+r44_run 0 "$r44_dir"
+assert_not_contains "$(cat "${r44_state}/events.log")" "volume rm" "an empty volume is used as it is"
+
+printf 'newer\n' > "${r45b_vol}/.hidden"
+r44_run 1 "$r44_dir"
+assert_contains "$r44_out" "Refusing to replace the data in volume 'caddydata' without --force" "data in a volume refused"
+assert_file_missing "${r44_home}/.config" "refusal must not write files"
+assert_file_missing "${r44_state}/systemctl.log" "refusal must not touch services"
+
+MOCK_VOLUME_USERS='caddy\nother\n' r44_run 1 "$r44_dir" --force
+assert_contains "$r44_out" "container 'other', which is not in this backup, uses it" "volume of another container refused"
+assert_file_missing "${r44_home}/.config" "refusal must not write files"
+
+MOCK_VOLUME_USERS='caddy\n' MOCK_ACTIVE_UNITS="caddy.service db.service" r44_run 0 "$r44_dir" --force
+r45b_events="$(grep -E ' stop |volume (rm|import)|restart caddydata-volume' "${r44_state}/events.log")"
+assert_eq "systemctl --user stop db.service caddy.service
+podman volume rm caddydata
+systemctl --user restart caddydata-volume.service
+podman volume import caddydata -" "$r45b_events" "running services stopped, then the volume replaced"
+
+# On a new server there is nothing to stop or remove, with --force too
+unset MOCK_EXISTING_VOLUME MOCK_VOLUME_DIR
+r44_run 0 "$r44_dir" --force
+assert_not_contains "$(cat "${r44_state}/events.log")" " stop " "services that don't run are not stopped"
+assert_not_contains "$(cat "${r44_state}/events.log")" "volume rm" "no volume to remove"
+rpass "data in a volume refused without --force, and replaced as a whole with it"
+
+# -----------------------------------------------------------------------------
+# Restore Test 45c: owners in backup paths are put back as containers see them;
+# older archives without them are still extracted as this user
+# -----------------------------------------------------------------------------
+r45c_dir="${TEST_ROOT}/r45c-extract"
+mkdir -p "$r45c_dir"
+tar -xf "$r1_archive" -C "$r45c_dir"
+rm -f -- "${r45c_dir}/files/paths/"*.owners
+r44_run 0 "$r45c_dir"
+assert_not_contains "$(cat "${r44_state}/podman.log")" "[unshare] [tar]" "older archive extracted as this user"
+: > "${r45c_dir}/files/paths/000.owners"
+r44_run 0 "$r45c_dir"
+assert_contains "$(cat "${r44_state}/podman.log")" "[unshare] [tar] [--numeric-owner] [--same-owner] [-xzpf]" "owners put back"
+assert_file_exists "${r44_home}/.config/stack/site/index.html"
+
+# A link in a folder that only its container user can read is still found
+R44_HOME="${TEST_ROOT}/r45c-home"
+mkdir -p "${TEST_ROOT}/r45c-src/sub" "${R44_HOME}/.config/stack/site" "${TEST_ROOT}/r45c-outside"
+printf 'restored\n' > "${TEST_ROOT}/r45c-src/sub/f"
+tar -czf "${r45c_dir}/files/paths/000.tar.gz" -C "${TEST_ROOT}/r45c-src" ./sub/f
+ln -s ../../../../r45c-outside "${R44_HOME}/.config/stack/site/sub"
+r44_run 1 "$r45c_dir"
+assert_contains "$r44_out" "Refusing to extract directory through symlink without --force: ${R44_HOME}/.config/stack/site/sub" "link on disk refused"
+assert_contains "$(cat "${r44_state}/podman.log")" "[unshare] [find] [${R44_HOME}/.config/stack/site]" "links looked up as containers see them"
+r44_run 0 "$r45c_dir" --force
+assert_file_missing "${TEST_ROOT}/r45c-outside/f" "--force must not write through the link"
+assert_eq "restored" "$(cat "${R44_HOME}/.config/stack/site/sub/f")" "file restored into a real folder"
+R44_HOME=""
+rpass "owners in backup paths restored; older archives extracted as before"
 
 # -----------------------------------------------------------------------------
 # Restore Test 46: volumes with symlinks that lead above their top folder, which

@@ -837,9 +837,19 @@ fn render_network(net: &NetworkIr) -> String {
     with_header(out)
 }
 
+/// `%` and `$` as systemd needs them to pass a value on unchanged. Quadlet puts
+/// these values in `ExecStart=`, where systemd replaces `$$`, `$NAME` and `${NAME}`.
+fn escape_exec_value(value: &str) -> String {
+    value.replace('%', "%%").replace('$', "$$")
+}
+
+// Podman waits for the image download inside the start, and systemd allows only
+// 90 seconds by default.
+const START_TIMEOUT: &str = "TimeoutStartSec=900\n";
+
 fn format_systemd_env(key: &str, value: &str) -> String {
-    let escaped_key = key.replace('%', "%%");
-    let escaped_val = value.replace('%', "%%");
+    let escaped_key = escape_exec_value(key);
+    let escaped_val = escape_exec_value(value);
     let needs_quote = escaped_key
         .chars()
         .chain(escaped_val.chars())
@@ -893,7 +903,7 @@ fn render_service(svc: &ServiceIr) -> String {
         out.push_str(&format!("EnvironmentFile={ef}\n"));
     }
     if let Some(exec) = &svc.exec {
-        out.push_str(&format!("Exec={}\n", exec.replace('%', "%%")));
+        out.push_str(&format!("Exec={}\n", escape_exec_value(exec)));
     }
     if let Some(user) = &svc.user {
         out.push_str(&format!("User={user}\n"));
@@ -905,10 +915,10 @@ fn render_service(svc: &ServiceIr) -> String {
         out.push_str(&format!("AddDevice={dev}\n"));
     }
     if let Some(args) = &svc.podman_args {
-        out.push_str(&format!("PodmanArgs={}\n", args.replace('%', "%%")));
+        out.push_str(&format!("PodmanArgs={}\n", escape_exec_value(args)));
     }
     if let Some(hc) = &svc.healthcheck {
-        out.push_str(&format!("HealthCmd={}\n", hc.cmd.replace('%', "%%")));
+        out.push_str(&format!("HealthCmd={}\n", escape_exec_value(&hc.cmd)));
         if let Some(interval) = &hc.interval {
             out.push_str(&format!("HealthInterval={interval}\n"));
         }
@@ -927,6 +937,7 @@ fn render_service(svc: &ServiceIr) -> String {
     if let Some(sec) = svc.restart_sec {
         out.push_str(&format!("RestartSec={sec}\n"));
     }
+    out.push_str(START_TIMEOUT);
     out.push_str("\n[Install]\nWantedBy=default.target\n");
 
     with_header(out)
@@ -956,7 +967,9 @@ fn render_caddy_unit(c: &CaddyIr) -> String {
         out.push_str(&format!("Volume={}\n", format_volume_mount(vol)));
     }
 
-    out.push_str("\n[Service]\nRestart=always\n\n[Install]\nWantedBy=default.target\n");
+    out.push_str(&format!(
+        "\n[Service]\nRestart=always\n{START_TIMEOUT}\n[Install]\nWantedBy=default.target\n"
+    ));
     with_header(out)
 }
 
@@ -1429,7 +1442,6 @@ pub(crate) fn apply_stack(
         }
     }
 
-    let mut systemd_changed = false;
     let mut app_changed = false;
     let mut app_updated_existing = false;
     let mut backup_changed = false;
@@ -1488,14 +1500,12 @@ pub(crate) fn apply_stack(
             {
                 backup_changed = true;
             }
-            if matches!(file.kind, TargetKind::Systemd | TargetKind::UserSystemd) {
-                systemd_changed = true;
-            }
         }
     }
 
     let mut reloaded = false;
-    if !opts.dry_run && opts.reload && systemd_changed {
+    // Also when nothing changed: an earlier reload may have failed
+    if !opts.dry_run && opts.reload {
         let out = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output()
@@ -2497,10 +2507,11 @@ name = "pgdata"
         let raw = r#"
 [services.app]
 image = "alpine"
-exec = "printf '%s' ok"
+exec = "printf '%s' $OK"
 
 [services.app.env]
 BACKSLASH = 'a\b'
+DOLLAR = 'pa$$word ${HOME} $HOME'
 PERCENT = "100%"
 PLAIN = "value"
 QUOTED = 'say "hi" 50%'
@@ -2522,7 +2533,10 @@ SPACED = "hello world"
         assert!(unit
             .content
             .contains("Environment=\"SPACED=hello world\"\n"));
-        assert!(unit.content.contains("Exec=printf '%%s' ok\n"));
+        assert!(unit.content.contains("Exec=printf '%%s' $$OK\n"));
+        assert!(unit
+            .content
+            .contains("Environment=\"DOLLAR=pa$$$$word $${HOME} $$HOME\"\n"));
     }
 
     #[test]
@@ -2540,15 +2554,15 @@ depends_on = [{ service = "db", requried = true }]
     }
 
     #[test]
-    fn escapes_systemd_percent_in_description_podman_args_and_healthcmd() {
+    fn escapes_systemd_percent_and_dollar_in_description_podman_args_and_healthcmd() {
         let raw = r#"
 [services.app]
 description = "App 100% ready"
 image = "alpine"
-podman_args = "--log-opt tag={{.Name}}-100%s"
+podman_args = "--log-opt tag={{.Name}}-100%s-$x"
 
 [services.app.healthcheck]
-cmd = "date +%s"
+cmd = "date +%s $$"
 "#;
         let ir = parse_stack(raw).expect("service with % in unit fields should parse");
         let rendered = render_all(&ir);
@@ -2560,8 +2574,8 @@ cmd = "date +%s"
         assert!(unit.content.contains("Description=App 100%% ready\n"));
         assert!(unit
             .content
-            .contains("PodmanArgs=--log-opt tag={{.Name}}-100%%s\n"));
-        assert!(unit.content.contains("HealthCmd=date +%%s\n"));
+            .contains("PodmanArgs=--log-opt tag={{.Name}}-100%%s-$$x\n"));
+        assert!(unit.content.contains("HealthCmd=date +%%s $$$$\n"));
     }
 
     #[test]
