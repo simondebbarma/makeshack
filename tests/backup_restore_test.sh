@@ -2864,4 +2864,53 @@ for r45_mounts in "" "volume:$(printf 'a%.0s' {1..64})\\n"; do
 done
 rpass "command database services restart after their data is loaded"
 
+# -----------------------------------------------------------------------------
+# Restore Test 46: volumes with symlinks that lead above their top folder, which
+# 'podman volume import' refuses, are extracted with tar; others still imported
+# -----------------------------------------------------------------------------
+r46_dir="${TEST_ROOT}/r46-extract"
+r46_src="${TEST_ROOT}/r46-src"
+r46_vol="${TEST_ROOT}/r46-vol"
+# r46_run <expected exit code> <import | tar | none> <link name> <target>
+r46_run() {
+  local expect="$1" how="$2"
+  rm -rf -- "$r46_src" "$r46_vol" "$r46_dir"
+  mkdir -p "${r46_src}/a/b" "$r46_vol"
+  cp -r -- "$t14_extract" "$r46_dir"
+  printf 'data\n' > "${r46_src}/a/f"
+  ln -s -- "$4" "${r46_src}/$3"
+  tar -czf "${r46_dir}/volumes/caddydata.tar.gz" -C "$r46_src" --transform 's|^\./||' ${R46_TAR_ARGS[@]+"${R46_TAR_ARGS[@]}"} .
+  MOCK_VOLUME_DIR="$r46_vol" r44_run "$expect" "$r46_dir"
+  if [[ "$how" == import ]]; then
+    assert_file_exists "${r44_state}/imported_volumes.log" "link '$3' -> '$4' should be imported by Podman"
+  else
+    assert_file_missing "${r44_state}/imported_volumes.log" "link '$3' -> '$4' must not go to podman volume import"
+  fi
+  if [[ "$how" == tar ]]; then
+    assert_eq "$4" "$(readlink -- "${r46_vol}/$3")" "link restored unchanged"
+    assert_eq "data" "$(cat "${r46_vol}/a/f")" "volume files restored"
+  fi
+}
+r46_run 0 import top a/f
+r46_run 0 import top /etc/hostname
+r46_run 0 import a/b/l ../../a/f
+r46_run 0 import 'a/with space' ../a/f
+r46_run 0 tar top ../x
+r46_run 0 tar a/b/l ../../../x
+r46_run 0 tar a/l ../a/../../x
+r46_run 0 tar 'a/with space' ../../x
+r46_run 0 tar 'a/x -> y' ../../x
+r46_run 0 tar top /../../x
+(( $(line_of "${r44_state}/podman.log" "[unshare] [tar]") < $(line_of "${r44_state}/podman.log" "[chown]") )) \
+  || fail "the owner of the top folder must be set after the files"
+
+# An entry below a symlink of the same archive is refused before any write
+printf 'x\n' > "${TEST_ROOT}/r46-evil"
+R46_TAR_ARGS=(--transform 's|.*r46-evil$|top/evil|' -P "${TEST_ROOT}/r46-evil")
+r46_run 1 none top ../x
+assert_contains "$r44_out" "Unsafe entry below symlink 'top'" "write through a symlink refused"
+assert_eq "" "$(ls -A "$r46_vol")" "refusal must not write to the volume"
+assert_file_missing "${r44_home}/.config/stack/backup.spec" "refusal must not write files"
+rpass "volumes with symlinks leading above their top folder restored with tar"
+
 printf '\nAll %d restore test(s) passed.\n' "$RESTORE_PASS_COUNT"

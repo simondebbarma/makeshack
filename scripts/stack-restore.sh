@@ -469,6 +469,28 @@ validate_tar_archive() {
   rm -f -- "$list_tmp" "$verb_tmp"
 }
 
+# Whether a volume archive has a symlink that leads above the volume's top
+# folder, which 'podman volume import' refuses. Like Podman, this looks only at
+# the names, and counts an absolute target from the link's own folder.
+has_escaping_symlink() {
+  local found
+  found="$(tar --numeric-owner -tvzf "$1" | awk '
+    /^l/ {
+      sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "")
+      if (split($0, link, " -> ") != 2) { found = 1; next } # unclear: assume so
+      depth = -1
+      n = split(link[1], part, "/")
+      for (i = 1; i <= n; i++) if (part[i] != "" && part[i] != ".") depth++
+      n = split(link[2], part, "/")
+      for (i = 1; i <= n; i++) {
+        if (part[i] == "..") { if (--depth < 0) found = 1 }
+        else if (part[i] != "" && part[i] != ".") depth++
+      }
+    }
+    END { print found + 0 }')" || die "Failed to inspect volume archive: $1"
+  [[ "$found" == 1 ]]
+}
+
 # Find symlinks on disk where the archive (ARCHIVE_DIRS) has a real directory.
 # Extraction must not write through them: refuse, or with --force queue them
 # for removal, the same as for the destination directory itself.
@@ -665,6 +687,7 @@ declare -A STARTED_SERVICES=()
 declare -a ARCHIVE_DIRS=()
 declare -a STALE_DIR_LINKS=()
 declare -A RAW_PG_VOLS=()
+declare -A TAR_VOLS=() # volumes that 'podman volume import' refuses
 
 # Set by load_unit_settings / split_quoted / collect_unit_*
 declare -a WORDS=()
@@ -1832,7 +1855,7 @@ step_verify_checksums_and_spec() {
 # Step 3: Pre-check inner tarballs & target writability, then restore files
 # -----------------------------------------------------------------------------
 step_restore_files() {
-  local i rel kind dest src dest_dir expected_base entry entry_count f base
+  local i rel kind dest src dest_dir expected_base entry entry_count f base vol_key
   local -a env_dests=()
   local oci_dest_resolved
 
@@ -1875,6 +1898,14 @@ step_restore_files() {
       check_stale_dir_links "$dest" "$rel"
     else
       check_file_writability "$dest" "$rel"
+    fi
+  done
+
+  for vol_key in "${VOL_KEYS[@]}"; do
+    rel="volumes/${vol_key}.tar.gz"
+    if [[ -z "${RAW_PG_VOLS[$vol_key]+x}" ]] && has_escaping_symlink "${EXTRACT}/${rel}"; then
+      validate_tar_archive "${EXTRACT}/${rel}" gzip "$rel" any
+      TAR_VOLS["$vol_key"]=1
     fi
   done
 
@@ -2128,7 +2159,7 @@ restore_volume_owner() {
 }
 
 step_restore_volumes() {
-  local vol_key vol_name
+  local vol_key vol_name mountpoint
   local -a sorted_keys=()
 
   systemctl --user daemon-reload || return $?
@@ -2147,7 +2178,14 @@ step_restore_volumes() {
     fi
     printf 'Restoring volume %s (%s)\n' "$vol_key" "$vol_name"
     systemctl --user restart "${vol_key}-volume.service" || return $?
-    gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" | podman volume import "$vol_name" - || return $?
+    if [[ -n "${TAR_VOLS[$vol_key]+x}" ]]; then
+      printf 'Volume %s has symlinks leading above its top folder: extracting it with tar\n' "$vol_key"
+      mountpoint="$(podman volume inspect --format '{{.Mountpoint}}' "$vol_name")" || return $?
+      gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" \
+        | podman unshare tar --numeric-owner --xattrs --xattrs-include='*' -xpf - -C "$mountpoint" || return $?
+    else
+      gzip -dc "${EXTRACT}/volumes/${vol_key}.tar.gz" | podman volume import "$vol_name" - || return $?
+    fi
     restore_volume_owner "$vol_name" "${EXTRACT}/volumes/${vol_key}.owner" || return $?
   done
 }
