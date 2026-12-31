@@ -278,7 +278,7 @@ In `v0.2.0`, backups are manifest-driven:
 | [`.github/workflows/`](.github/workflows/) | `ci.yml` (push/PR checks) and `release.yml` (tag-triggered static `musl` release pipeline) |
 | [`docs/`](docs/) | [Getting Started](docs/getting-started.md) · [Schema](docs/schema.md) · [Backups & Restore](docs/backups-and-restore.md) · [Quirks](docs/quirks.md) · [Conventions](docs/conventions.md) |
 | [`RESTORE.md`](RESTORE.md) | Standalone clean-room disaster recovery runbook |
-| [`tests/`](tests/) | CLI integration tests, mock-binary backup/restore tests, and byte-for-byte fixtures |
+| [`tests/`](tests/) | CLI integration tests, mock-binary backup/restore tests, a real backup and restore ([`tests/e2e/`](tests/e2e/), run in CI), and byte-for-byte fixtures |
 
 </details>
 

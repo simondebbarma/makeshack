@@ -41,9 +41,43 @@ jobs:
             sudo apt-get install -y -q shellcheck
           fi
           shellcheck scripts/*.sh
+          shellcheck -x tests/e2e/*.sh
 
       - name: Run backup and restore tests
         run: bash tests/backup_restore_test.sh
 
       - name: Run setup-backup tests
         run: bash tests/setup_backup_test.sh
+
+  e2e:
+    name: Real backup and restore (Ubuntu 26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Prepare the host
+        run: |
+          # Also stops the job when Podman is older than 5.4
+          bash scripts/setup-host.sh --verbose --fix-pasta-apparmor
+          podman --version
+          # Rootless Quadlets wait for this target, and nothing else starts it here
+          sudo systemctl start network-online.target
+
+      - name: Back up, delete, restore and compare
+        env:
+          MAKESHACK_E2E: 1
+        run: |
+          set -e
+          for test in tests/e2e/*_test.sh; do
+            printf '\n===== %s =====\n' "$test"
+            bash "$test"
+          done
