@@ -15,7 +15,7 @@
 #
 # Usage:
 #   ./scripts/setup-backup.sh [--version <tag>]
-#   MAKESHACK_VERSION=v0.2.1 ./scripts/setup-backup.sh
+#   MAKESHACK_VERSION=v0.2.2 ./scripts/setup-backup.sh
 # =============================================================================
 
 set -Eeuo pipefail

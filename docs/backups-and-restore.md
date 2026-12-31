@@ -10,7 +10,7 @@ Plain, encrypted POSIX archives pushed to S3-compatible object storage—with ze
 
 ---
 
-## Manifest-driven workflow (`v0.2.0`)
+## Manifest-driven workflow
 
 Declare `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`), then run two steps:
 
@@ -19,8 +19,8 @@ Declare `[backup]` in `makeshack.toml` (`schema_version = "0.2.0"`), then run tw
    | File | Mode | Role |
    | :--- | :--- | :--- |
    | `~/.config/stack/backup.spec` | `0600` | Deterministic TSV manifest (`schema\t1`) of remotes, units, paths, volumes, DB hooks, images, and healthchecks |
-   | `~/.config/systemd/user/stack-backup.service` | `0644` | `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh` |
-   | `~/.config/systemd/user/stack-backup.timer` | `0644` | User timer driven by `schedule`, `persistent`, and `randomized_delay` |
+   | `~/.config/systemd/user/stack-backup.service` | your umask | `Type=oneshot` unit invoking `%h/.local/bin/stack-backup.sh` |
+   | `~/.config/systemd/user/stack-backup.timer` | your umask | User timer driven by `schedule`, `persistent`, and `randomized_delay` |
 
 2. **`scripts/setup-backup.sh`** writes credentials and installs the runner:
    - Creates `backup.pub`, `rclone.conf`, and `backup.env` (`0600`).
@@ -144,9 +144,9 @@ Replace the `curl` command with any service you use. This doesn't tell you when 
 
 ---
 
-## SQLite in `v0.2.0`
+## SQLite
 
-First-class `kind = "sqlite"` is planned for `v0.2.1` and rejected during schema validation. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
+`kind = "sqlite"` is [not supported yet](https://github.com/simondebbarma/makeshack/issues/41) and is rejected. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
 
 ```toml
 [backup.databases.app_sqlite]
@@ -208,7 +208,7 @@ bin/
 > [!NOTE]
 > **Folders and files in `paths`, and those your containers mount,** are saved with the owners that containers see, so a private folder of a container user comes back the same. If one holds files of other users of the server, everything in it is restored as your user instead, and must be readable by you.
 >
-> If a file changes while it is being saved, the backup finishes with a warning, and that copy may be damaged. Use a [database hook](#sqlite-in-v020) for files that are always in use.
+> If a file changes while it is being saved, the backup finishes with a warning, and that copy may be damaged. Use a [database hook](#sqlite) for files that are always in use.
 
 > [!NOTE]
 > **Quadlet drop-ins:** Backups include the `*.conf` drop-ins in `~/.config/containers/systemd/` that apply to your units (such as `app.container.d/`, `container.d/`, and prefix directories like `app-.container.d/`). Files or volumes that only a drop-in refers to are not found automatically: add files to `[backup].paths`, and declare volumes in `makeshack.toml`. Drop-ins under `/etc/containers/systemd/` and systemd's own `~/.config/systemd/user/*.service.d/` are not included. On restore, drop-ins already on the host that are not in the archive are kept and still apply.

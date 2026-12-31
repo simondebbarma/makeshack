@@ -48,7 +48,7 @@ Downloads the static `musl` binary for your architecture, verifies its SHA-256 c
 curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/main/scripts/install.sh | bash
 
 # Pin a specific version / pre-release (GitHub /latest skips pre-releases)
-curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.2.1/scripts/install.sh | MAKESHACK_VERSION=v0.2.1 bash
+curl -fsSL https://raw.githubusercontent.com/simondebbarma/makeshack/v0.2.2/scripts/install.sh | MAKESHACK_VERSION=v0.2.2 bash
 ```
 
 If `~/.local/bin` isn't on your `PATH`, add it using the command printed at the end of the install.
@@ -137,5 +137,6 @@ After `makeshack eject`, your node keeps running strictly on plain Quadlets, a s
 
 - [`makeshack.toml` Schema Reference](schema.md)
 - [Backups and Restore](backups-and-restore.md) and standalone [RESTORE.md](../RESTORE.md)
+- [Updating](updating.md)
 - [Quirks and Sharp Edges](quirks.md)
 - [Conventions and Design Rules](conventions.md)
