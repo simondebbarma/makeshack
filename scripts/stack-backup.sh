@@ -9,6 +9,8 @@
 set -euo pipefail
 umask 077
 
+# The Makeshack release this script belongs to; `makeshack check` compares it
+RUNNER_VERSION="0.2.2"
 SPEC_VERSION="1"
 FORMAT_VERSION="2"
 VERBOSE=false
@@ -20,17 +22,21 @@ while [[ $# -gt 0 ]]; do
       VERBOSE=true
       shift
       ;;
+    --version)
+      printf 'stack-backup.sh %s\n' "$RUNNER_VERSION"
+      exit 0
+      ;;
     --spec-version)
       printf '%s\n' "$SPEC_VERSION"
       exit 0
       ;;
     -h|--help)
-      printf 'Usage: %s [-v|--verbose] [--spec-version] [-h|--help]\n' "$0"
+      printf 'Usage: %s [-v|--verbose] [--version] [--spec-version] [-h|--help]\n' "$0"
       exit 0
       ;;
     *)
       printf 'Unknown argument: %s\n' "$1" >&2
-      printf 'Usage: %s [-v|--verbose] [--spec-version] [-h|--help]\n' "$0" >&2
+      printf 'Usage: %s [-v|--verbose] [--version] [--spec-version] [-h|--help]\n' "$0" >&2
       exit 1
       ;;
   esac

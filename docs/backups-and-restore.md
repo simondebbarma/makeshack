@@ -107,6 +107,43 @@ Existing `v0.1.x` archives remain restorable with the pinned `v0.1.10` `stack-re
 
 ---
 
+## Other databases
+
+`makeshack apply` warns when a service runs MySQL, MariaDB, MongoDB, Redis, Valkey or Postgres and keeps data in a volume or folder without a `[backup.databases.<id>]` entry. Its files are then copied while the database uses them, and may not work after a restore. The backup still runs. To fix it, add an entry with `kind = "postgres"`, or `kind = "command"` with that database's own dump and restore commands. If you don't need the data, add the volume to `exclude_volumes`.
+
+---
+
+## Alerts when a backup fails
+
+`makeshack check` shows whether the last backup worked, but only when you run it. systemd can also run something of yours when a backup fails. Create `~/.config/systemd/user/backup-alert.service`:
+
+```ini
+[Unit]
+Description=Tell me that a backup failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS -m 30 -d "Backup failed on %H" https://ntfy.sh/<your-secret-topic>
+```
+
+Then create `~/.config/systemd/user/stack-backup.service.d/alert.conf`, which `makeshack apply` leaves alone:
+
+```ini
+[Unit]
+OnFailure=backup-alert.service
+```
+
+Load both and send a test alert:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start backup-alert.service
+```
+
+Replace the `curl` command with any service you use. This doesn't tell you when no backup runs at all, for example because the server is off: for that, let a monitoring service expect a regular ping. Backups don't include these two files, so create them again after a restore.
+
+---
+
 ## SQLite in `v0.2.0`
 
 First-class `kind = "sqlite"` is planned for `v0.2.1` and rejected during schema validation. For now, use `kind = "command"` with a WAL-safe temp-file backup (avoid `.backup '/dev/stdout'`, which fails on builds expecting a seekable file):
@@ -209,7 +246,8 @@ On failure, each script prints the last 25 lines and full log path. `makeshack b
 
 | Symptom | Check |
 | :--- | :--- |
+| `stack-backup.sh` is older than `makeshack` | Updating the CLI doesn't update the scripts. Run `setup-backup.sh` again, from the same release, and keep your existing key and credentials when asked. |
 | Runner / spec mismatch | `~/.local/bin/stack-backup.sh --spec-version` (expects `1`) vs `schema` in `~/.config/stack/backup.spec`; re-run `makeshack apply` if stale. |
-| Backup failed | `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`. |
+| Backup failed | `makeshack check` shows the result of the last run. `~/.cache/stack/stack-backup.log` and `journalctl --user -u stack-backup.service -n 50 --no-pager`. |
 | Restore failed | `~/.cache/stack/stack-restore.log`. For legacy `v0.1.x` archives (`manifest.txt`, no `backup.spec`), use pinned `v0.1.10` `stack-restore.sh`. |
 | Missing `[rclone-conf]` | The restore stops before it changes anything. Required only when restoring `oci` image archives and `files/stack/rclone.conf` wasn't embedded (`include_rclone_conf = false`) or already present on the host. |

@@ -362,6 +362,9 @@ setup_base_home() {
 spec_ver="$(HOME="${TEST_ROOT}/empty-home" "$BACKUP_SCRIPT" --spec-version)"
 assert_eq "1" "$spec_ver" "--spec-version output"
 pass "--spec-version prints 1"
+runner_ver="$(HOME="${TEST_ROOT}/empty-home" "$BACKUP_SCRIPT" --version)"
+[[ "$runner_ver" =~ ^stack-backup\.sh\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--version output: '${runner_ver}'"
+pass "--version prints the release"
 
 # -----------------------------------------------------------------------------
 # Test 2: Missing backup.spec fails loudly
