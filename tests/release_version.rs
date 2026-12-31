@@ -1,7 +1,9 @@
-//! The docs and setup scripts name the current release. They must match Cargo.toml.
+//! The docs and setup scripts name the current release, and CHANGELOG.md describes it.
+//! They must match Cargo.toml.
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 /// Text right before a version, and the files it appears in with how often.
 const PINS: &[(&str, &[(&str, usize)])] = &[
@@ -54,4 +56,33 @@ fn release_pins_match_the_cli_version() {
         env!("CARGO_PKG_VERSION"),
         wrong.join("\n")
     );
+}
+
+#[test]
+fn release_notes_say_what_changed() {
+    let notes = |tag: &str| {
+        Command::new("bash")
+            .args([".github/release-notes.sh", tag, "owner/repo"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap()
+    };
+
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let output = notes(tag);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "add a '## {tag}' section to CHANGELOG.md: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Only this version's changes, before the commands
+    let (changes, commands) = text.split_once("\n---\n").unwrap();
+    assert!(!changes.trim().is_empty());
+    assert!(!changes.lines().any(|line| line.starts_with("## ")));
+    assert!(commands.contains(&format!("MAKESHACK_VERSION={tag} bash install.sh")));
+
+    let missing = notes("v999.0.0");
+    assert!(!missing.status.success(), "a version without changes");
+    assert!(missing.stdout.is_empty());
 }
